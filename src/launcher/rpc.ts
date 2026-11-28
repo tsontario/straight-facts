@@ -35,6 +35,24 @@ interface PendingPrompt {
 	outcome?: PromptOutcome;
 }
 
+/**
+ * A tool the agent calls and the control plane runs (omp's host tools). Its arguments come
+ * from the model, so `run` treats them as untrusted. It returns the text the agent sees.
+ */
+export interface HostTool {
+	readonly name: string;
+	readonly label: string;
+	readonly description: string;
+	/** The arguments' JSON Schema. */
+	readonly parameters: Readonly<Record<string, unknown>>;
+	run(args: unknown, signal: AbortSignal): Promise<string>;
+}
+
+/** A host tool's failure the agent should see as a failed call, with this message. */
+export class HostToolError extends Error {
+	override readonly name = "HostToolError";
+}
+
 export class OmpRpc {
 	readonly #stdin: RpcWriter;
 	readonly #onEvent: (frame: RpcFrame) => void;
@@ -42,6 +60,9 @@ export class OmpRpc {
 	readonly #responses = new Map<string, PromiseWithResolvers<RpcFrame>>();
 	readonly #prompts = new Map<string, PendingPrompt>();
 	readonly #closed: Promise<void>;
+	#hostTools = new Map<string, HostTool>();
+	/** Host tool calls in progress, by omp's call id, so omp can cancel them. */
+	readonly #calls = new Map<string, AbortController>();
 	#next = 0;
 	#failure: Error | undefined;
 
@@ -57,6 +78,17 @@ export class OmpRpc {
 	/** omp's `ready` frame, the first it writes. */
 	ready(): Promise<RpcFrame> {
 		return this.#ready.promise;
+	}
+
+	/**
+	 * Gives the agent these host tools, replacing any it had. Each is a top-level tool
+	 * (`loadMode: "essential"`), not a command the agent runs through bash.
+	 */
+	async setHostTools(tools: readonly HostTool[]): Promise<void> {
+		this.#hostTools = new Map(tools.map(tool => [tool.name, tool]));
+		await this.command("set_host_tools", {
+			tools: tools.map(tool => ({ name: tool.name, label: tool.label, description: tool.description, parameters: tool.parameters, loadMode: "essential" })),
+		});
 	}
 
 	/** Resolves once omp's output has ended. */
@@ -184,15 +216,43 @@ export class OmpRpc {
 				pending.result.resolve(pending.outcome);
 			}
 		}
-		// No host tools are registered, so any call is refused rather than left pending.
 		if (frame.type === "host_tool_call" && id !== undefined) {
-			this.#send({ type: "host_tool_result", id, isError: true, result: { content: [{ type: "text", text: "no such host tool" }] } });
+			this.#call(id, typeof frame.toolName === "string" ? frame.toolName : "", frame.arguments);
+			return;
+		}
+		if (frame.type === "host_tool_cancel" && typeof frame.targetId === "string") {
+			this.#calls.get(frame.targetId)?.abort();
 			return;
 		}
 		this.#onEvent(frame);
 	}
 
+	/**
+	 * Runs a host tool call and answers it. An unknown tool, a `HostToolError` or any other
+	 * failure is answered as a failed call; only a `HostToolError`'s message reaches the
+	 * agent, so no other error's detail leaks into the session.
+	 */
+	#call(id: string, name: string, args: unknown): void {
+		const reply = (text: string, isError: boolean): void => {
+			this.#calls.delete(id);
+			if (this.#failure) return;
+			this.#send({ type: "host_tool_result", id, ...(isError ? { isError: true } : {}), result: { content: [{ type: "text", text }] } });
+		};
+		const tool = this.#hostTools.get(name);
+		if (!tool) {
+			reply("no such host tool", true);
+			return;
+		}
+		const controller = new AbortController();
+		this.#calls.set(id, controller);
+		tool.run(args, controller.signal).then(
+			text => reply(text, false),
+			(error: unknown) => reply(error instanceof HostToolError ? error.message : `${name} failed`, true),
+		);
+	}
+
 	#fail(error: Error): void {
+		for (const call of this.#calls.values()) call.abort();
 		this.#failure ??= error;
 		this.#ready.reject(this.#failure);
 		for (const waiting of this.#responses.values()) waiting.reject(this.#failure);
