@@ -3,7 +3,7 @@ id: L-0024
 title: Every task runs sandboxed with least privilege
 status: active
 derives_from: ["Art. VII §1", "Art. VII §2", "Art. V §3"]
-enforcement: [advisory]
+enforcement: [ci]
 ---
 
 ## Statement
@@ -23,7 +23,20 @@ Declaring network defaults per task kind places them in the protected core along
 
 ## Enforcement
 
-- **In force:** none (advisory).
+- **In force:** `ci`.
+  - Branch protection on `main` requires the `checks` job, which runs the sandbox, gateway and launcher tests (decision 0002 §1, §2 and step 5). They run against images built from the current inputs, and against the pinned images.
+  - They check each part of clauses 1 to 3:
+    - a sandbox reaches nothing but its gateway;
+    - the workspace is its only host mount;
+    - its root is read-only, its user is not root, and it has no capabilities;
+    - a session holds no host credentials and never sees its task's token;
+    - the gateway refuses private and Docker addresses, CONNECT to any port but 443, and mismatched SNI;
+    - each read-only endpoint refuses every method but `GET` and `HEAD`.
+  - Limit: an agent session run directly on the approver's Mac, outside the launcher, holds the host's credentials. Clauses 1 to 3 hold only for sessions the launcher starts (decision 0002 §7).
+  - Limit: `developer.mozilla.org`, `www.w3.org` and `www.npmjs.com` accept writes from anyone who holds a session cookie for them. The approver accepted this for these three hosts (decision 0002 §7).
+  - Limit: `raw.githubusercontent.com`, `www.typescriptlang.org` and `tc39.es` also serve any GitHub Pages site the Host header names. The approver accepted this, because the content is static and read-only (decision 0002 §7).
+- **Built, not yet in force at runtime:** the launcher (`src/launcher/`) starts each session in its own sandbox behind its own gateway. The model token it gives a task's gateway expires when the task ends (clause 4). No orchestrator starts sessions through it yet.
 - **Planned:**
-  - The runtime launches each task in a sandbox built from its kind's declaration.
-  - A credential broker issues task-scoped tokens with expiry.
+  - Every session the factory starts, verifiers included, goes through the launcher (`runtime`).
+  - The launcher takes each task's network profile from its kind's declaration (L-0009).
+  - A credential broker issues task-scoped tokens with expiry for everything beyond the model.

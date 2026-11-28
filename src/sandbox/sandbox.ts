@@ -1,4 +1,5 @@
 import { isAbsolute, normalize } from "node:path";
+import { FACTORY_BOT } from "../control-plane/identity";
 import { GATEWAY_HOST, PROXY_PORT } from "../gateway/endpoints";
 import { ID_PATTERN, REPO_PATTERN } from "../util/ids";
 
@@ -71,6 +72,12 @@ function gatewayProxyEnv(): string[] {
 	});
 }
 
+/** `--env` arguments that make every commit in a sandbox the factory bot's (decision 0002 §1, L-0031). */
+function factoryIdentityEnv(): string[] {
+	const values = { GIT_AUTHOR_NAME: FACTORY_BOT.name, GIT_AUTHOR_EMAIL: FACTORY_BOT.email, GIT_COMMITTER_NAME: FACTORY_BOT.name, GIT_COMMITTER_EMAIL: FACTORY_BOT.email };
+	return Object.entries(values).flatMap(([name, value]) => ["--env", `${name}=${value}`]);
+}
+
 /** Validates the ids a task's containers and networks are named and labelled with. */
 export function validateTask(task: { readonly taskId: string; readonly laneId: string; readonly repo: string }): void {
 	if (!ID_PATTERN.test(task.taskId)) throw new SandboxError(`invalid task id: ${JSON.stringify(task.taskId)}`);
@@ -132,6 +139,7 @@ export function sandboxRunArgs(image: string, spec: SandboxSpec, limits: Sandbox
 		"--env",
 		"HOME=/tmp",
 		...gatewayProxyEnv(),
+		...factoryIdentityEnv(),
 		"--mount",
 		`type=bind,source=${spec.workspace},target=/workspace`,
 		"--workdir",

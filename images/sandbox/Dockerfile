@@ -49,5 +49,15 @@ RUN HOME=/tmp/omp-natives omp --help >/dev/null \
  && cp /tmp/omp-natives/.omp/natives/*/*/pi_natives.linux-*.node /usr/local/bin/ \
  && rm -rf /tmp/omp-natives
 
+# Every session's omp configuration (decision 0002 §1): a read-only settings overlay that
+# outranks any workspace settings, the model provider, which points only at the gateway,
+# and the session wrapper the launcher runs. Set here, these variables are never empty, so
+# a workspace .env can't replace them. The build context's files are 0644 and its
+# directories 0755 (src/images/images.ts), so only the wrapper needs a mode of its own.
+COPY omp/overlay.yml omp/models.yml /etc/straight-facts/omp/
+COPY --chmod=0755 omp/session /usr/local/bin/sf-session
+ENV PI_CONFIG_FILES=/etc/straight-facts/omp/overlay.yml \
+    PI_CODING_AGENT_DIR=/tmp/omp/agent
+
 USER bun
 WORKDIR /workspace
