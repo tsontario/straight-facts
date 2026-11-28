@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, beforeEach, afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { ControlClone } from "../changes/clone";
@@ -410,6 +410,9 @@ describe.skipIf(!dockerAvailable)("a session started by the launcher", () => {
 		try {
 			// The workspace holds the task's branch at its base, and nothing else of git's.
 			expect(await inSandbox(session, "git -C /workspace symbolic-ref --short HEAD; git -C /workspace rev-parse HEAD; git -C /workspace remote; git -C /workspace status --porcelain")).toBe(`sf/${taskId}\n${hostile}\n`);
+			// The gateway forwards what the task's kind allows: `none` allows no method, so it refuses the request itself.
+			const probe = `bun -e "console.log((await fetch('http://example.invalid/', { proxy: process.env.HTTP_PROXY })).status)"`;
+			expect(await inSandbox(session, probe)).toBe("405\n");
 			const token = tokens.at(-1) ?? "";
 			expect(token.length).toBeGreaterThanOrEqual(32);
 			expect(await session.prompt("Say hi")).toEqual({ status: "completed" });
@@ -453,6 +456,24 @@ describe.skipIf(!dockerAvailable)("a session started by the launcher", () => {
 		});
 		expect(afterwards.status).toBe(401);
 	}, 300_000);
+
+	test("refuses a task whose workspace the sandbox can't fill, and leaves nothing behind", async () => {
+		const taskId = `unfillable-${process.pid}`;
+		const task = spec(taskId, new Date(Date.now() + 600_000));
+		chmodSync(task.workspace, 0o555);
+		const failed = await launchTask(plane, task).catch((error: unknown) => error);
+		expect(failed).toBeInstanceOf(LaunchError);
+		expect((failed as Error).message).toStartWith("could not fill the workspace");
+		expect(recorded("sandbox.started", taskId)).toEqual([]);
+		const left = (kind: string): string => Bun.spawnSync(["docker", kind, "ls", "-aq", "--filter", `label=straight-facts.task=${taskId}`]).stdout.toString().trim();
+		expect([left("container"), left("network")]).toEqual(["", ""]);
+		const afterwards = await fetch(`http://127.0.0.1:${proxy?.port}/v1/messages`, {
+			method: "POST",
+			headers: { "content-type": "application/json", [TASK_TOKEN_HEADER]: tokens.at(-1) ?? "" },
+			body: JSON.stringify({ model, max_tokens: 1, messages: [{ role: "user", content: "hi" }] }),
+		});
+		expect(afterwards.status).toBe(401);
+	}, 120_000);
 
 	test("kills a task at its deadline, however long its launch took", async () => {
 		const taskId = `deadline-${process.pid}`;
