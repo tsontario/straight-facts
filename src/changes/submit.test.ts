@@ -1,0 +1,217 @@
+import { afterEach, beforeAll, beforeEach, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { FACTORY_BOT } from "../control-plane/identity";
+import { EventLog } from "../event-log/event-log";
+import { kindOf, parseTaxonomy, type TaskKind } from "../tasks/taxonomy";
+import { ControlClone } from "./clone";
+import type { Publisher } from "./publish";
+import { betterleaks, type Scanner } from "./scan";
+import { submitWork, taskBranch, type ExportResult, type SubmitContext } from "./submit";
+
+const KINDS = parseTaxonomy(`
+required_for_all = []
+[gates.checks]
+law = "L-0014"
+enforced = "ci"
+description = "checks"
+[network.none]
+hosts = []
+methods = []
+read_only = []
+[[path_gates]]
+paths = ["@protected-core"]
+gates = ["checks"]
+[kinds.feature]
+produces = "code-change"
+gates = []
+network = "none"
+writes = ["**"]
+[kinds.docs]
+produces = "document"
+gates = []
+network = "none"
+writes = ["**/*.md"]
+[kinds.core]
+produces = "code-change"
+gates = []
+network = "none"
+writes = ["@protected-core"]
+`);
+const BOT = { GIT_AUTHOR_NAME: FACTORY_BOT.name, GIT_AUTHOR_EMAIL: FACTORY_BOT.email, GIT_COMMITTER_NAME: FACTORY_BOT.name, GIT_COMMITTER_EMAIL: FACTORY_BOT.email };
+const GATEWAY_LOCK = `{\n  "packages": {\n    "left-pad": ["left-pad@1.3.0", "http://gateway:4873/left-pad/-/left-pad-1.3.0.tgz", {}, "sha512-XI5MPzVNApjAyhQzphX8BkmKsKUxD4LdyK24iZeQuN/Npr+rAjjc"]\n  }\n}\n`;
+
+/** Plain git, for building the test's own repositories; the code under test uses its own runner. */
+function sh(dir: string, args: string[], env: Record<string, string> = {}): string {
+	const result = Bun.spawnSync(["git", "-C", dir, ...args], { env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", ...env } });
+	if (result.exitCode !== 0) throw new Error(`git ${args.join(" ")}: ${result.stderr.toString()}`);
+	return result.stdout.toString().trim();
+}
+
+let scanner: Scanner;
+let root: string;
+let log: EventLog;
+let remote: string;
+let work: string;
+let base: string;
+let pushed: string[];
+let pullRequests: { branch: string; title: string; body: string }[];
+
+beforeAll(async () => {
+	scanner = await betterleaks();
+});
+
+beforeEach(() => {
+	root = mkdtempSync(join(tmpdir(), "sf-submit-test-"));
+	log = EventLog.open(join(root, "events.sqlite"));
+	const seed = join(root, "seed");
+	mkdirSync(join(seed, "protected"), { recursive: true });
+	mkdirSync(join(seed, ".github"), { recursive: true });
+	sh(root, ["init", "--quiet", "-b", "main", seed]);
+	writeFileSync(join(seed, "README.md"), "# project\n");
+	writeFileSync(join(seed, ".github/CODEOWNERS"), "/protected/ @approver\n/.github/ @approver\n");
+	writeFileSync(join(seed, "protected/rules.md"), "rules\n");
+	sh(seed, ["add", "."]);
+	sh(seed, ["commit", "--quiet", "-m", "base"], { GIT_AUTHOR_NAME: "Someone", GIT_AUTHOR_EMAIL: "someone@example.com", GIT_COMMITTER_NAME: "Someone", GIT_COMMITTER_EMAIL: "someone@example.com" });
+	remote = join(root, "remote.git");
+	sh(root, ["clone", "--quiet", "--bare", seed, remote]);
+	work = join(root, "work");
+	sh(root, ["clone", "--quiet", remote, work]);
+	base = sh(work, ["rev-parse", "HEAD"]);
+	sh(work, ["checkout", "--quiet", "-b", "task"]);
+	pushed = [];
+	pullRequests = [];
+});
+
+afterEach(() => {
+	log.close();
+	rmSync(root, { recursive: true, force: true });
+});
+
+/** Commits files in the work repository, as the factory bot unless `identity` says otherwise. */
+function commit(files: Record<string, string>, message = "work", identity: Record<string, string> = BOT): string {
+	for (const [path, content] of Object.entries(files)) {
+		mkdirSync(dirname(join(work, path)), { recursive: true });
+		writeFileSync(join(work, path), content);
+	}
+	sh(work, ["add", "--all"]);
+	sh(work, ["commit", "--quiet", "--allow-empty", "-m", message], identity);
+	return sh(work, ["rev-parse", "HEAD"]);
+}
+
+async function submit(kind: TaskKind, submission = { title: "Do the thing", body: "What and why." }) {
+	const clone = await ControlClone.open(join(root, "clone.git"), remote);
+	await clone.fetchBranch("main", "refs/sf/main");
+	const publisher: Publisher = {
+		async push(target, commit, branch) {
+			await target.run(["push", "--quiet", target.remote, `${commit}:refs/heads/${branch}`]);
+			pushed.push(commit);
+		},
+		async pullRequest(branch, title, body) {
+			pullRequests.push({ branch, title, body });
+			return `https://example.invalid/pull/${pullRequests.length}`;
+		},
+	};
+	// The sandbox's side, played by the work repository: its commits since the base, as a bundle.
+	const exportBundle = async (file: string): Promise<ExportResult> => {
+		const result = Bun.spawnSync(["git", "-C", work, "bundle", "create", "--quiet", file, `${base}..HEAD`]);
+		if (result.exitCode === 0) return "ok";
+		return /empty bundle/.test(result.stderr.toString()) ? "empty" : "failed";
+	};
+	const context: SubmitContext = { log, task: { taskId: "t-1", laneId: "lane-0001", repo: "o/r", base, kind }, clone, publisher, scanner, exportBundle };
+	return submitWork(context, submission);
+}
+
+const refusals = (): unknown[] => [...log.read()].filter(event => event.type === "change.refused").map(event => event.payload);
+
+test("pushes the factory bot's work to the task's branch and opens its pull request", async () => {
+	const head = commit({ "src/feature.ts": "export const x = 1;\n" });
+	const outcome = await submit(kindOf(KINDS, "feature"));
+	expect(outcome).toEqual({ ok: true, pullRequest: "https://example.invalid/pull/1", commit: head, lockfileRewritten: false });
+	expect(sh(remote, ["rev-parse", `refs/heads/${taskBranch("t-1")}`])).toBe(head);
+	expect(pullRequests).toEqual([{ branch: "sf/t-1", title: "Do the thing", body: "What and why." }]);
+	const submitted = [...log.read()].filter(event => event.type === "change.submitted").map(event => event.payload);
+	expect(submitted).toEqual([{ branch: "sf/t-1", commit: head, commits: 1, paths: 1, lockfile_rewritten: false, pull_request: "https://example.invalid/pull/1" }]);
+});
+
+test("refuses commits that anyone but the factory bot authored or committed", async () => {
+	const other = { ...BOT, GIT_AUTHOR_NAME: "A Person", GIT_AUTHOR_EMAIL: "person@example.com" };
+	commit({ "a.ts": "1\n" });
+	const theirs = commit({ "b.ts": "2\n" }, "theirs", other);
+	const outcome = await submit(kindOf(KINDS, "feature"));
+	expect(outcome).toMatchObject({ ok: false, code: "author" });
+	expect(outcome.ok ? "" : outcome.detail).toContain(theirs);
+	const committed = { ...BOT, GIT_COMMITTER_EMAIL: "person@example.com" };
+	sh(work, ["reset", "--quiet", "--hard", base]);
+	commit({ "c.ts": "3\n" }, "committed by someone", committed);
+	expect(await submit(kindOf(KINDS, "feature"))).toMatchObject({ ok: false, code: "author" });
+	expect([pushed, refusals()]).toEqual([[], [{ code: "author" }, { code: "author" }]]);
+});
+
+test("refuses paths outside the kind's writes, judging the protected core by the base's CODEOWNERS", async () => {
+	commit({ "docs/guide.md": "ok\n", "src/app.ts": "not ok\n" });
+	const outcome = await submit(kindOf(KINDS, "docs"));
+	expect(outcome).toMatchObject({ ok: false, code: "writes" });
+	expect(outcome.ok ? "" : outcome.detail).toBe("a docs task may not change: src/app.ts");
+	// A task that may write only the protected core can't widen it by editing CODEOWNERS.
+	sh(work, ["reset", "--quiet", "--hard", base]);
+	commit({ "protected/rules.md": "changed\n" });
+	expect(await submit(kindOf(KINDS, "core"))).toMatchObject({ ok: true });
+	commit({ ".github/CODEOWNERS": "/protected/ @approver\n/.github/ @approver\n/src/ @approver\n", "src/app.ts": "x\n" });
+	expect(await submit(kindOf(KINDS, "core"))).toMatchObject({ ok: false, code: "writes", detail: "a core task may not change: src/app.ts" });
+});
+
+test("refuses work that doesn't build on the base, or doesn't fast-forward the task's branch", async () => {
+	sh(work, ["checkout", "--quiet", "--orphan", "elsewhere"]);
+	commit({ "x.ts": "x\n" });
+	expect(await submit(kindOf(KINDS, "feature"))).toMatchObject({ ok: false, code: "not_on_base" });
+	sh(work, ["checkout", "--quiet", "task"]);
+	// Someone else's commit is already on the task's branch: the work must build on it.
+	const first = commit({ "a.ts": "1\n" });
+	expect(await submit(kindOf(KINDS, "feature"))).toMatchObject({ ok: true, commit: first });
+	sh(work, ["reset", "--quiet", "--hard", base]);
+	commit({ "b.ts": "2\n" });
+	expect(await submit(kindOf(KINDS, "feature"))).toMatchObject({ ok: false, code: "not_fast_forward" });
+	expect(sh(remote, ["rev-parse", "refs/heads/sf/t-1"])).toBe(first);
+});
+
+test("points a lockfile written through the gateway back at the public registry, in a commit of its own", async () => {
+	const work1 = commit({ "bun.lock": GATEWAY_LOCK, "pkg/bun.lock": GATEWAY_LOCK.replace("left-pad", "left-pad") });
+	const outcome = await submit(kindOf(KINDS, "feature"));
+	expect(outcome).toMatchObject({ ok: true, lockfileRewritten: true });
+	const head = outcome.ok ? outcome.commit : "";
+	expect(head).not.toBe(work1);
+	expect(sh(remote, ["rev-parse", `${head}^`])).toBe(work1);
+	for (const path of ["bun.lock", "pkg/bun.lock"]) {
+		const pushedLock = sh(remote, ["show", `${head}:${path}`]);
+		expect(pushedLock).not.toContain("http://gateway:4873/");
+		expect(pushedLock).toContain("https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz");
+		expect(pushedLock).toContain("sha512-XI5MPzVNApjAyhQzphX8BkmKsKUxD4LdyK24iZeQuN/Npr+rAjjc");
+	}
+	expect(sh(remote, ["log", "-1", "--format=%an <%ae>|%cn <%ce>", head])).toBe(`${FACTORY_BOT.name} <${FACTORY_BOT.email}>|${FACTORY_BOT.name} <${FACTORY_BOT.email}>`);
+});
+
+test("refuses a secret or personal data in the commits, their messages, or the pull request", async () => {
+	// Built at run time, so no address appears in this file for the repository's own scan.
+	const address = ["someone", ".", Math.random().toString(36).replace(/[^a-z]/g, "").slice(0, 6) || "x", "@", "realmail", ".", "com"].join("");
+	commit({ "notes.ts": `// owner: ${address}\n` });
+	expect(await submit(kindOf(KINDS, "feature"))).toMatchObject({ ok: false, code: "secret" });
+	sh(work, ["reset", "--quiet", "--hard", base]);
+	commit({ "ok.ts": "1\n" }, `ask ${address}`);
+	expect(await submit(kindOf(KINDS, "feature"))).toMatchObject({ ok: false, code: "secret" });
+	sh(work, ["reset", "--quiet", "--hard", base]);
+	commit({ "ok.ts": "1\n" });
+	expect(await submit(kindOf(KINDS, "feature"), { title: "A change", body: `Ping ${address}` })).toMatchObject({ ok: false, code: "secret" });
+	expect(pushed).toEqual([]);
+	expect(JSON.stringify(refusals())).not.toContain(address);
+});
+
+test("refuses an empty submission and a malformed title or body, recording only a code", async () => {
+	expect(await submit(kindOf(KINDS, "feature"))).toMatchObject({ ok: false, code: "empty" });
+	commit({ "a.ts": "1\n" });
+	for (const submission of [{ title: "", body: "" }, { title: "two\nlines", body: "" }, { title: "x".repeat(201), body: "" }, { title: "ok", body: "x".repeat(20_001) }]) {
+		expect(await submit(kindOf(KINDS, "feature"), submission)).toMatchObject({ ok: false, code: "invalid" });
+	}
+	expect(refusals()).toEqual([{ code: "empty" }, { code: "invalid" }, { code: "invalid" }, { code: "invalid" }, { code: "invalid" }]);
+});
