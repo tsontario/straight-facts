@@ -8,7 +8,7 @@ import { kindOf, parseTaxonomy, type TaskKind } from "../tasks/taxonomy";
 import { ControlClone } from "./clone";
 import type { Publisher } from "./publish";
 import { betterleaks, type Scanner } from "./scan";
-import { submitWork, taskBranch, type ExportResult, type SubmitContext } from "./submit";
+import { submitWork, taskBranch, type ExportResult, type HandBackResult, type SubmitContext } from "./submit";
 
 const KINDS = parseTaxonomy(`
 required_for_all = []
@@ -100,7 +100,11 @@ function commit(files: Record<string, string>, message = "work", identity: Recor
 	return sh(work, ["rev-parse", "HEAD"]);
 }
 
-async function submit(kind: TaskKind, submission = { title: "Do the thing", body: "What and why." }) {
+/**
+ * Submits the work repository's commits. `movesOn` has the agent commit again while the
+ * submission runs, after its work is bundled.
+ */
+async function submit(kind: TaskKind, submission = { title: "Do the thing", body: "What and why." }, movesOn = false) {
 	const clone = await ControlClone.open(join(root, "clone.git"), remote);
 	await clone.fetchBranch("main", "refs/sf/main");
 	const publisher: Publisher = {
@@ -116,10 +120,18 @@ async function submit(kind: TaskKind, submission = { title: "Do the thing", body
 	// The sandbox's side, played by the work repository: its commits since the base, as a bundle.
 	const exportBundle = async (file: string): Promise<ExportResult> => {
 		const result = Bun.spawnSync(["git", "-C", work, "bundle", "create", "--quiet", file, `${base}..HEAD`]);
+		if (movesOn) commit({ "src/meanwhile.ts": "1\n" }, "meanwhile");
 		if (result.exitCode === 0) return "ok";
 		return /empty bundle/.test(result.stderr.toString()) ? "empty" : "failed";
 	};
-	const context: SubmitContext = { log, task: { taskId: "t-1", laneId: "lane-0001", repo: "o/r", base, kind }, clone, publisher, scanner, exportBundle };
+	// And what the sandbox does with a commit the control plane hands back.
+	const handBack = async (file: string, ref: string, head: string): Promise<HandBackResult> => {
+		sh(work, ["fetch", "--quiet", "--no-tags", file, `+${ref}:refs/sf/published`]);
+		if (sh(work, ["rev-parse", "HEAD"]) !== head) return "fetched";
+		sh(work, ["merge", "--ff-only", "--quiet", "refs/sf/published"]);
+		return "fast_forwarded";
+	};
+	const context: SubmitContext = { log, task: { taskId: "t-1", laneId: "lane-0001", repo: "o/r", base, kind }, clone, publisher, scanner, exportBundle, handBack };
 	return submitWork(context, submission);
 }
 
@@ -128,11 +140,11 @@ const refusals = (): unknown[] => [...log.read()].filter(event => event.type ===
 test("pushes the factory bot's work to the task's branch and opens its pull request", async () => {
 	const head = commit({ "src/feature.ts": "export const x = 1;\n" });
 	const outcome = await submit(kindOf(KINDS, "feature"));
-	expect(outcome).toEqual({ ok: true, pullRequest: "https://example.invalid/pull/1", commit: head, lockfileRewritten: false });
+	expect(outcome).toEqual({ ok: true, pullRequest: "https://example.invalid/pull/1", commit: head, lockfileRewritten: false, workspace: "unchanged" });
 	expect(sh(remote, ["rev-parse", `refs/heads/${taskBranch("t-1")}`])).toBe(head);
 	expect(pullRequests).toEqual([{ branch: "sf/t-1", title: "Do the thing", body: "What and why." }]);
 	const submitted = [...log.read()].filter(event => event.type === "change.submitted").map(event => event.payload);
-	expect(submitted).toEqual([{ branch: "sf/t-1", commit: head, commits: 1, paths: 1, lockfile_rewritten: false, pull_request: "https://example.invalid/pull/1" }]);
+	expect(submitted).toEqual([{ branch: "sf/t-1", commit: head, commits: 1, paths: 1, lockfile_rewritten: false, workspace: "unchanged", pull_request: "https://example.invalid/pull/1" }]);
 });
 
 test("refuses commits that anyone but the factory bot authored or committed", async () => {
@@ -179,7 +191,7 @@ test("refuses work that doesn't build on the base, or doesn't fast-forward the t
 test("points a lockfile written through the gateway back at the public registry, in a commit of its own", async () => {
 	const work1 = commit({ "bun.lock": GATEWAY_LOCK, "pkg/bun.lock": GATEWAY_LOCK.replace("left-pad", "left-pad") });
 	const outcome = await submit(kindOf(KINDS, "feature"));
-	expect(outcome).toMatchObject({ ok: true, lockfileRewritten: true });
+	expect(outcome).toMatchObject({ ok: true, lockfileRewritten: true, workspace: "fast_forwarded" });
 	const head = outcome.ok ? outcome.commit : "";
 	expect(head).not.toBe(work1);
 	expect(sh(remote, ["rev-parse", `${head}^`])).toBe(work1);
@@ -190,6 +202,27 @@ test("points a lockfile written through the gateway back at the public registry,
 		expect(pushedLock).toContain("sha512-XI5MPzVNApjAyhQzphX8BkmKsKUxD4LdyK24iZeQuN/Npr+rAjjc");
 	}
 	expect(sh(remote, ["log", "-1", "--format=%an <%ae>|%cn <%ce>", head])).toBe(`${FACTORY_BOT.name} <${FACTORY_BOT.email}>|${FACTORY_BOT.name} <${FACTORY_BOT.email}>`);
+});
+
+test("hands a lockfile rewrite back to the sandbox, so the agent's next submission still fast-forwards the branch", async () => {
+	const feature = kindOf(KINDS, "feature");
+	commit({ "bun.lock": GATEWAY_LOCK });
+	const first = await submit(feature);
+	const rewritten = first.ok ? first.commit : "";
+	expect(first).toMatchObject({ ok: true, lockfileRewritten: true, workspace: "fast_forwarded" });
+	expect(sh(work, ["rev-parse", "HEAD"])).toBe(rewritten);
+	const next = commit({ "src/more.ts": "1\n" });
+	expect(await submit(feature)).toMatchObject({ ok: true, commit: next, lockfileRewritten: false, workspace: "unchanged" });
+
+	// The agent commits again while a rewrite is being submitted: the rewrite waits at
+	// refs/sf/published, and the agent's next submission must merge it first.
+	commit({ "pkg/bun.lock": GATEWAY_LOCK });
+	const second = await submit(feature, undefined, true);
+	expect(second).toMatchObject({ ok: true, lockfileRewritten: true, workspace: "fetched" });
+	expect(sh(work, ["rev-parse", "refs/sf/published"])).toBe(second.ok ? second.commit : "");
+	expect(await submit(feature)).toMatchObject({ ok: false, code: "not_fast_forward" });
+	sh(work, ["merge", "--quiet", "--no-edit", "refs/sf/published"], BOT);
+	expect(await submit(feature)).toMatchObject({ ok: true, workspace: "unchanged" });
 });
 
 test("refuses a secret or personal data in the commits, their messages, or the pull request", async () => {
