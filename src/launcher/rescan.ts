@@ -99,6 +99,10 @@ export async function fetchRescanReport(): Promise<ScanSummary | undefined> {
 
 async function exec(command: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
 	const proc = Bun.spawn(command, { cwd: ROOT, stdout: "pipe", stderr: "pipe", timeout: FETCH_TIMEOUT_MS });
-	const [stdout, stderr, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
+	const output = Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+	const code = await proc.exited;
+	// A killed command's own children can hold its pipes open, so its output is not waited
+	// for long after it exits.
+	const [stdout, stderr] = await Promise.race([output, Bun.sleep(1_000).then(() => ["", ""] as const)]);
 	return { code, stdout, stderr };
 }
