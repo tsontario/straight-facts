@@ -119,12 +119,18 @@ test("fails every waiter, and every later request, when omp's output ends", asyn
 	await expect(rpc.command("get_state")).rejects.toThrow(/ended its output/);
 });
 
-test("ends the session on a frame longer than omp's 1 MiB limit", async () => {
-	const { rpc, emit } = fakeOmp();
-	const pending = rejection(rpc.command("get_state"));
-	await emit("x".repeat((1 << 20) + 1));
+test("ends the session on a frame longer than omp's 1 MiB limit, whole or unfinished", async () => {
+	const unfinished = fakeOmp();
+	const waiting = rejection(unfinished.rpc.command("get_state"));
+	await unfinished.emit("x".repeat((1 << 20) + 1));
+	expect((await waiting).message).toBe("omp wrote a frame longer than 1 MiB");
+	await unfinished.rpc.closed;
+	// A whole frame, newline and all, in one chunk.
+	const whole = fakeOmp();
+	const pending = rejection(whole.rpc.command("get_state"));
+	await whole.emit(`${JSON.stringify({ type: "notice", message: "x".repeat(1 << 20) })}\n`);
 	expect((await pending).message).toBe("omp wrote a frame longer than 1 MiB");
-	await rpc.closed;
+	expect(whole.events).toEqual([]);
 });
 
 test("closes omp's stdin to end the session", async () => {
