@@ -78,7 +78,9 @@ jobs:
           bun-version-file: .bun-version
 
       - name: Build and test the image
-        run: bun test "$TESTS"
+        run: |
+          read -ra dirs <<< "$TESTS"
+          bun test "${dirs[@]}"
         env:
           TESTS: ${{ matrix.tests }}
 

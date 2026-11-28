@@ -1,6 +1,7 @@
 import type { JsonValue } from "../event-log/canonical-json";
 import type { EventLog } from "../event-log/event-log";
 import type { GatewayProfile } from "../gateway/config";
+import { scopeCovers } from "../gateway/halt";
 import { HaltState, writeHaltFile } from "../halt/halt";
 import type { ImageName } from "../images/images";
 import type { Amount } from "../model-proxy/policy";
@@ -17,14 +18,18 @@ import { assessImages, type ImageAssessment, type ScanSummary } from "./rescan";
  * 1. refuses it if a halt covers its lane or repository (§4);
  * 2. refuses it unless the latest rescan report clears both images it would run, and
  *    records a pin more than 31 days old (§6);
- * 3. rewrites the halt file, registers a fresh task token with the model proxy, and
+ * 3. checks the halt and the deadline again, since the rescan can take a while; then
+ *    rewrites the halt file, registers a fresh task token with the model proxy, and
  *    starts the task's gateway and sandbox, where omp runs in RPC mode (§1, §2);
- * 4. records `sandbox.started` and `sandbox.stopped`, with the wall time sandbox spend is
- *    computed from (L-0027 §6), and kills the task at its deadline.
+ * 4. once omp is up, checks the halt once more, so a halt raised while the sandbox was
+ *    starting, which its kill may have missed, still stops it;
+ * 5. records `sandbox.started` and `sandbox.stopped`, with the wall time sandbox spend is
+ *    computed from (L-0027 §6), and kills the task at its deadline, retrying until it is
+ *    gone.
  *
  * The task token goes to the gateway only; the sandbox never sees it. A flagged or stale
- * image is recorded as a pending interruption, once per digest (L-0032), for the approval
- * channel to deliver.
+ * image is recorded as a pending interruption, once per digest and condition (L-0032),
+ * for the approval channel to deliver.
  */
 
 export interface ControlPlane {
@@ -38,7 +43,6 @@ export interface ControlPlane {
 	readonly images: Readonly<Record<ImageName, string>>;
 	/** The latest rescan report, read before each task; undefined when there is none. */
 	readonly rescanReport: () => Promise<ScanSummary | undefined>;
-	readonly now?: () => Date;
 }
 
 export interface TaskSpec {
@@ -55,7 +59,8 @@ export interface TaskSpec {
 	readonly deadline: Date;
 }
 
-export type StopReason = "exited" | "stopped" | "deadline";
+/** Why a session ended: omp exited, it was stopped, its deadline came, or a halt covered it. */
+export type StopReason = "exited" | "stopped" | "deadline" | "halted";
 
 export interface Session {
 	/** omp's RPC channel, for commands beyond prompting. */
@@ -67,7 +72,7 @@ export interface Session {
 	readonly ended: Promise<StopReason>;
 }
 
-export type RefusalCode = "halted" | "image_flagged";
+export type RefusalCode = "halted" | "image_flagged" | "deadline";
 
 export class LaunchRefused extends Error {
 	override readonly name = "LaunchRefused";
@@ -88,36 +93,40 @@ const MODEL = /^[a-z0-9][a-z0-9.-]{0,63}$/;
 const READY_TIMEOUT_MS = 60_000;
 /** How long a session has to exit after its stdin closes before it is killed. */
 const STOP_GRACE_MS = 10_000;
+/** How long the launcher waits for a killed sandbox to exit before killing it again. */
+const KILL_RETRY_MS = 5_000;
 const STDERR_TAIL_CHARS = 4096;
 
 export async function launchTask(plane: ControlPlane, spec: TaskSpec): Promise<Session> {
 	validateTask(spec);
 	if (!MODEL.test(spec.model)) throw new LaunchError(`not a model id: ${JSON.stringify(spec.model)}`);
-	const now = plane.now?.() ?? new Date();
-	if (spec.deadline.getTime() <= now.getTime()) throw new LaunchError("the task's deadline has passed");
+	if (spec.deadline.getTime() <= Date.now()) throw new LaunchError("the task's deadline has passed");
+	const target = { lane: spec.laneId, repo: spec.repo };
 	const record = (type: string, payload: JsonValue): void => {
 		plane.log.append({ type, actor: "control-plane", task: spec.taskId, lane: spec.laneId, payload });
 	};
+	const refuse = (code: RefusalCode, details: Readonly<Record<string, JsonValue>>, message: string): LaunchRefused => {
+		record("launch.refused", { code, ...details });
+		return new LaunchRefused(code, message);
+	};
+	const haltMessage = `a halt covers lane ${spec.laneId} or ${spec.repo}`;
 
-	if (new HaltState(plane.log, plane.approvers).refresh().covers({ lane: spec.laneId, repo: spec.repo })) {
-		record("launch.refused", { code: "halted" });
-		throw new LaunchRefused("halted", `a halt covers lane ${spec.laneId} or ${spec.repo}`);
-	}
-	const assessment = assessImages(await plane.rescanReport(), plane.images, now);
+	if (new HaltState(plane.log, plane.approvers).refresh().covers(target)) throw refuse("halted", {}, haltMessage);
+	const assessment = assessImages(await plane.rescanReport(), plane.images, new Date());
 	for (const image of assessment.stale) {
 		record("image.pin_stale", { image: image.image, reference: image.reference, age_days: image.ageDays });
-		interruptOnce(plane.log, "image_pin_stale", image.reference, stalePinInterruption(image));
+		interruptOnce(plane.log, stalePinInterruption(image));
 	}
 	if (assessment.flagged.length > 0) {
-		for (const image of assessment.flagged) interruptOnce(plane.log, "image_flagged", image.reference, flaggedInterruption(image));
-		record("launch.refused", {
-			code: "image_flagged",
-			images: assessment.flagged.map(image => ({ image: image.image, reference: image.reference, flag: image.flag, critical: [...image.critical] })),
-		});
-		throw new LaunchRefused("image_flagged", `the latest rescan does not clear ${assessment.flagged.map(image => image.image).join(" and ")}`);
+		for (const image of assessment.flagged) interruptOnce(plane.log, flaggedInterruption(image));
+		const images = assessment.flagged.map(image => ({ image: image.image, reference: image.reference, flag: image.flag, critical: [...image.critical] }));
+		throw refuse("image_flagged", { images }, `the latest rescan does not clear ${assessment.flagged.map(image => image.image).join(" and ")}`);
 	}
+	// The rescan can take a while: the halt and the deadline may have come meanwhile.
+	const halted = await writeHaltFile({ log: plane.log, approvers: plane.approvers, haltDir: plane.haltDir });
+	if (halted.some(scope => scopeCovers(scope, target))) throw refuse("halted", {}, haltMessage);
+	if (spec.deadline.getTime() <= Date.now()) throw refuse("deadline", {}, "the task's deadline passed while it was being launched");
 
-	await writeHaltFile({ log: plane.log, approvers: plane.approvers, haltDir: plane.haltDir });
 	const token = randomToken();
 	plane.proxy.registerTask({ token, task: spec.taskId, lane: spec.laneId, repo: spec.repo, budget: spec.budget });
 	let network: TaskNetwork | undefined;
@@ -144,43 +153,58 @@ export async function launchTask(plane: ControlPlane, spec: TaskSpec): Promise<S
 		await network?.stop();
 		throw error;
 	}
+	const sandbox = proc;
 	const taskNetwork = network;
-	const started = performance.now();
-	record("sandbox.started", { model: spec.model, sandbox: plane.images.sandbox, gateway: plane.images.gateway, deadline: spec.deadline.toISOString() });
 
+	// From here a sandbox runs: its deadline and its cleanup are in place before anything
+	// else can fail.
+	const started = performance.now();
 	let reason: StopReason = "exited";
-	const stderr = tail(proc.stderr, STDERR_TAIL_CHARS);
-	const deadline = setTimeout(() => {
-		reason = "deadline";
-		void killSandbox(spec.taskId);
-	}, spec.deadline.getTime() - now.getTime());
-	const ended = proc.exited.then(async code => {
+	let exited = false;
+	const kill = (why: StopReason): void => {
+		if (exited) return;
+		if (reason === "exited") reason = why;
+		void killUntilExited(spec.taskId, sandbox.exited, () => record("sandbox.kill_failed", { reason: why }));
+	};
+	const deadline = setTimeout(() => kill("deadline"), Math.max(0, spec.deadline.getTime() - Date.now()));
+	const ended = sandbox.exited.then(async code => {
+		exited = true;
+		const why = reason;
 		clearTimeout(deadline);
 		plane.proxy.unregisterTask(token);
 		await taskNetwork.stop();
-		record("sandbox.stopped", { reason, exit_code: code, wall_ms: Math.round(performance.now() - started) });
-		return reason;
+		record("sandbox.stopped", { reason: why, exit_code: code, wall_ms: Math.round(performance.now() - started) });
+		return why;
 	});
-	const rpc = new OmpRpc(proc.stdin, proc.stdout);
-	const stop = async (): Promise<StopReason> => {
-		if (reason === "exited") reason = "stopped";
-		await Promise.race([rpc.close(), Bun.sleep(STOP_GRACE_MS)]);
-		void killSandbox(spec.taskId);
+	const stderr = tail(sandbox.stderr, STDERR_TAIL_CHARS);
+	const rpc = new OmpRpc(sandbox.stdin, sandbox.stdout);
+	/**
+	 * Closes omp's stdin, which ends the session, and kills the sandbox if it hasn't exited
+	 * within a grace period. A sandbox that exits by itself meanwhile keeps its own reason.
+	 */
+	const shutdown = async (why: StopReason): Promise<StopReason> => {
+		await Promise.race([rpc.close().then(() => sandbox.exited), Bun.sleep(STOP_GRACE_MS)]);
+		kill(why);
 		return ended;
 	};
+	const stop = (why: StopReason): Promise<StopReason> => {
+		if (!exited && reason === "exited") reason = why;
+		return shutdown(why);
+	};
 
-	const ready = Promise.withResolvers<void>();
-	const giveUp = setTimeout(() => ready.reject(new LaunchError("omp did not start in time")), READY_TIMEOUT_MS);
-	rpc.ready().then(() => ready.resolve(), error => ready.reject(error));
 	try {
-		await ready.promise;
+		record("sandbox.started", { model: spec.model, sandbox: plane.images.sandbox, gateway: plane.images.gateway, deadline: spec.deadline.toISOString() });
+		await withTimeout(rpc.ready(), READY_TIMEOUT_MS, "omp did not start in time");
 	} catch (error) {
-		await stop();
+		// If omp exited on its own, that is why the session ended; otherwise it is stopped.
+		await shutdown("stopped");
 		throw new LaunchError(`omp did not start: ${error instanceof Error ? error.message : String(error)}\n${stderr()}`);
-	} finally {
-		clearTimeout(giveUp);
 	}
-	return { rpc, prompt: message => rpc.prompt(message), stop, ended };
+	if (new HaltState(plane.log, plane.approvers).refresh().covers(target)) {
+		await stop("halted");
+		throw refuse("halted", {}, haltMessage);
+	}
+	return { rpc, prompt: message => rpc.prompt(message), stop: () => stop("stopped"), ended };
 }
 
 /** A fresh task token: 32 random bytes, base64url. */
@@ -188,10 +212,28 @@ function randomToken(): string {
 	return Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64url");
 }
 
-/** Kills a task's sandbox; it was started with --rm, so Docker then removes it. */
-async function killSandbox(taskId: string): Promise<void> {
-	const proc = Bun.spawn(["docker", "kill", `sf-sandbox-${taskId}`], { stdout: "ignore", stderr: "ignore", env: dockerClientEnv() });
-	await proc.exited;
+async function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
+	const timer = Promise.withResolvers<never>();
+	const timeout = setTimeout(() => timer.reject(new LaunchError(message)), ms);
+	try {
+		return await Promise.race([promise, timer.promise]);
+	} finally {
+		clearTimeout(timeout);
+	}
+}
+
+/**
+ * Kills a task's sandbox, which was started with --rm, so Docker then removes it. Kills it
+ * again every few seconds until it has exited, and reports once if it outlives three kills.
+ */
+async function killUntilExited(taskId: string, exited: Promise<number>, failed: () => void): Promise<void> {
+	for (let attempt = 1; ; attempt += 1) {
+		const kill = Bun.spawn(["docker", "kill", `sf-sandbox-${taskId}`], { stdout: "ignore", stderr: "ignore", env: dockerClientEnv() });
+		await kill.exited;
+		const gone = await Promise.race([exited.then(() => true), Bun.sleep(KILL_RETRY_MS).then(() => false)]);
+		if (gone) return;
+		if (attempt === 3) failed();
+	}
 }
 
 /** Drains a stream, keeping only its last `limit` characters, for error messages. */
@@ -204,42 +246,61 @@ function tail(stream: ReadableStream<Uint8Array>, limit: number): () => string {
 	return () => kept;
 }
 
+interface Interruption {
+	/** What the interruption is about, which with `reference` and `flag` makes it one condition. */
+	readonly category: string;
+	readonly reference: string;
+	readonly flag?: string;
+	readonly [field: string]: JsonValue | undefined;
+}
+
 /**
  * Records an interruption for the approver (L-0032), at most once per condition and image
  * digest; later occurrences are only recorded as events. The approval channel (decision
  * 0002 §5) delivers pending interruptions.
  */
-function interruptOnce(log: EventLog, category: string, reference: string, payload: Readonly<Record<string, JsonValue>>): void {
+function interruptOnce(log: EventLog, interruption: Interruption): void {
 	for (const event of log.read()) {
 		const prior = event.payload;
-		if (event.type === "interruption.pending" && typeof prior === "object" && prior !== null && !Array.isArray(prior) && prior.category === category && prior.reference === reference) return;
+		if (event.type !== "interruption.pending" || typeof prior !== "object" || prior === null || Array.isArray(prior)) continue;
+		if (prior.category === interruption.category && prior.reference === interruption.reference && prior.flag === interruption.flag) return;
 	}
-	log.append({ type: "interruption.pending", actor: "control-plane", payload: { category, reference, ...payload } });
+	const payload: Record<string, JsonValue> = {};
+	for (const [field, value] of Object.entries(interruption)) if (value !== undefined) payload[field] = value;
+	log.append({ type: "interruption.pending", actor: "control-plane", payload });
 }
 
 type Flagged = ImageAssessment["flagged"][number];
 type Stale = ImageAssessment["stale"][number];
 
-/** A flagged image's interruption: the decision, options, recommendation and evidence (L-0032 §3). */
-function flaggedInterruption(image: Flagged): Record<string, JsonValue> {
+/**
+ * A flagged image's interruption: the decision, options, recommendation and evidence
+ * (L-0032 §3). A missing or old report and a critical finding are separate conditions,
+ * since each needs something different from the approver.
+ */
+function flaggedInterruption(image: Flagged): Interruption {
 	const scan = image.flag === "critical";
 	return {
+		category: "image_flagged",
+		reference: image.reference,
+		flag: image.flag,
 		image: image.image,
-		decision:
-			image.flag === "critical"
-				? `Tasks are refused: the latest rescan finds critical vulnerabilities in the ${image.image} image.`
-				: `Tasks are refused: no rescan report from the last 8 days covers the ${image.image} image${image.flag === "missing" ? "" : " (the latest is older)"}.`,
+		decision: scan
+			? `Tasks are refused: the latest rescan finds critical vulnerabilities in the ${image.image} image.`
+			: `Tasks are refused: no rescan report from the last 8 days covers the ${image.image} image${image.flag === "missing" ? "" : " (the latest is older)"}.`,
 		options: scan
 			? ["Rebuild the image from the base publisher's latest digest and a current package snapshot, then pin it", "Keep tasks refused until a fixed image is pinned"]
 			: ["Run the rescan workflow (rescan.yml) on main", "Find out why the scheduled rescan did not report, and re-enable its schedule if GitHub disabled it"],
 		recommendation: scan ? "Rebuild and pin the image." : "Run rescan.yml, then check that its weekly schedule is enabled.",
-		evidence: { flag: image.flag, critical: [...image.critical] },
+		evidence: { flag: image.flag, critical: [...image.critical], report_scanned_at: image.scannedAt ?? null },
 	};
 }
 
 /** A stale pin's interruption (decision 0002 §6, L-0032 §3). */
-function stalePinInterruption(image: Stale): Record<string, JsonValue> {
+function stalePinInterruption(image: Stale): Interruption {
 	return {
+		category: "image_pin_stale",
+		reference: image.reference,
 		image: image.image,
 		decision: `The ${image.image} image's pin is ${image.ageDays} days old: it is due for a rebuild from the base publisher's latest digest and a current package snapshot.`,
 		options: ["Approve the rebuild pull request", "Keep the current pin for now; tasks still start"],

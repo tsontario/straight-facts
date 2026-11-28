@@ -28,7 +28,8 @@ test("clears only images the latest report covers by reference, within 8 days, w
 	expect(assessImages(clean, references, at(scannedAt, 8 * DAY)).flagged).toEqual([]);
 	expect(assessImages(clean, references, at(scannedAt, 8 * DAY + 1)).flagged.map(image => image.flag)).toEqual(["old", "old"]);
 	const critical = report([entry("sandbox"), entry("gateway", { critical: ["CVE-1"] })]);
-	expect(assessImages(critical, references, at(scannedAt, DAY)).flagged).toEqual([{ image: "gateway", reference: references.gateway, flag: "critical", critical: ["CVE-1"] }]);
+	expect(assessImages(critical, references, at(scannedAt, DAY)).flagged).toEqual([{ image: "gateway", reference: references.gateway, flag: "critical", critical: ["CVE-1"], scannedAt }]);
+	expect(assessImages(undefined, references, at(scannedAt, DAY)).flagged.map(image => image.scannedAt)).toEqual([undefined, undefined]);
 });
 
 test("counts a pin's age as of now, not as of the scan, and flags it after 31 days", () => {

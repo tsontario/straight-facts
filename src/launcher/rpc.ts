@@ -130,9 +130,11 @@ export class OmpRpc {
 			for await (const chunk of stdout) {
 				buffer += decoder.decode(chunk, { stream: true });
 				for (let newline = buffer.indexOf("\n"); newline !== -1; newline = buffer.indexOf("\n")) {
+					if (newline > MAX_FRAME_CHARS) throw new RpcError("omp wrote a frame longer than 1 MiB");
 					this.#dispatch(buffer.slice(0, newline));
 					buffer = buffer.slice(newline + 1);
 				}
+				// An unfinished frame is bounded too, so a frame without a newline can't grow forever.
 				if (buffer.length > MAX_FRAME_CHARS) throw new RpcError("omp wrote a frame longer than 1 MiB");
 			}
 			this.#fail(new RpcError("omp ended its output"));

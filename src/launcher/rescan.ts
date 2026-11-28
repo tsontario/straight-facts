@@ -14,6 +14,8 @@ import { isRecord } from "../util/guards";
 
 /** A report older than this flags every image. */
 const REPORT_MAX_AGE_DAYS = 8;
+/** Each GitHub call of the fetch is killed after this; a report it can't fetch counts as missing. */
+const FETCH_TIMEOUT_MS = 60_000;
 const ROOT = join(import.meta.dir, "../..");
 
 export type ImageFlag = "missing" | "old" | "critical";
@@ -25,8 +27,14 @@ export interface ScanSummary {
 }
 
 export interface ImageAssessment {
-	/** Images the latest report does not clear: the task does not start. */
-	readonly flagged: readonly { readonly image: ImageName; readonly reference: string; readonly flag: ImageFlag; readonly critical: readonly string[] }[];
+	/** Images the latest report does not clear: the task does not start. `scannedAt` is that report's time, if there is one. */
+	readonly flagged: readonly {
+		readonly image: ImageName;
+		readonly reference: string;
+		readonly flag: ImageFlag;
+		readonly critical: readonly string[];
+		readonly scannedAt: string | undefined;
+	}[];
 	/** Images whose pin is more than 31 days old: recorded, and the task still starts. */
 	readonly stale: readonly { readonly image: ImageName; readonly reference: string; readonly ageDays: number }[];
 }
@@ -39,9 +47,10 @@ export function assessImages(report: ScanSummary | undefined, references: Readon
 	for (const image of IMAGE_NAMES) {
 		const reference = references[image];
 		const entry = report?.images.find(candidate => candidate.image === image && candidate.reference === reference);
-		if (!entry) flagged.push({ image, reference, flag: "missing", critical: [] });
-		else if (old) flagged.push({ image, reference, flag: "old", critical: [] });
-		else if (entry.critical.length > 0) flagged.push({ image, reference, flag: "critical", critical: entry.critical });
+		const scannedAt = report?.scannedAt;
+		if (!entry) flagged.push({ image, reference, flag: "missing", critical: [], scannedAt });
+		else if (old) flagged.push({ image, reference, flag: "old", critical: [], scannedAt });
+		else if (entry.critical.length > 0) flagged.push({ image, reference, flag: "critical", critical: entry.critical, scannedAt });
 		// The pin keeps ageing after the scan, so its age is taken now.
 		const age = entry ? now.getTime() - Date.parse(entry.pinnedAt) : 0;
 		if (entry && age > PIN_MAX_AGE_DAYS * DAY_MS) stale.push({ image, reference, ageDays: Math.floor(age / DAY_MS) });
@@ -89,7 +98,7 @@ export async function fetchRescanReport(): Promise<ScanSummary | undefined> {
 }
 
 async function exec(command: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
-	const proc = Bun.spawn(command, { cwd: ROOT, stdout: "pipe", stderr: "pipe" });
+	const proc = Bun.spawn(command, { cwd: ROOT, stdout: "pipe", stderr: "pipe", timeout: FETCH_TIMEOUT_MS });
 	const [stdout, stderr, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
 	return { code, stdout, stderr };
 }
