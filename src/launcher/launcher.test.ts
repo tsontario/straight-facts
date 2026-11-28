@@ -540,6 +540,8 @@ describe.skipIf(!dockerAvailable)("a session started by the launcher", () => {
 				].join(" && "),
 			);
 
+			// Nothing committed yet.
+			expect(await submit("Nothing")).toEqual({ isError: true, text: expect.stringContaining("Not submitted (empty)") });
 			// Someone else's commit.
 			await run(`mkdir -p src && echo 1 > src/a.ts && ${git} add -A && GIT_AUTHOR_NAME=Someone GIT_AUTHOR_EMAIL=someone@example.com ${git} commit -qm theirs`);
 			expect(await submit("Theirs")).toEqual({ isError: true, text: expect.stringContaining("Not submitted (author)") });
@@ -571,7 +573,7 @@ describe.skipIf(!dockerAvailable)("a session started by the launcher", () => {
 		// None of the workspace's hooks, nor its fsmonitor, ran: in the sandbox or on the host.
 		expect(readdirSync(task.workspace).filter(name => name.endsWith("-ran"))).toEqual([]);
 		expect(existsSync(hostMarker)).toBe(false);
-		expect(recorded("change.refused", taskId)).toEqual([{ code: "author" }, { code: "writes" }, { code: "not_fast_forward" }]);
+		expect(recorded("change.refused", taskId)).toEqual([{ code: "empty" }, { code: "author" }, { code: "writes" }, { code: "not_fast_forward" }]);
 		expect(recorded("change.submitted", taskId)).toHaveLength(2);
 		expect(pullRequests).toEqual([`sf/${taskId}`, `sf/${taskId}`]);
 	}, 300_000);
