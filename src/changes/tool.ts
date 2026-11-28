@@ -32,7 +32,9 @@ export function submitWorkTool(context: Omit<SubmitContext, "exportBundle">): Ho
 		async run(args) {
 			if (!isRecord(args) || typeof args.title !== "string" || typeof args.body !== "string") throw new HostToolError("submit_work takes a title and a body, both strings");
 			const submission = { title: args.title, body: args.body };
-			// One submission at a time per task: each moves the task's branch.
+			// One submission at a time per task: each moves the task's branch. Once started, a
+			// submission runs to its end, cancelled or not: stopping it midway could leave the
+			// branch pushed without its pull request.
 			const run = previous.then(() => submitWork({ ...context, exportBundle }, submission));
 			previous = run.catch(() => {});
 			const outcome = await run;
