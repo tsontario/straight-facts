@@ -145,7 +145,8 @@ describe("refusing a task before anything starts", () => {
 	});
 
 	test("refuses a malformed task before checking anything", async () => {
-		for (const bad of [{ ...spec, model: "anthropic/x" }, { ...spec, taskId: "T 1" }, { ...spec, deadline: new Date(Date.now() - 1) }]) {
+		const tooFar = new Date(Date.now() + 25 * 86_400_000);
+		for (const bad of [{ ...spec, model: "anthropic/x" }, { ...spec, taskId: "T 1" }, { ...spec, deadline: new Date(Date.now() - 1) }, { ...spec, deadline: tooFar }]) {
 			const error = await launchTask(plane(undefined), bad).catch((caught: unknown) => caught);
 			expect(error).toBeInstanceOf(Error);
 			expect(error).not.toBeInstanceOf(LaunchRefused);

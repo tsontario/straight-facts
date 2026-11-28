@@ -8,7 +8,7 @@ import type { Amount } from "../model-proxy/policy";
 import type { ModelProxy } from "../model-proxy/proxy";
 import { startTaskNetwork, type TaskNetwork } from "../sandbox/network";
 import { dockerClientEnv, startSandbox, validateTask } from "../sandbox/sandbox";
-import { OmpRpc, type PromptOutcome } from "./rpc";
+import { OmpRpc, RpcError, type PromptOutcome } from "./rpc";
 import { assessImages, type ImageAssessment, type ScanSummary } from "./rescan";
 
 /**
@@ -95,12 +95,15 @@ const READY_TIMEOUT_MS = 60_000;
 const STOP_GRACE_MS = 10_000;
 /** How long the launcher waits for a killed sandbox to exit before killing it again. */
 const KILL_RETRY_MS = 5_000;
+/** A timer can't wait longer than this (about 24.8 days); a longer deadline is refused. */
+const MAX_DEADLINE_MS = 2 ** 31 - 1;
 const STDERR_TAIL_CHARS = 4096;
 
 export async function launchTask(plane: ControlPlane, spec: TaskSpec): Promise<Session> {
 	validateTask(spec);
 	if (!MODEL.test(spec.model)) throw new LaunchError(`not a model id: ${JSON.stringify(spec.model)}`);
 	if (spec.deadline.getTime() <= Date.now()) throw new LaunchError("the task's deadline has passed");
+	if (spec.deadline.getTime() - Date.now() > MAX_DEADLINE_MS) throw new LaunchError("a task's deadline must be within 24 days");
 	const target = { lane: spec.laneId, repo: spec.repo };
 	const record = (type: string, payload: JsonValue): void => {
 		plane.log.append({ type, actor: "control-plane", task: spec.taskId, lane: spec.laneId, payload });
@@ -196,8 +199,9 @@ export async function launchTask(plane: ControlPlane, spec: TaskSpec): Promise<S
 		record("sandbox.started", { model: spec.model, sandbox: plane.images.sandbox, gateway: plane.images.gateway, deadline: spec.deadline.toISOString() });
 		await withTimeout(rpc.ready(), READY_TIMEOUT_MS, "omp did not start in time");
 	} catch (error) {
-		// If omp exited on its own, that is why the session ended; otherwise it is stopped.
-		await shutdown("stopped");
+		// omp ending its output means it exited on its own, which is why the session ended.
+		// Otherwise the launcher gave up on it, and stops it.
+		await (error instanceof RpcError ? shutdown("stopped") : stop("stopped"));
 		throw new LaunchError(`omp did not start: ${error instanceof Error ? error.message : String(error)}\n${stderr()}`);
 	}
 	if (new HaltState(plane.log, plane.approvers).refresh().covers(target)) {
