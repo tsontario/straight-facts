@@ -1,0 +1,76 @@
+import { existsSync, mkdirSync } from "node:fs";
+import { dirname, isAbsolute, join } from "node:path";
+import { git, gitOk, GitError } from "./git";
+
+/**
+ * The control plane's own clone of a task's repository (decision 0002 §5): bare, so no
+ * work tree is ever checked out and no repository content is ever run, and fetched only
+ * from the repository's fixed remote or from a bundle the control plane itself wrote.
+ */
+
+const SHA = /^[0-9a-f]{40}$/;
+
+export class ControlClone {
+	private constructor(
+		readonly dir: string,
+		/** The repository's fixed remote: an `https://` URL, or a local path in tests. */
+		readonly remote: string,
+	) {}
+
+	/** Opens the clone at `dir`, creating an empty bare repository there if there is none. */
+	static async open(dir: string, remote: string): Promise<ControlClone> {
+		if (!remote.startsWith("https://") && !isAbsolute(remote)) throw new GitError(`a remote must be an https:// URL or an absolute path, not ${JSON.stringify(remote)}`);
+		if (!existsSync(join(dir, "HEAD"))) {
+			mkdirSync(dirname(dir), { recursive: true });
+			await gitOk(dirname(dir), ["init", "--bare", "--quiet", dir]);
+		}
+		return new ControlClone(dir, remote);
+	}
+
+	/** Whether the remote is reached through git's local file transport (tests only). */
+	get #local(): boolean {
+		return !this.remote.startsWith("https://");
+	}
+
+	run(args: readonly string[], options: Parameters<typeof git>[2] = {}): ReturnType<typeof gitOk> {
+		return gitOk(this.dir, args, { ...options, allowFile: options.allowFile ?? this.#local });
+	}
+
+	/** Fetches `branch` from the remote into `ref`; returns its commit, or undefined if the remote has no such branch. */
+	async fetchBranch(branch: string, ref: string): Promise<string | undefined> {
+		const listed = await this.run(["ls-remote", "--heads", this.remote, `refs/heads/${branch}`]);
+		if (listed.trim() === "") return undefined;
+		await this.run(["fetch", "--quiet", "--no-tags", this.remote, `+refs/heads/${branch}:${ref}`]);
+		return this.commit(ref);
+	}
+
+	/** The commit a ref or revision names. */
+	async commit(revision: string): Promise<string> {
+		const sha = (await this.run(["rev-parse", "--verify", "--quiet", `${revision}^{commit}`])).trim();
+		if (!SHA.test(sha)) throw new GitError(`not a commit: ${revision}`);
+		return sha;
+	}
+
+	async isAncestor(ancestor: string, descendant: string): Promise<boolean> {
+		const result = await git(this.dir, ["merge-base", "--is-ancestor", ancestor, descendant], { allowFile: this.#local });
+		if (result.code > 1) throw new GitError(`git merge-base failed: ${result.stderr.trim()}`);
+		return result.code === 0;
+	}
+
+	/** Writes a bundle of `ref` and everything it reaches to `file`. */
+	async bundle(ref: string, file: string): Promise<void> {
+		await this.run(["bundle", "create", "--quiet", file, ref]);
+	}
+
+	/** Fetches a bundle's `HEAD` into `ref` and returns its commit. The bundle is a file the control plane wrote. */
+	async fetchBundle(file: string, ref: string): Promise<string> {
+		await this.run(["fetch", "--quiet", "--no-tags", file, `+HEAD:${ref}`], { allowFile: true });
+		return this.commit(ref);
+	}
+
+	/** A file's content at a commit, or undefined if the commit has no such file. */
+	async show(commit: string, path: string): Promise<string | undefined> {
+		const result = await git(this.dir, ["cat-file", "blob", `${commit}:${path}`], { allowFile: this.#local });
+		return result.code === 0 ? result.stdout : undefined;
+	}
+}
