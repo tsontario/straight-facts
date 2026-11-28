@@ -64,7 +64,7 @@ export interface Images extends ImageBuilds {
 
 const ROOT = join(import.meta.dir, "../..");
 export const IMAGES_PATH = join(ROOT, "images/images.toml");
-const SOURCE_REPO = "tsontario/straight-facts";
+export const SOURCE_REPO = "tsontario/straight-facts";
 const PUBLISHING_WORKFLOW = `${SOURCE_REPO}/.github/workflows/images.yml`;
 const SHA256 = /^[0-9a-f]{64}$/;
 const DIGEST = /^sha256:[0-9a-f]{64}$/;
@@ -74,8 +74,8 @@ const REPOSITORY = /^ghcr\.io\/[a-z0-9-]+\/[a-z0-9._-]+$/;
 /** The label every build carries: the hash of its inputs. */
 const INPUTS_LABEL = "straight-facts.inputs";
 /** A pin older than this is due for a rebuild (decision 0002 §6). */
-const PIN_MAX_AGE_DAYS = 31;
-const DAY_MS = 86_400_000;
+export const PIN_MAX_AGE_DAYS = 31;
+export const DAY_MS = 86_400_000;
 
 export class ImageError extends Error {
 	override readonly name = "ImageError";

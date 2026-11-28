@@ -30,3 +30,4 @@
 /src/model-proxy/                 @tsontario
 /src/halt/                        @tsontario
 /src/control-plane/               @tsontario
+/src/launcher/                    @tsontario

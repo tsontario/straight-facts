@@ -1,0 +1,7 @@
+# omp's model provider for every agent session (decision 0002 §1). Protected core (L-0001).
+# The anthropic provider points only at the task's gateway, whose model route adds the
+# task's token; the key here is a placeholder, and no real key ever enters a sandbox.
+providers:
+  anthropic:
+    baseUrl: http://gateway:4080
+    apiKey: sf-placeholder-not-a-key
