@@ -24,8 +24,9 @@ import type { Scanner } from "./scan";
  *    of its own;
  * 5. scans the commits' contents, messages and metadata, and the pull request's title
  *    and body, with the pinned scanner;
- * 6. checks that the push fast-forwards the task's own branch, then pushes it and opens
- *    or updates its pull request.
+ * 6. checks that the push fast-forwards the task's own branch, then pushes it; hands any
+ *    commit of its own back to the sandbox, so the agent's next submission still
+ *    fast-forwards the branch; and opens or updates the branch's pull request.
  *
  * Every outcome is recorded with a fixed code; nothing the agent wrote enters the log.
  */
@@ -41,6 +42,12 @@ export interface SubmitTask {
 
 export type ExportResult = "ok" | "empty" | "too_large" | "failed";
 
+/**
+ * How the control plane's own commit reached the sandbox: its branch fast-forwarded to it,
+ * or, since the agent had moved on, it waits at `refs/sf/published`; or it couldn't.
+ */
+export type HandBackResult = "fast_forwarded" | "fetched" | "failed";
+
 export interface SubmitContext {
 	readonly log: EventLog;
 	readonly task: SubmitTask;
@@ -49,6 +56,12 @@ export interface SubmitContext {
 	readonly scanner: Scanner;
 	/** Writes the sandbox's commits since the base to `file`, as a git bundle. */
 	readonly exportBundle: (file: string) => Promise<ExportResult>;
+	/**
+	 * Gives the sandbox the bundle at `file`, whose one ref, `ref`, is the pushed commit on
+	 * top of the sandbox's `head`: fetched to `refs/sf/published`, and fast-forwarded to if
+	 * the sandbox's HEAD is still `head`.
+	 */
+	readonly handBack: (file: string, ref: string, head: string) => Promise<HandBackResult>;
 }
 
 export interface Submission {
@@ -59,7 +72,7 @@ export interface Submission {
 export type SubmitRefusal = "invalid" | "empty" | "too_large" | "bundle" | "not_on_base" | "author" | "codeowners" | "writes" | "secret" | "not_fast_forward";
 
 export type SubmitOutcome =
-	| { readonly ok: true; readonly pullRequest: string; readonly commit: string; readonly lockfileRewritten: boolean }
+	| { readonly ok: true; readonly pullRequest: string; readonly commit: string; readonly lockfileRewritten: boolean; readonly workspace: "unchanged" | HandBackResult }
 	| { readonly ok: false; readonly code: SubmitRefusal; readonly detail: string };
 
 const TITLE_LIMIT = 200;
@@ -122,12 +135,17 @@ export async function submitWork(context: SubmitContext, submission: Submission)
 
 		const branch = taskBranch(task.taskId);
 		const published = await clone.fetchBranch(branch, `refs/sf/remote/${task.taskId}`);
-		if (published !== undefined && !(await clone.isAncestor(published, head))) return refuse("not_fast_forward", `the work does not fast-forward ${branch}`);
+		if (published !== undefined && !(await clone.isAncestor(published, head))) {
+			return refuse("not_fast_forward", `the work does not fast-forward ${branch}: build on the branch as last submitted, with any commit the control plane added (refs/sf/published)`);
+		}
 		await context.publisher.push(clone, head, branch);
+		// The commit the control plane added must reach the sandbox before anything else can fail.
+		const workspace = head === incoming ? "unchanged" : await handBack(context, incoming, head, dir);
 		const pullRequest = await context.publisher.pullRequest(branch, title, body);
 		const commits = Number((await clone.run(["rev-list", "--count", range])).trim());
-		record("change.submitted", { branch, commit: head, commits, paths: paths.length, lockfile_rewritten: head !== incoming, pull_request: pullRequest });
-		return { ok: true, pullRequest, commit: head, lockfileRewritten: head !== incoming };
+		const lockfileRewritten = head !== incoming;
+		record("change.submitted", { branch, commit: head, commits, paths: paths.length, lockfile_rewritten: lockfileRewritten, workspace, pull_request: pullRequest });
+		return { ok: true, pullRequest, commit: head, lockfileRewritten, workspace };
 	} finally {
 		await rm(dir, { recursive: true, force: true });
 	}
@@ -161,4 +179,13 @@ async function rewriteLockfiles(context: SubmitContext, incoming: string, lockfi
 	for (const { path, mode, blob } of changed) await clone.run(["update-index", "--cacheinfo", `${mode},${blob},${path}`], { env });
 	const tree = (await clone.run(["write-tree"], { env })).trim();
 	return (await clone.run(["commit-tree", tree, "-p", incoming, "-F", "-"], { env, stdin: LOCKFILE_MESSAGE })).trim();
+}
+
+/** Hands `head`, the control plane's commit on top of the sandbox's `incoming`, back to the sandbox. */
+async function handBack(context: SubmitContext, incoming: string, head: string, dir: string): Promise<HandBackResult> {
+	const ref = `refs/sf/published/${context.task.taskId}`;
+	const file = join(dir, "published.bundle");
+	await context.clone.run(["update-ref", ref, head]);
+	await context.clone.run(["bundle", "create", "--quiet", file, ref, `^${incoming}`]);
+	return context.handBack(file, ref, incoming);
 }
