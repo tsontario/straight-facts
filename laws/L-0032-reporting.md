@@ -27,5 +27,6 @@ A self-contained interruption (clause 3) can be resolved without the human havin
 ## Enforcement
 
 - **In force:** none (advisory).
+- **Built, not yet in force at runtime:** the approvals channel (`src/approvals/`) delivers each pending interruption once, as an issue in the private approvals repository, and reports each halt in force there. `request_approval` refuses a request without the decision, the options, a recommendation and the evidence (clause 3). No orchestrator starts sessions through the launcher yet.
 - **Planned:**
-  - Notifications go through a single runtime channel that accepts only the categories in clause 2 and rejects incomplete interruption payloads.
+  - The channel accepts only the categories in clause 2.

@@ -32,12 +32,14 @@ Declaring network defaults per task kind places them in the protected core along
     - a session holds no host credentials and never sees its task's token;
     - the gateway refuses private and Docker addresses, CONNECT to any port but 443, and mismatched SNI;
     - each read-only endpoint refuses every method but `GET` and `HEAD`.
+  - The approvals channel's tests and the launcher's show that a task's network grows beyond its kind's profile only once an approver has approved it (clause 5, [L-0006](L-0006-reserved-actions.md)).
   - Limit: an agent session run directly on the approver's Mac, outside the launcher, holds the host's credentials. Clauses 1 to 3 hold only for sessions the launcher starts (decision 0002 §7).
   - Limit: `developer.mozilla.org`, `www.w3.org` and `www.npmjs.com` accept writes from anyone who holds a session cookie for them. The approver accepted this for these three hosts (decision 0002 §7).
   - Limit: `raw.githubusercontent.com`, `www.typescriptlang.org` and `tc39.es` also serve any GitHub Pages site the Host header names. The approver accepted this, because the content is static and read-only (decision 0002 §7).
 - **Built, not yet in force at runtime:**
   - The launcher (`src/launcher/`) starts each session in its own sandbox behind its own gateway, with the network profile the task's kind declares (clause 2). The model token it gives a task's gateway expires when the task ends (clause 4).
   - The workspace is data (decision 0002 §5). A sandbox, not the control plane, fills it from a bundle of the task's base commit. The agent's work leaves only through the `submit_work` tool (`src/changes/`): git in the sandbox bundles it with the workspace's hooks and fsmonitor off, and the control plane fetches the bundle into a bare clone of its own.
+  - GitHub would fetch an image from any host, outside the task's network profile (clause 2), whenever someone views it. So `submit_work` refuses images and other media in a pull request's title or body, and any commit that makes a Markdown file show one from outside the repository. It doesn't read other markup GitHub renders, such as reStructuredText or AsciiDoc. The approvals channel shows an agent's text only in code blocks, which GitHub renders without fetching anything.
   - No orchestrator starts sessions through the launcher yet.
 - **Planned:**
   - Every session the factory starts, verifiers included, goes through the launcher (`runtime`).

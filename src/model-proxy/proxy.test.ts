@@ -245,6 +245,55 @@ describe("the model proxy", () => {
 		expect(events("model.reserved")).toEqual([]);
 	});
 
+	test("a raised task budget covers a call it refused before", async () => {
+		start({ task: { nanoUsd: RESERVED.nanoUsd - 1, tokens: LARGE.tokens } });
+		expect((await call()).status).toBe(403);
+		expect(proxy?.raiseTaskBudget("task-1", { nanoUsd: 1, tokens: 0 })).toEqual({ nanoUsd: RESERVED.nanoUsd, tokens: LARGE.tokens });
+		const response = await call();
+		expect([response.status, await response.text()]).toEqual([200, START + REST]);
+		expect(events("model.call")).toHaveLength(1);
+	});
+
+	test("the lane budget still caps a task whose budget was raised", async () => {
+		const tooSmall: Amount = { nanoUsd: RESERVED.nanoUsd - 1, tokens: LARGE.tokens };
+		start({ task: tooSmall, lane: tooSmall });
+		proxy?.raiseTaskBudget("task-1", LARGE);
+		const response = await call();
+		expect([response.status, ((await response.json()) as { error: { message: string } }).error.message]).toEqual([
+			403,
+			"the lane lane-0001 budget cannot cover this call",
+		]);
+		expect(received.filter(request => request.path === "/v1/messages")).toEqual([]);
+	});
+
+	test("refuses to raise an unknown task or by an invalid amount, and changes nothing", async () => {
+		start({ task: { nanoUsd: RESERVED.nanoUsd - 1, tokens: LARGE.tokens } });
+		const raise = (task: string, add: Amount): unknown => {
+			try {
+				return proxy?.raiseTaskBudget(task, add);
+			} catch (error) {
+				return error instanceof Error ? error.message : error;
+			}
+		};
+		const unknown = "no registered task";
+		const invalid = "a budget raise needs non-negative whole nanoUsd and tokens, not both zero";
+		expect([
+			raise("task-2", { nanoUsd: 1, tokens: 0 }),
+			// The task's id, not its token, names it.
+			raise(TOKEN, { nanoUsd: 1, tokens: 0 }),
+			raise("task-1", { nanoUsd: -1, tokens: 5 }),
+			raise("task-1", { nanoUsd: 5, tokens: -1 }),
+			raise("task-1", { nanoUsd: 0.5, tokens: 0 }),
+			raise("task-1", { nanoUsd: 0, tokens: Number.NaN }),
+			raise("task-1", { nanoUsd: 0, tokens: 0 }),
+		]).toEqual([`${unknown} "task-2"`, `${unknown} ${JSON.stringify(TOKEN)}`, invalid, invalid, invalid, invalid, invalid]);
+		const response = await call();
+		expect([response.status, ((await response.json()) as { error: { message: string } }).error.message]).toEqual([
+			403,
+			"the task task-1 budget cannot cover this call",
+		]);
+	});
+
 	test("refuses server-side tools, url sources and unknown fields before counting anything", async () => {
 		start();
 		const bodies = [

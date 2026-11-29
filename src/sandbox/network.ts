@@ -1,7 +1,7 @@
 import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, normalize } from "node:path";
-import { CONFIG_PATH, type GatewayConfig, type GatewayProfile } from "../gateway/config";
+import { CONFIG_PATH, parseGatewayConfig, type GatewayConfig, type GatewayProfile } from "../gateway/config";
 import { GATEWAY_HOST } from "../gateway/endpoints";
 import { HALT_MOUNT } from "../gateway/halt";
 import { IMAGE, LABELS, SandboxError, clearedProxyEnv, dockerClientEnv, validateTask } from "./sandbox";
@@ -37,6 +37,13 @@ export interface TaskNetwork {
 	readonly gateway: string;
 	/** The gateway's decision log so far, one JSON line per decision. */
 	logs(): Promise<string>;
+	/**
+	 * Adds hosts, methods and read-only endpoints to the task's profile, after an
+	 * approver approved them, restarts the gateway on the widened profile and
+	 * returns it. A profile the gateway would refuse changes nothing; one it can't be
+	 * restarted on is put back as it was, and the gateway restarted on that.
+	 */
+	widen(extra: { readonly hosts?: readonly string[]; readonly methods?: readonly string[]; readonly readOnly?: readonly string[] }): Promise<GatewayProfile>;
 	/** Removes the gateway, both networks and the gateway's config. */
 	stop(): Promise<void>;
 }
@@ -137,12 +144,63 @@ export async function startTaskNetwork(gatewayImage: string, spec: TaskNetworkSp
 		throw error;
 	}
 	const container = created.container;
-	return { name, gateway, logs: () => docker(["logs", container]), stop };
+	let current = config;
+	const widenOnce = async (extra: Parameters<TaskNetwork["widen"]>[0]): Promise<GatewayProfile> => {
+		const union = (have: readonly string[], add: readonly string[] = []): string[] => [...new Set([...have, ...add])];
+		const profile: GatewayProfile = {
+			name: current.profile.name,
+			hosts: union(current.profile.hosts, extra.hosts),
+			methods: union(current.profile.methods, extra.methods),
+			readOnly: union(current.profile.readOnly, extra.readOnly),
+		};
+		const next: GatewayConfig = { ...current, profile };
+		const text = JSON.stringify(next);
+		try {
+			parseGatewayConfig(text);
+		} catch (error) {
+			throw new SandboxError(`the widened profile is invalid: ${error instanceof Error ? error.message : String(error)}`);
+		}
+		// Rewritten in place: the mount binds this file's inode, so a renamed replacement
+		// would leave the gateway reading the old one. The gateway reads its profile only
+		// when it starts.
+		const restartOn = async (config: string): Promise<void> => {
+			await writeFile(configFile, config);
+			await docker(["restart", container]);
+			// Every line the old process logged, its `gateway.started` among them, came before it finished.
+			const finished = (await docker(["inspect", "--format", "{{.State.FinishedAt}}", container])).trim();
+			await waitForStart(container, finished);
+		};
+		try {
+			await restartOn(text);
+		} catch (error) {
+			// No profile stays in force that the gateway wasn't seen to start on. If even this
+			// fails, the gateway is down, and the task reaches nothing.
+			await restartOn(JSON.stringify(current)).catch(() => {});
+			throw error;
+		}
+		current = next;
+		return profile;
+	};
+	// One widening at a time, each building on the last.
+	let widening: Promise<unknown> = Promise.resolve();
+	const widen = (extra: Parameters<TaskNetwork["widen"]>[0]): Promise<GatewayProfile> => {
+		const widened = widening.then(() => widenOnce(extra));
+		widening = widened.catch(() => {});
+		return widened;
+	};
+	return { name, gateway, logs: () => docker(["logs", container]), widen, stop };
 }
 
-/** Waits for the gateway's `gateway.started` log line, which it writes once it is listening. */
-async function waitForStart(gateway: string): Promise<void> {
-	const follow = Bun.spawn(["docker", "logs", "--follow", gateway], { stdout: "pipe", stderr: "pipe", env: dockerClientEnv() });
+/**
+ * Waits for the gateway's `gateway.started` log line, which it writes once it is
+ * listening. `since`, a Docker timestamp, skips the lines of an earlier run.
+ */
+async function waitForStart(gateway: string, since?: string): Promise<void> {
+	const follow = Bun.spawn(["docker", "logs", "--follow", ...(since ? ["--since", since] : []), gateway], {
+		stdout: "pipe",
+		stderr: "pipe",
+		env: dockerClientEnv(),
+	});
 	const timer = setTimeout(() => follow.kill(), START_TIMEOUT_MS);
 	let seen = "";
 	try {

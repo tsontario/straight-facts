@@ -69,7 +69,7 @@ beforeEach(() => {
 	mkdirSync(join(seed, "protected"), { recursive: true });
 	mkdirSync(join(seed, ".github"), { recursive: true });
 	sh(root, ["init", "--quiet", "-b", "main", seed]);
-	writeFileSync(join(seed, "README.md"), "# project\n");
+	writeFileSync(join(seed, "README.md"), "# project\n\n![build](https://ci.example/badge.svg)\n");
 	writeFileSync(join(seed, ".github/CODEOWNERS"), "/protected/ @approver\n/.github/ @approver\n");
 	writeFileSync(join(seed, "protected/rules.md"), "rules\n");
 	sh(seed, ["add", "."]);
@@ -383,6 +383,63 @@ test("refuses mentions of people and references to other repositories in the pul
 	expect(await submit(feature, { submission: { title: "A change", body: quiet } })).toMatchObject({ ok: true });
 	commit({ "b.ts": "2\n" }, "Fixes other/repo#1");
 	expect(await submit(feature)).toMatchObject({ ok: false, code: "references" });
+});
+
+test("refuses images and other media in the pull request, which GitHub would fetch when anyone looks", async () => {
+	const feature = kindOf(KINDS, "feature");
+	commit({ "a.ts": "1\n" });
+	const shown = ["![x](https://h.example/a?d=1)", "![x][ref]\n\n[ref]: https://h.example/a", '<img src="https://h.example/a">', "< IMG src=x>", "<image src=x>", "<picture><source srcset=x>", "<video src=x>", "<audio src=x>"];
+	for (const body of shown) expect(await submit(feature, { submission: { title: "A change", body } })).toMatchObject({ ok: false, code: "media" });
+	expect(await submit(feature, { submission: { title: "![x](https://h.example/a)", body: "" } })).toMatchObject({ ok: false, code: "media" });
+	// A link is followed only by someone who clicks it, and `!` or `<` alone is prose.
+	const quiet = "See [the docs](https://h.example/a)! x < y, <imgs> and <sources> aside.";
+	expect(await submit(feature, { submission: { title: "A change", body: quiet } })).toMatchObject({ ok: true });
+});
+
+test("refuses images from outside the repository that a Markdown file newly shows, at any commit", async () => {
+	const docs = kindOf(KINDS, "docs");
+	const shown = [
+		"![x](https://h.example/a?d=1)",
+		"![x][r]\n\n> [r]: //h.example/a",
+		"![x]\n\n- - [x]: https://h.example/a",
+		"![x]\n\n- > [x]: https://h.example/a",
+		"![x]\n\n1. 2. [x]: https://h.example/a",
+		"![x y]\n\n[x\ny]: https://h.example/a",
+		"![x]\n\n[note\n\n[x]: https://h.example/a",
+		"![a [b](c) d](https://h.example/a)",
+		"![x][ẞ]\n\n[SS]: https://h.example/a",
+		"![x][r]\n\n[r]: https://h.example/a\n[r]: docs/a.png",
+		// Raw HTML outranks a code span, so this backtick opens none, and the image is real.
+		"![a<span title='`'>](https://h.example/a) `",
+		"![`a]`](https:h.example/a)",
+		'<img alt="a>b" src="https://h.example/a">',
+		'<img src="a.png"src="https://h.example/a">',
+		'<picture><source srcset="a.png 1x, https://h.example/a 2x"></picture>',
+		'<image src="https://h.example/a">',
+	];
+	for (const image of shown) {
+		sh(work, ["reset", "--quiet", "--hard", base]);
+		commit({ "docs/guide.md": `# guide\n\n${image}\n` });
+		expect(await submit(docs)).toMatchObject({ ok: false, code: "media" });
+	}
+	// An image a later commit takes out was still shown at the commit that added it.
+	sh(work, ["reset", "--quiet", "--hard", base]);
+	commit({ "docs/guide.md": "![x](https://h.example/a)\n" });
+	commit({ "docs/guide.md": "no image\n" });
+	const outcome = await submit(docs);
+	expect(outcome.ok ? "" : outcome.detail).toContain("docs/guide.md: https://h.example/a");
+	// A root commit, from merging an unrelated history, shows every image it has anew.
+	sh(work, ["reset", "--quiet", "--hard", base]);
+	sh(work, ["checkout", "--quiet", "--orphan", "unrelated"]);
+	sh(work, ["rm", "-r", "-f", "--quiet", "."]);
+	const root = commit({ "docs/other.md": "![x](https://h.example/a)\n" });
+	sh(work, ["checkout", "--quiet", "--detach", base]);
+	sh(work, ["merge", "--quiet", "--allow-unrelated-histories", "--no-edit", root], BOT);
+	expect(await submit(docs)).toMatchObject({ ok: false, code: "media" });
+	// The base's badge may stay; images from the repository, and links, may be added.
+	sh(work, ["reset", "--quiet", "--hard", base]);
+	commit({ "README.md": "# project\n\n![build](https://ci.example/badge.svg)\n\n![flow](docs/flow.png) See [the docs](https://h.example/a).\n" });
+	expect(await submit(docs)).toMatchObject({ ok: true });
 });
 
 test("refuses work too large to read once inflated, before reading it", async () => {
