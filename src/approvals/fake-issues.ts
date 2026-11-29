@@ -7,8 +7,12 @@ import type { IssueApi, IssueComment } from "./issues";
  */
 export class FakeIssues implements IssueApi {
 	readonly issues = new Map<number, { author: string; title: string; body: string; closed: boolean; comments: IssueComment[] }>();
+	/** When each comment was last written, as GitHub's `updated_at`. */
+	readonly #written = new Map<number, number>();
 	#nextIssue = 1;
 	#nextComment = 1_000;
+	/** Calls that read comments, so a test can count them. */
+	reads = 0;
 
 	async open(title: string, body: string): Promise<number> {
 		const number = this.#nextIssue++;
@@ -16,8 +20,9 @@ export class FakeIssues implements IssueApi {
 		return number;
 	}
 
-	async comments(issue: number): Promise<readonly IssueComment[]> {
-		return [...(this.issues.get(issue)?.comments ?? [])];
+	async commentsSince(since: Date): Promise<readonly IssueComment[]> {
+		this.reads += 1;
+		return [...this.issues.values()].flatMap(issue => issue.comments).filter(comment => (this.#written.get(comment.id) ?? 0) >= since.getTime());
 	}
 
 	async comment(id: number): Promise<IssueComment | undefined> {
@@ -44,6 +49,7 @@ export class FakeIssues implements IssueApi {
 		if (!found) throw new Error(`no issue #${issue}`);
 		const comment: IssueComment = { id: this.#nextComment++, issue, author, byUser, body };
 		found.comments.push(comment);
+		this.#written.set(comment.id, Date.now());
 		return comment;
 	}
 
@@ -54,6 +60,7 @@ export class FakeIssues implements IssueApi {
 			const found = issue.comments[at];
 			if (found) issue.comments[at] = { ...found, body };
 		}
+		this.#written.set(id, Date.now());
 	}
 
 	/** The factory's own replies on an issue. */

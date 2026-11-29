@@ -113,7 +113,7 @@ describe("refusing a task before anything starts", () => {
 			clone: async () => unused(),
 			publisher: { push: unused, pullRequest: unused },
 			scanner: { commits: unused, text: unused },
-			approvals: { open: unused, comments: unused, comment: unused, issue: unused, reply: unused, close: unused },
+			approvals: { open: unused, commentsSince: unused, comment: unused, issue: unused, reply: unused, close: unused },
 		};
 	}
 

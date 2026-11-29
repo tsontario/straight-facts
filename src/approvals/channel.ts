@@ -4,7 +4,7 @@ import { outsideReferences } from "../changes/checks";
 import type { Scanner } from "../changes/scan";
 import { HaltState, liftHalt, type HaltOptions } from "../halt/halt";
 import { isRecord } from "../util/guards";
-import type { IssueApi } from "./issues";
+import type { IssueApi, IssueComment } from "./issues";
 import { parseReply, unexpired } from "./replies";
 import { actionJson, describeAction, equivalenceKey, parseAction, type ApprovalRequest, type ReservedAction } from "./requests";
 
@@ -57,6 +57,8 @@ export interface ChannelState {
 	readonly delivered: ReadonlySet<number>;
 	/** Comments already acted on: decisions, lifts, and approvals a standing refusal blocked. */
 	readonly handled: ReadonlySet<number>;
+	/** Approving comments some action has already been taken or failed on. */
+	readonly used: ReadonlySet<number>;
 }
 
 /** Replays the channel's state from the log. Decisions count only under an approver's name. */
@@ -67,12 +69,14 @@ export function channelState(log: EventLog, approvers: ReadonlySet<string>): Cha
 	const reportedHalts = new Set<number>();
 	const delivered = new Set<number>();
 	const handled = new Set<number>();
+	const used = new Set<number>();
 	for (const event of log.read()) {
 		const payload = event.payload;
 		if (!isRecord(payload)) continue;
 		const record = typeof payload.request === "string" ? requests.get(payload.request) : undefined;
 		const comment = typeof payload.comment === "number" ? payload.comment : undefined;
-		if (event.type === "approval.requested" && event.actor === "control-plane" && typeof payload.request === "string" && typeof payload.issue === "number" && event.task && event.lane) {
+		// Only a request's first record counts: a later one with the same id can't reset its decision or outcome.
+		if (event.type === "approval.requested" && event.actor === "control-plane" && typeof payload.request === "string" && !requests.has(payload.request) && typeof payload.issue === "number" && event.task && event.lane) {
 			let action: ReservedAction;
 			try {
 				action = parseAction(payload.action);
@@ -89,7 +93,8 @@ export function channelState(log: EventLog, approvers: ReadonlySet<string>): Cha
 			else if (event.type === "approval.refused") record.decision = { kind: "refused", approver: event.actor, comment };
 			else if (event.type === "approval.withdrawn") record.withdrawn = true;
 		} else if (event.actor === "control-plane" && record && (event.type === "reserved.taken" || event.type === "reserved.failed")) {
-			record.outcome = event.type === "reserved.taken" ? "taken" : "failed";
+			record.outcome ??= event.type === "reserved.taken" ? "taken" : "failed";
+			if (comment !== undefined) used.add(comment);
 		} else if (event.actor === "control-plane" && event.type === "approvals.closed" && typeof payload.issue === "number") {
 			const closed = byIssue.get(payload.issue) ?? haltIssues.get(payload.issue);
 			if (closed) closed.closed = true;
@@ -104,7 +109,7 @@ export function channelState(log: EventLog, approvers: ReadonlySet<string>): Cha
 			handled.add(comment);
 		}
 	}
-	return { requests, byIssue, haltIssues, reportedHalts, delivered, handled };
+	return { requests, byIssue, haltIssues, reportedHalts, delivered, handled, used };
 }
 
 /** The refusals still standing for `key`: refused, and not withdrawn. */
@@ -166,8 +171,14 @@ function requestTitle(task: string, action: ReservedAction): string {
 	return title.length > TITLE_LIMIT ? `${title.slice(0, TITLE_LIMIT - 1)}…` : title;
 }
 
+/** Text shown exactly as written, never rendered: fenced by more backticks than any run in it. */
+export function verbatim(text: string): string {
+	const longest = Math.max(2, ...[...text.matchAll(/`+/g)].map(run => run[0].length));
+	const fence = "`".repeat(longest + 1);
+	return `${fence}text\n${text}\n${fence}`;
+}
+
 function requestBody(id: string, task: RequestContext["task"], request: ApprovalRequest, cited: readonly RequestRecord[]): string {
-	const quote = (text: string): string => text.split("\n").map(line => `> ${line}`).join("\n");
 	return [
 		`Task \`${task.taskId}\` in \`${task.laneId}\` asks to **${describeAction(request.action)}**.`,
 		"",
@@ -176,19 +187,19 @@ function requestBody(id: string, task: RequestContext["task"], request: Approval
 			: []),
 		"Reply with `/approve until YYYY-MM-DD` to approve exactly this action until the end of that day (UTC), or `/refuse`.",
 		"",
-		"The rest is written by the agent:",
+		"The rest is written by the agent, and shown as written:",
 		"",
 		"**Decision**",
-		quote(request.decision),
+		verbatim(request.decision),
 		"",
 		"**Options**",
-		...request.options.map((option, index) => `${index + 1}. ${option.replaceAll("\n", " ")}`),
+		verbatim(request.options.map((option, index) => `${index + 1}. ${option}`).join("\n")),
 		"",
 		"**Recommendation**",
-		quote(request.recommendation),
+		verbatim(request.recommendation),
 		"",
 		"**Evidence**",
-		quote(request.evidence),
+		verbatim(request.evidence),
 		"",
 		"---",
 		`\`${actionLine(id, request.action)}\``,
@@ -201,79 +212,134 @@ export interface ChannelContext {
 	readonly issues: IssueApi;
 	readonly halt: HaltOptions;
 	readonly now?: () => Date;
+	/**
+	 * Where the last pass without errors started. A pass reads the comments written since
+	 * then, all in one call, or, without it, those of the last 400 days, which is longer
+	 * than any approval lasts. `syncChannel` moves it forward.
+	 */
+	readonly cursor?: { since?: Date };
+	/** Hears what went wrong with one issue; the pass goes on with the others. */
+	readonly onError?: (issue: number, error: unknown) => void;
 }
 
-/** One pass over the channel: deliver what's pending, then read and act on approvers' replies. */
+/** A comment edited or posted this close to the cursor is read again, for clock skew. */
+const CURSOR_OVERLAP_MS = 5 * 60_000;
+const LOOK_BACK_MS = 400 * 86_400_000;
+
+/**
+ * One pass over the channel. Halts come first, so that nothing else, even an issue GitHub
+ * can no longer serve, keeps a lift from being read. Each issue's trouble is its own.
+ */
 export async function syncChannel(context: ChannelContext): Promise<void> {
 	const { log, approvers, issues } = context;
 	const now = context.now?.() ?? new Date();
-	await deliverInterruptions(context);
-	await reportHalts(context);
-	const state = channelState(log, approvers);
+	const started = new Date();
+	let complete = true;
+	const guarded = async (issue: number, work: () => Promise<void>): Promise<void> => {
+		try {
+			await work();
+		} catch (error) {
+			complete = false;
+			context.onError?.(issue, error);
+		}
+	};
 	const closeIssue = async (issue: number): Promise<void> => {
 		await issues.close(issue);
 		log.append({ type: "approvals.closed", actor: "control-plane", payload: { issue } });
 	};
 
-	for (const record of state.requests.values()) {
-		if (record.closed) continue;
-		if (record.outcome !== undefined) {
-			await issues.reply(record.issue, record.outcome === "taken" ? "Carried out." : "Not carried out: the approval expired, or the action failed. The task can ask again.");
-			await closeIssue(record.issue);
-			continue;
-		}
-		if (record.decision?.kind === "granted" && !unexpired(record.decision.until, now)) {
-			// Granted, but its session never carried it out in time: it lapses.
-			log.append({ type: "reserved.failed", actor: "control-plane", task: record.task, lane: record.lane, payload: { request: record.request, code: "expired" } });
-			continue;
-		}
-		for (const comment of await issues.comments(record.issue)) {
+	await guarded(0, () => reportHalts(context));
+	let state = channelState(log, approvers);
+	const replies = new Map<number, IssueComment[]>();
+	const since = context.cursor?.since ? new Date(context.cursor.since.getTime() - CURSOR_OVERLAP_MS) : new Date(started.getTime() - LOOK_BACK_MS);
+	await guarded(0, async () => {
+		for (const comment of await issues.commentsSince(since)) replies.set(comment.issue, [...(replies.get(comment.issue) ?? []), comment]);
+	});
+	/** An approver's replies on `issue` not yet acted on. */
+	const fresh = (issue: number): { comment: IssueComment; approver: string }[] =>
+		(replies.get(issue) ?? []).flatMap(comment => {
 			const approver = rosterHandle(approvers, comment.author);
-			if (!comment.byUser || approver === undefined || state.handled.has(comment.id)) continue;
-			const reply = parseReply(comment.body, now);
-			const decided = record.decision;
-			if (reply?.command === "approve" && decided === undefined) {
-				const blocking = record.cites.map(cite => state.requests.get(cite)).filter(cited => cited !== undefined && cited.decision?.kind === "refused" && !cited.withdrawn);
-				const others = blocking.filter(cited => cited?.decision?.approver !== approver);
-				if (others.length > 0) {
-					// Recorded, so the approver gets this answer once, not at every pass.
-					log.append({ type: "approval.blocked", actor: "control-plane", task: record.task, lane: record.lane, payload: { request: record.request, comment: comment.id } });
-					await issues.reply(record.issue, `Not approved: ${others.map(cited => `${cited?.decision?.approver}'s refusal on #${cited?.issue}`).join(", ")} still stands. Only they can withdraw it.`);
-					continue;
-				}
-				for (const cited of blocking) log.append({ type: "approval.withdrawn", actor: approver, task: record.task, lane: record.lane, payload: { request: cited?.request ?? "", comment: comment.id } });
-				log.append({ type: "approval.granted", actor: approver, task: record.task, lane: record.lane, payload: { request: record.request, comment: comment.id, until: reply.until } });
-				await issues.reply(record.issue, `Approved by ${approver} until ${reply.until}. The control plane carries it out while the task's session runs.`);
-				record.decision = { kind: "granted", approver, comment: comment.id, until: reply.until };
-			} else if (reply?.command === "refuse" && decided?.kind !== "refused") {
-				log.append({ type: "approval.refused", actor: approver, task: record.task, lane: record.lane, payload: { request: record.request, comment: comment.id } });
-				await issues.reply(record.issue, `Refused by ${approver}. The refusal binds until ${approver} withdraws it with \`/withdraw\` here.`);
-				record.decision = { kind: "refused", approver, comment: comment.id };
-			} else if (reply?.command === "withdraw" && decided?.kind === "refused" && decided.approver === approver && !record.withdrawn) {
-				log.append({ type: "approval.withdrawn", actor: approver, task: record.task, lane: record.lane, payload: { request: record.request, comment: comment.id } });
-				await issues.reply(record.issue, `Refusal withdrawn by ${approver}. The task may ask again.`);
-				record.withdrawn = true;
-				await closeIssue(record.issue);
-			}
-		}
-	}
+			return comment.byUser && approver !== undefined && !state.handled.has(comment.id) ? [{ comment, approver }] : [];
+		});
 
 	const active = new HaltState(log, approvers).refresh().scopes;
 	for (const [issue, halt] of state.haltIssues) {
 		if (halt.closed) continue;
-		if (!active.includes(halt.scope)) {
-			await issues.reply(issue, "The halt is no longer in force.");
+		await guarded(issue, async () => {
+			if (!active.includes(halt.scope)) {
+				await issues.reply(issue, "The halt is no longer in force.");
+				await closeIssue(issue);
+				return;
+			}
+			const lift = fresh(issue).find(({ comment }) => parseReply(comment.body, now)?.command === "lift");
+			if (!lift) return;
+			await liftHalt(context.halt, halt.scope, lift.approver, lift.comment.id);
+			await issues.reply(issue, `Lifted by ${lift.approver}.`);
 			await closeIssue(issue);
-			continue;
+		});
+	}
+
+	await guarded(0, () => deliverInterruptions(context));
+	state = channelState(log, approvers);
+	for (const record of state.requests.values()) {
+		if (record.closed) continue;
+		await guarded(record.issue, async () => {
+			if (record.outcome !== undefined) {
+				await issues.reply(record.issue, record.outcome === "taken" ? "Carried out." : "Not carried out: the approval expired, or the action failed. The task can ask again.");
+				await closeIssue(record.issue);
+				return;
+			}
+			if (record.decision?.kind === "granted" && !unexpired(record.decision.until, now)) {
+				// Granted, but its session never carried it out in time: it lapses.
+				log.append({ type: "reserved.failed", actor: "control-plane", task: record.task, lane: record.lane, payload: { request: record.request, code: "expired" } });
+				return;
+			}
+			for (const { comment, approver } of fresh(record.issue)) await decide(context, state, record, comment, approver, now, closeIssue);
+		});
+	}
+	if (complete && context.cursor) context.cursor.since = started;
+}
+
+/** Acts on one approver's reply to a request. */
+async function decide(
+	context: ChannelContext,
+	state: ChannelState,
+	record: RequestRecord,
+	comment: IssueComment,
+	approver: string,
+	now: Date,
+	closeIssue: (issue: number) => Promise<void>,
+): Promise<void> {
+	const { log, issues } = context;
+	const reply = parseReply(comment.body, now);
+	const decided = record.decision;
+	const event = { task: record.task, lane: record.lane };
+	if (reply?.command === "approve" && decided === undefined) {
+		// Every refusal still standing for the same thing binds, whenever it came (L-0006 §4).
+		const standing = standingRefusals(state, record.key).filter(other => other.request !== record.request);
+		const others = standing.filter(other => other.decision?.approver !== approver);
+		if (others.length > 0) {
+			// Recorded, so the approver gets this answer once, not at every pass.
+			log.append({ type: "approval.blocked", actor: "control-plane", ...event, payload: { request: record.request, comment: comment.id } });
+			await issues.reply(record.issue, `Not approved: ${others.map(other => `${other.decision?.approver}'s refusal on #${other.issue}`).join(", ")} still stands. Only they can withdraw it.`);
+			return;
 		}
-		for (const comment of await issues.comments(issue)) {
-			const approver = rosterHandle(approvers, comment.author);
-			if (!comment.byUser || approver === undefined || state.handled.has(comment.id) || parseReply(comment.body, now)?.command !== "lift") continue;
-			await liftHalt(context.halt, halt.scope, approver, comment.id);
-			await issues.reply(issue, `Lifted by ${approver}.`);
-			await closeIssue(issue);
-			break;
+		for (const own of standing) {
+			log.append({ type: "approval.withdrawn", actor: approver, ...event, payload: { request: own.request, comment: comment.id } });
+			own.withdrawn = true;
 		}
+		log.append({ type: "approval.granted", actor: approver, ...event, payload: { request: record.request, comment: comment.id, until: reply.until } });
+		await issues.reply(record.issue, `Approved by ${approver} until ${reply.until}. The control plane carries it out while the task's session runs.`);
+		record.decision = { kind: "granted", approver, comment: comment.id, until: reply.until };
+	} else if (reply?.command === "refuse" && decided?.kind !== "refused") {
+		log.append({ type: "approval.refused", actor: approver, ...event, payload: { request: record.request, comment: comment.id } });
+		await issues.reply(record.issue, `Refused by ${approver}. The refusal binds until ${approver} withdraws it with \`/withdraw\` here.`);
+		record.decision = { kind: "refused", approver, comment: comment.id };
+	} else if (reply?.command === "withdraw" && decided?.kind === "refused" && decided.approver === approver && !record.withdrawn) {
+		log.append({ type: "approval.withdrawn", actor: approver, ...event, payload: { request: record.request, comment: comment.id } });
+		await issues.reply(record.issue, `Refusal withdrawn by ${approver}. The task may ask again.`);
+		record.withdrawn = true;
+		await closeIssue(record.issue);
 	}
 }
 
