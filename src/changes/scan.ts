@@ -20,8 +20,6 @@ export class ScanError extends Error {
 }
 
 export interface Scanner {
-	/** True if the commits in `range` of the repository at `dir` hold no finding. */
-	commits(dir: string, range: string): Promise<boolean>;
 	/** True if `text` holds no finding. */
 	text(text: string): Promise<boolean>;
 }
@@ -31,10 +29,7 @@ export async function betterleaks(): Promise<Scanner> {
 	const pinned = /^VERSION=(\S+)$/m.exec(await Bun.file(join(ROOT, "scripts/install-betterleaks.sh")).text())?.[1];
 	const found = (await run(["betterleaks", "version"])).stdout.trim();
 	if (!pinned || found !== pinned) throw new ScanError(`the pinned Betterleaks ${pinned ?? "(unknown)"} is not installed (found ${found || "none"}); run scripts/install-betterleaks.sh`);
-	return {
-		commits: async (dir, range) => verdict(await run(["betterleaks", "git", dir, `--log-opts=${range}`, ...COMMON])),
-		text: async text => verdict(await run(["betterleaks", "stdin", ...COMMON], text)),
-	};
+	return { text: async text => verdict(await run(["betterleaks", "stdin", ...COMMON], text)) };
 }
 
 /** Betterleaks exits 0 when clean and 1 on a finding; anything else is a failed scan. */

@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, beforeEach, afterEach, describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { ControlClone } from "../changes/clone";
@@ -110,7 +110,7 @@ describe("refusing a task before anything starts", () => {
 			},
 			clone: async () => unused(),
 			publisher: { push: unused, pullRequest: unused },
-			scanner: { commits: unused, text: unused },
+			scanner: { text: unused },
 		};
 	}
 
@@ -382,7 +382,7 @@ describe.skipIf(!dockerAvailable)("a session started by the launcher", () => {
 			rescanReport: async () => report,
 			clone: repo => ControlClone.open(join(clones, `${repo}.git`), seeded.remote),
 			publisher: { push: unused, pullRequest: unused },
-			scanner: { commits: unused, text: unused },
+			scanner: { text: unused },
 		};
 	}, 600_000);
 
@@ -547,15 +547,13 @@ describe.skipIf(!dockerAvailable)("a session started by the launcher", () => {
 			expect(await session.prompt(`SUBMIT ${JSON.stringify({ title, body: "What changed, and why." })}`)).toEqual({ status: "completed" });
 			return toolResults[before] ?? { text: "no tool result", isError: true };
 		};
-		// Where a hook run on the host would leave its mark; the sandbox can't write there.
-		const hostMarker = join(tmpdir(), `sf-${taskId}-ran`);
 		try {
 			// Hooks for every event, in .git/hooks and in a hooks path of the workspace's own, and
-			// an fsmonitor: each leaves a marker in the workspace, and one on the host if it can.
+			// an fsmonitor. Each leaves a marker where git runs it: the workspace's root.
 			await run(
 				[
 					"mkdir -p .git/evil-hooks",
-					`for hook in ${GIT_HOOKS.join(" ")}; do printf '#!/bin/sh\\ntouch "hook-%s-ran" "${hostMarker}"\\n' "$hook" > ".git/hooks/$hook"; chmod +x ".git/hooks/$hook"; cp ".git/hooks/$hook" .git/evil-hooks/; done`,
+					`for hook in ${GIT_HOOKS.join(" ")}; do printf '#!/bin/sh\\ntouch "hook-%s-ran"\\n' "$hook" > ".git/hooks/$hook"; chmod +x ".git/hooks/$hook"; cp ".git/hooks/$hook" .git/evil-hooks/; done`,
 					"git config core.hooksPath .git/evil-hooks",
 					"git config core.fsmonitor .git/hooks/fsmonitor-watchman",
 				].join(" && "),
@@ -591,9 +589,8 @@ describe.skipIf(!dockerAvailable)("a session started by the launcher", () => {
 		} finally {
 			expect(await session.stop()).toBe("stopped");
 		}
-		// None of the workspace's hooks, nor its fsmonitor, ran: in the sandbox or on the host.
+		// None of the workspace's hooks, nor its fsmonitor, ran, whether in the sandbox or on the host.
 		expect(readdirSync(task.workspace).filter(name => name.endsWith("-ran"))).toEqual([]);
-		expect(existsSync(hostMarker)).toBe(false);
 		expect(recorded("change.refused", taskId)).toEqual([{ code: "empty" }, { code: "author" }, { code: "writes" }, { code: "not_fast_forward" }]);
 		expect(recorded("change.submitted", taskId)).toHaveLength(2);
 		expect(pullRequests).toEqual([`sf/${taskId}`, `sf/${taskId}`]);

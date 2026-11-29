@@ -13,7 +13,7 @@ import { safeConfig } from "./git";
  */
 
 export interface Publisher {
-	/** Pushes `commit` to `branch`, never forcing: the remote refuses anything but a fast-forward. */
+	/** Pushes `commit` to `branch` on the clone's remote, never forcing: the remote refuses anything but a fast-forward. */
 	push(clone: ControlClone, commit: string, branch: string): Promise<void>;
 	/** Opens the branch's pull request against `main`, or updates its title and body; returns its URL. */
 	pullRequest(branch: string, title: string, body: string): Promise<string>;
@@ -24,12 +24,16 @@ export class PublishError extends Error {
 }
 
 const ROOT = join(import.meta.dir, "../..");
+/** The one remote the factory App publishes to. */
+export const FACTORY_REMOTE = `https://github.com/${SOURCE_REPO}.git`;
 
 /** The factory App's publisher. `scripts/as-factory.sh` mints tokens for this repository alone. */
 export function factoryPublisher(): Publisher {
 	return {
 		async push(clone, commit, branch) {
-			await asFactory(["git", ...safeConfig(false), "-C", clone.dir, "push", "--quiet", `https://github.com/${SOURCE_REPO}.git`, `${commit}:refs/heads/${branch}`]);
+			// The checks ran against the clone's remote: that is where the work goes, and it must be ours.
+			if (clone.remote !== FACTORY_REMOTE) throw new PublishError(`the factory publishes only to ${FACTORY_REMOTE}, not ${clone.remote}`);
+			await asFactory(["git", ...safeConfig(false), "-C", clone.dir, "push", "--quiet", clone.remote, `${commit}:refs/heads/${branch}`]);
 		},
 		async pullRequest(branch, title, body) {
 			const dir = await mkdtemp(join(tmpdir(), "sf-pr-"));

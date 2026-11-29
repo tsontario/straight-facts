@@ -8,7 +8,7 @@ import { kindOf, parseTaxonomy, type TaskKind } from "../tasks/taxonomy";
 import { ControlClone } from "./clone";
 import type { Publisher } from "./publish";
 import { betterleaks, type Scanner } from "./scan";
-import { submitWork, taskBranch, type ExportResult, type HandBackResult, type SubmitContext } from "./submit";
+import { submitWork, taskBranch, type ExportResult, type HandBackResult, type Submission, type SubmitContext } from "./submit";
 
 const KINDS = parseTaxonomy(`
 required_for_all = []
@@ -100,17 +100,25 @@ function commit(files: Record<string, string>, message = "work", identity: Recor
 	return sh(work, ["rev-parse", "HEAD"]);
 }
 
-/**
- * Submits the work repository's commits. `movesOn` has the agent commit again while the
- * submission runs, after its work is bundled.
- */
-async function submit(kind: TaskKind, submission = { title: "Do the thing", body: "What and why." }, movesOn = false) {
+interface Options {
+	readonly submission?: Submission;
+	/** Has the agent commit again while the submission runs, after its work is bundled. */
+	readonly movesOn?: boolean;
+	/** Runs each time the scanner is asked. */
+	readonly duringScan?: () => void;
+	/** Runs just after the push. */
+	readonly afterPush?: () => void;
+}
+
+/** Submits the work repository's commits. */
+async function submit(kind: TaskKind, options: Options = {}) {
 	const clone = await ControlClone.open(join(root, "clone.git"), remote);
 	await clone.fetchBranch("main", "refs/sf/main");
 	const publisher: Publisher = {
 		async push(target, commit, branch) {
 			await target.run(["push", "--quiet", target.remote, `${commit}:refs/heads/${branch}`]);
 			pushed.push(commit);
+			options.afterPush?.();
 		},
 		async pullRequest(branch, title, body) {
 			pullRequests.push({ branch, title, body });
@@ -120,7 +128,7 @@ async function submit(kind: TaskKind, submission = { title: "Do the thing", body
 	// The sandbox's side, played by the work repository: its commits since the base, as a bundle.
 	const exportBundle = async (file: string): Promise<ExportResult> => {
 		const result = Bun.spawnSync(["git", "-C", work, "bundle", "create", "--quiet", file, `${base}..HEAD`]);
-		if (movesOn) commit({ "src/meanwhile.ts": "1\n" }, "meanwhile");
+		if (options.movesOn) commit({ "src/meanwhile.ts": "1\n" }, "meanwhile");
 		if (result.exitCode === 0) return "ok";
 		return /empty bundle/.test(result.stderr.toString()) ? "empty" : "failed";
 	};
@@ -131,8 +139,15 @@ async function submit(kind: TaskKind, submission = { title: "Do the thing", body
 		sh(work, ["merge", "--ff-only", "--quiet", "refs/sf/published"]);
 		return "fast_forwarded";
 	};
-	const context: SubmitContext = { log, task: { taskId: "t-1", laneId: "lane-0001", repo: "o/r", base, kind }, clone, publisher, scanner, exportBundle, handBack };
-	return submitWork(context, submission);
+	const scanning: Scanner = {
+		text: text => {
+			options.duringScan?.();
+			return scanner.text(text);
+		},
+	};
+	const task = { taskId: "t-1", laneId: "lane-0001", repo: "o/r", base, kind };
+	const context: SubmitContext = { log, approvers: new Set(["@approver"]), task, clone, publisher, scanner: scanning, exportBundle, handBack };
+	return submitWork(context, options.submission ?? { title: "Do the thing", body: "What and why." });
 }
 
 const refusals = (): unknown[] => [...log.read()].filter(event => event.type === "change.refused").map(event => event.payload);
@@ -179,7 +194,7 @@ test("refuses work that doesn't build on the base, or doesn't fast-forward the t
 	commit({ "x.ts": "x\n" });
 	expect(await submit(kindOf(KINDS, "feature"))).toMatchObject({ ok: false, code: "not_on_base" });
 	sh(work, ["checkout", "--quiet", "task"]);
-	// Someone else's commit is already on the task's branch: the work must build on it.
+	// A first submission is on the task's branch: later work must build on it.
 	const first = commit({ "a.ts": "1\n" });
 	expect(await submit(kindOf(KINDS, "feature"))).toMatchObject({ ok: true, commit: first });
 	sh(work, ["reset", "--quiet", "--hard", base]);
@@ -217,7 +232,7 @@ test("hands a lockfile rewrite back to the sandbox, so the agent's next submissi
 	// The agent commits again while a rewrite is being submitted: the rewrite waits at
 	// refs/sf/published, and the agent's next submission must merge it first.
 	commit({ "pkg/bun.lock": GATEWAY_LOCK });
-	const second = await submit(feature, undefined, true);
+	const second = await submit(feature, { movesOn: true });
 	expect(second).toMatchObject({ ok: true, lockfileRewritten: true, workspace: "fetched" });
 	expect(sh(work, ["rev-parse", "refs/sf/published"])).toBe(second.ok ? second.commit : "");
 	expect(await submit(feature)).toMatchObject({ ok: false, code: "not_fast_forward" });
@@ -235,7 +250,7 @@ test("refuses a secret or personal data in the commits, their messages, or the p
 	expect(await submit(kindOf(KINDS, "feature"))).toMatchObject({ ok: false, code: "secret" });
 	sh(work, ["reset", "--quiet", "--hard", base]);
 	commit({ "ok.ts": "1\n" });
-	expect(await submit(kindOf(KINDS, "feature"), { title: "A change", body: `Ping ${address}` })).toMatchObject({ ok: false, code: "secret" });
+	expect(await submit(kindOf(KINDS, "feature"), { submission: { title: "A change", body: `Ping ${address}` } })).toMatchObject({ ok: false, code: "secret" });
 	expect(pushed).toEqual([]);
 	expect(JSON.stringify(refusals())).not.toContain(address);
 });
@@ -243,8 +258,115 @@ test("refuses a secret or personal data in the commits, their messages, or the p
 test("refuses an empty submission and a malformed title or body, recording only a code", async () => {
 	expect(await submit(kindOf(KINDS, "feature"))).toMatchObject({ ok: false, code: "empty" });
 	commit({ "a.ts": "1\n" });
-	for (const submission of [{ title: "", body: "" }, { title: "two\nlines", body: "" }, { title: "x".repeat(201), body: "" }, { title: "ok", body: "x".repeat(20_001) }]) {
-		expect(await submit(kindOf(KINDS, "feature"), submission)).toMatchObject({ ok: false, code: "invalid" });
+	const malformed = [
+		{ title: "", body: "" },
+		{ title: "two\nlines", body: "" },
+		{ title: "a\u0000b", body: "" },
+		{ title: "x".repeat(201), body: "" },
+		{ title: "ok", body: "x".repeat(20_001) },
+		{ title: "ok", body: "a\u0000b" },
+	];
+	for (const submission of malformed) expect(await submit(kindOf(KINDS, "feature"), { submission })).toMatchObject({ ok: false, code: "invalid" });
+	expect(refusals()).toEqual([{ code: "empty" }, ...malformed.map(() => ({ code: "invalid" }))]);
+});
+
+const someAddress = (): string => ["someone", ".", Math.random().toString(36).replace(/[^a-z]/g, "").slice(0, 6) || "x", "@", "realmail", ".", "com"].join("");
+
+test("scans what a plain git log leaves out: binary files, merges' own changes, file names and commit headers", async () => {
+	const feature = kindOf(KINDS, "feature");
+	const address = someAddress();
+	commit({ "blob.bin": `x\u0000y owner ${address}\n` });
+	const inChanges = { ok: false, code: "secret", detail: "the scanner found a secret or personal data in the commits' changes or file names" };
+	expect(await submit(feature)).toMatchObject(inChanges);
+
+	// Content added only while resolving a merge.
+	sh(work, ["reset", "--quiet", "--hard", base]);
+	sh(work, ["checkout", "--quiet", "-b", "side"]);
+	commit({ "side.ts": "1\n" });
+	sh(work, ["checkout", "--quiet", "task"]);
+	commit({ "main.ts": "1\n" });
+	sh(work, ["merge", "--quiet", "--no-commit", "side"], BOT);
+	writeFileSync(join(work, "merged.txt"), `owner ${address}\n`);
+	sh(work, ["add", "merged.txt"]);
+	sh(work, ["commit", "--quiet", "--no-edit"], BOT);
+	expect(await submit(feature)).toMatchObject(inChanges);
+
+	sh(work, ["reset", "--quiet", "--hard", base]);
+	commit({ [`${address}.txt`]: "1\n" });
+	expect(await submit(feature)).toMatchObject(inChanges);
+
+	// A header git keeps but `git log` doesn't show.
+	sh(work, ["reset", "--quiet", "--hard", base]);
+	const tree = sh(work, ["rev-parse", `${commit({ "ok.ts": "1\n" })}^{tree}`]);
+	const identity = `${FACTORY_BOT.name} <${FACTORY_BOT.email}> 1700000000 +0000`;
+	const raw = `tree ${tree}\nparent ${base}\nauthor ${identity}\ncommitter ${identity}\nx-note hello\n\nwork\n`;
+	const crafted = Bun.spawnSync(["git", "-C", work, "hash-object", "-t", "commit", "-w", "--stdin"], { stdin: new TextEncoder().encode(raw) }).stdout.toString().trim();
+	sh(work, ["reset", "--quiet", "--hard", crafted]);
+	expect(await submit(feature)).toMatchObject({ ok: false, code: "headers" });
+	expect(pushed).toEqual([]);
+});
+
+test("refuses CI workflows and actions for every kind, and judges writes by every commit, not the net change", async () => {
+	commit({ ".github/workflows/x.yml": "on: pull_request\n" });
+	expect(await submit(kindOf(KINDS, "feature"))).toMatchObject({ ok: false, code: "workflows", detail: "no task may change CI workflows or actions: .github/workflows/x.yml" });
+	sh(work, ["reset", "--quiet", "--hard", base]);
+	commit({ ".github/actions/a/action.yml": "runs: {}\n" });
+	expect(await submit(kindOf(KINDS, "core"))).toMatchObject({ ok: false, code: "workflows" });
+	// A change outside the kind's writes, undone by a later commit, is still pushed with it.
+	sh(work, ["reset", "--quiet", "--hard", base]);
+	commit({ "src/app.ts": "x\n" });
+	sh(work, ["rm", "--quiet", "src/app.ts"]);
+	commit({ "docs/guide.md": "ok\n" });
+	expect(await submit(kindOf(KINDS, "docs"))).toMatchObject({ ok: false, code: "writes", detail: "a docs task may not change: src/app.ts" });
+});
+
+test("refuses a package file that still names the gateway, which the rewrite doesn't cover", async () => {
+	commit({ "package.json": `{ "dependencies": { "left-pad": "http://gateway:4873/left-pad/-/left-pad-1.3.0.tgz" } }\n`, ".npmrc": "registry=http://gateway:4873/\n", "bun.lock": GATEWAY_LOCK });
+	expect(await submit(kindOf(KINDS, "feature"))).toMatchObject({ ok: false, code: "lockfile", detail: "these files name the sandbox's gateway, which exists only in the sandbox: .npmrc, package.json" });
+});
+
+test("refuses mentions of people and references to other repositories, outside code, in the pull request and the commit messages", async () => {
+	const feature = kindOf(KINDS, "feature");
+	commit({ "a.ts": "1\n" });
+	for (const body of ["Thanks @someone", "Fixes other/repo#1", "See https://github.com/other/repo/issues/2"]) {
+		expect(await submit(feature, { submission: { title: "A change", body } })).toMatchObject({ ok: false, code: "references" });
 	}
-	expect(refusals()).toEqual([{ code: "empty" }, { code: "invalid" }, { code: "invalid" }, { code: "invalid" }, { code: "invalid" }]);
+	// In code, about this repository, or in an address, nothing is sent to anyone.
+	const quiet = "Uses `@decorator` and\n```\n@Component\n```\nFixes #3 and o/r#4, see https://github.com/o/r/pull/5, for ops@example.com.";
+	expect(await submit(feature, { submission: { title: "A change", body: quiet } })).toMatchObject({ ok: true });
+	commit({ "b.ts": "2\n" }, "Fixes other/repo#1");
+	expect(await submit(feature)).toMatchObject({ ok: false, code: "references" });
+});
+
+test("refuses work too large to read once inflated, before reading it", async () => {
+	commit({ "big.txt": "a".repeat(17 * 1024 * 1024) });
+	expect(await submit(kindOf(KINDS, "feature"))).toMatchObject({ ok: false, code: "too_large" });
+});
+
+const halt = (): void => {
+	log.append({ type: "halt.raised", actor: "@approver", payload: { scope: "lane:lane-0001", reason: "test" } });
+};
+
+test("a halt stops a submission before it starts", async () => {
+	commit({ "a.ts": "1\n" });
+	halt();
+	expect(await submit(kindOf(KINDS, "feature"))).toMatchObject({ ok: false, code: "halted" });
+	expect(pushed).toEqual([]);
+});
+
+test("a halt raised while a submission is checked stops it before the push", async () => {
+	commit({ "a.ts": "1\n" });
+	expect(await submit(kindOf(KINDS, "feature"), { duringScan: halt })).toMatchObject({ ok: false, code: "halted" });
+	expect(pushed).toEqual([]);
+});
+
+test("a halt raised just after the push stops the pull request, and the push is on record", async () => {
+	const head = commit({ "a.ts": "1\n" });
+	expect(await submit(kindOf(KINDS, "feature"), { afterPush: halt })).toMatchObject({ ok: false, code: "halted" });
+	expect([pushed, pullRequests]).toEqual([[head], []]);
+	const recorded = [...log.read()].filter(event => event.type.startsWith("change.")).map(event => [event.type, event.payload]);
+	expect(recorded).toEqual([
+		["change.pushed", { branch: "sf/t-1", commit: head }],
+		["change.refused", { code: "halted" }],
+	]);
 });

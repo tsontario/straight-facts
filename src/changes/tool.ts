@@ -12,6 +12,13 @@ import { submitWork, type ExportResult, type HandBackResult, type SubmitContext 
 
 /** A bundle larger than this is refused, so a session can't fill the host's disk. */
 const MAX_BUNDLE_BYTES = 256 * 1024 * 1024;
+/**
+ * Any process in the sandbox can write into an exec'd process's output, so the control
+ * plane reads no more of it than it needs, and waits no longer than this.
+ */
+const MAX_MESSAGE_BYTES = 64 * 1024;
+const EXPORT_TIMEOUT_MS = 10 * 60_000;
+const HAND_BACK_TIMEOUT_MS = 2 * 60_000;
 
 /** git in the sandbox's workspace, with the workspace's hooks and fsmonitor off. */
 const WORKSPACE_GIT = ["git", "-C", "/workspace", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"];
@@ -77,8 +84,9 @@ export async function exportFromSandbox(taskId: string, base: string, file: stri
 		stdout: "pipe",
 		stderr: "pipe",
 		env: dockerClientEnv(),
+		timeout: EXPORT_TIMEOUT_MS,
 	});
-	const stderr = new Response(proc.stderr).text();
+	const stderr = readCapped(proc.stderr, MAX_MESSAGE_BYTES, () => proc.kill());
 	const writer = Bun.file(file).writer();
 	let size = 0;
 	for await (const chunk of proc.stdout) {
@@ -93,7 +101,7 @@ export async function exportFromSandbox(taskId: string, base: string, file: stri
 	await writer.end();
 	const code = await proc.exited;
 	if (code === 0) return "ok";
-	return /empty bundle/.test(await stderr) ? "empty" : "failed";
+	return /empty bundle/.test((await stderr) ?? "") ? "empty" : "failed";
 }
 
 /** Gives the sandbox the bundle at `file`, whose one ref is `ref`; see `HAND_BACK`. */
@@ -103,9 +111,32 @@ export async function handBackToSandbox(taskId: string, file: string, ref: strin
 		stdout: "pipe",
 		stderr: "ignore",
 		env: dockerClientEnv(),
+		timeout: HAND_BACK_TIMEOUT_MS,
 	});
-	const stdout = await new Response(proc.stdout).text();
+	const stdout = await readCapped(proc.stdout, MAX_MESSAGE_BYTES, () => proc.kill());
 	if ((await proc.exited) !== 0) return "failed";
-	const result = stdout.trim();
+	const result = stdout?.trim();
 	return result === "fast_forwarded" || result === "fetched" ? result : "failed";
+}
+
+/**
+ * Reads `stream` as text, or, if it runs past `limit` bytes, stops reading, calls
+ * `overflow`, and gives undefined.
+ */
+export async function readCapped(stream: ReadableStream<Uint8Array>, limit: number, overflow: () => void): Promise<string | undefined> {
+	const chunks: Uint8Array[] = [];
+	let size = 0;
+	const reader = stream.getReader();
+	for (;;) {
+		const { done, value } = await reader.read();
+		if (done) break;
+		size += value.byteLength;
+		if (size > limit) {
+			overflow();
+			await reader.cancel();
+			return undefined;
+		}
+		chunks.push(value);
+	}
+	return new TextDecoder().decode(Buffer.concat(chunks));
 }
