@@ -4,7 +4,7 @@ title: Task orchestration
 status: open
 priority: 2
 sponsor: "@tsontario"
-opened: 2026-MM-DD # the day the approver accepts this charter
+opened: 2026-11-29
 budget:
   money_usd: 600
   tokens: 60000000
