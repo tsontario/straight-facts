@@ -8,6 +8,7 @@ import { CodeownersError, protectedCore } from "../control-plane/codeowners";
 import { HaltState } from "../halt/halt";
 import { writesAllowed, type TaskKind } from "../tasks/taxonomy";
 import type { ControlClone } from "./clone";
+import { GitOutputLimit } from "./git";
 import {
 	COMMIT_FORMAT,
 	commitMessage,
@@ -116,8 +117,14 @@ const TITLE_LIMIT = 200;
 const BODY_LIMIT = 20_000;
 /** What a submission may add, once inflated: the control plane reads all of it. */
 const MAX_OBJECT_BYTES = 16 * 1024 * 1024;
-const MAX_TOTAL_BYTES = 128 * 1024 * 1024;
+const MAX_TOTAL_BYTES = 64 * 1024 * 1024;
 const MAX_COMMITS = 500;
+/**
+ * How much git output about a submission the control plane reads. A blob shows again in
+ * every commit that adds or removes it, so a patch can be far larger than what was added.
+ */
+const MAX_LISTING_BYTES = 16 * 1024 * 1024;
+const MAX_PATCH_BYTES = 96 * 1024 * 1024;
 const LOCKFILE_MESSAGE = "Point the lockfile at the public npm registry\n\nThe sandbox installed packages through its gateway; the integrity hashes are unchanged.\n";
 
 /** The branch a task's work is pushed to. */
@@ -142,8 +149,8 @@ export async function submitWork(context: SubmitContext, submission: Submission)
 	if (body.length > BODY_LIMIT || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(body)) {
 		return refuse("invalid", `the body must be at most ${BODY_LIMIT} characters, with no control characters but tabs and line breaks`);
 	}
-	const mentioned = outsideReferences(`${title}\n${body}`, task.repo);
-	if (mentioned.length > 0) return refuse("references", `outside code, the pull request may not mention people or reference other repositories: ${mentioned.join(", ")}`);
+	const mentioned = [...outsideReferences(title, task.repo), ...outsideReferences(body, task.repo)];
+	if (mentioned.length > 0) return refuse("references", `the pull request may not mention people or reference other repositories: ${mentioned.join(", ")}`);
 	if (halted()) return refuse("halted", "a halt covers this task");
 
 	const dir = await mkdtemp(join(tmpdir(), "sf-submit-"));
@@ -164,14 +171,16 @@ export async function submitWork(context: SubmitContext, submission: Submission)
 			return refuse("too_large", `a submission may add at most ${MAX_COMMITS} commits and ${MAX_TOTAL_BYTES} bytes, none of its files over ${MAX_OBJECT_BYTES} bytes`);
 		}
 
-		const foreign = foreignCommits(parseCommits(await clone.run(["log", `--format=${COMMIT_FORMAT}`, range])));
+		const foreign = foreignCommits(parseCommits(await clone.run(["log", `--format=${COMMIT_FORMAT}`, range], { maxBytes: MAX_LISTING_BYTES })));
 		if (foreign.length > 0) return refuse("author", `commits not authored and committed as ${FACTORY_BOT.name}: ${foreign.join(", ")}`);
 		const commits: { sha: string; raw: string }[] = [];
-		for (const sha of (await clone.run(["rev-list", range])).split("\n").filter(Boolean)) commits.push({ sha, raw: await clone.run(["cat-file", "commit", sha]) });
+		for (const sha of (await clone.run(["rev-list", range], { maxBytes: MAX_LISTING_BYTES })).split("\n").filter(Boolean)) {
+			commits.push({ sha, raw: await clone.run(["cat-file", "commit", sha]) });
+		}
 		const odd = commits.filter(commit => unexpectedHeaders(commit.raw).length > 0).map(commit => commit.sha);
 		if (odd.length > 0) return refuse("headers", `commits with headers other than tree, parent, author and committer: ${odd.join(", ")}`);
 		const referenced = commits.flatMap(commit => outsideReferences(commitMessage(commit.raw), task.repo));
-		if (referenced.length > 0) return refuse("references", `outside code, commit messages may not mention people or reference other repositories: ${referenced.join(", ")}`);
+		if (referenced.length > 0) return refuse("references", `commit messages may not mention people or reference other repositories: ${referenced.join(", ")}`);
 
 		let isProtected: (path: string) => boolean = () => false;
 		const codeowners = await clone.show(task.base, ".github/CODEOWNERS");
@@ -189,15 +198,24 @@ export async function submitWork(context: SubmitContext, submission: Submission)
 		const outside = paths.filter(path => !writesAllowed(task.kind, [path], isProtected));
 		if (outside.length > 0) return refuse("writes", `a ${task.kind.name} task may not change: ${outside.join(", ")}`);
 
-		const head = await rewriteLockfiles(context, incoming, paths.filter(isLockfile), dir);
+		const changed = new Set(paths);
+		const head = await rewriteLockfiles(context, incoming, changed, dir);
 		const gateway: string[] = [];
-		for (const path of paths.filter(isPackageFile)) if (namesGateway((await clone.show(head, path)) ?? "")) gateway.push(path);
-		if (gateway.length > 0) return refuse("lockfile", `these files name the sandbox's gateway, which exists only in the sandbox: ${gateway.join(", ")}`);
+		for (const [sha, files] of await blobsAt(clone, head, path => changed.has(path) && isPackageFile(path))) {
+			if (namesGateway(await clone.run(["cat-file", "blob", sha]))) gateway.push(...files.map(file => file.path));
+		}
+		if (gateway.length > 0) return refuse("lockfile", `these files name the sandbox's gateway, which exists only in the sandbox: ${gateway.sort().join(", ")}`);
 
 		// git leaves out binary files and merges' changes unless asked; the scanner reads the
-		// patch as text. Its headers name every file changed.
-		const patch = await clone.run(["log", "-p", "-U0", "--text", "--no-color", "--no-ext-diff", "--no-textconv", "--diff-merges=first-parent", "--format=%H", `${task.base}..${head}`]);
-		if (!(await context.scanner.text(patch))) return refuse("secret", "the scanner found a secret or personal data in the commits' changes or file names");
+		// patch as text. Its headers name every file changed. Betterleaks' own git scan adds
+		// its rules that match on a file's path alone.
+		const finalRange = `${task.base}..${head}`;
+		const patch = await clone.run(["log", "-p", "-U0", "--text", "--no-color", "--no-ext-diff", "--no-textconv", "--diff-merges=first-parent", "--format=%H", finalRange], {
+			maxBytes: MAX_PATCH_BYTES,
+		});
+		if (!(await context.scanner.text(patch)) || !(await context.scanner.commits(clone.dir, finalRange))) {
+			return refuse("secret", "the scanner found a secret or personal data in the commits' changes or file names");
+		}
 		if (!(await context.scanner.text(commits.map(commit => commit.raw).join("\n")))) {
 			return refuse("secret", "the scanner found a secret or personal data in the commits' messages, identities or headers");
 		}
@@ -211,13 +229,18 @@ export async function submitWork(context: SubmitContext, submission: Submission)
 		if (halted()) return refuse("halted", "a halt covers this task");
 		await context.publisher.push(clone, head, branch);
 		record("change.pushed", { branch, commit: head });
+		const pushedOnly = `a halt covers this task; the work is on ${branch}, but its pull request was not opened or updated`;
+		if (halted()) return refuse("halted", pushedOnly);
 		// The commit the control plane added must reach the sandbox before anything else can fail.
 		const workspace = head === incoming ? "unchanged" : await handBack(context, incoming, head, dir);
-		if (halted()) return refuse("halted", `a halt covers this task; the work is on ${branch}, but its pull request was not opened or updated`);
+		if (halted()) return refuse("halted", pushedOnly);
 		const pullRequest = await context.publisher.pullRequest(branch, title, body);
 		const lockfileRewritten = head !== incoming;
 		record("change.submitted", { branch, commit: head, commits: commits.length, paths: paths.length, lockfile_rewritten: lockfileRewritten, workspace, pull_request: pullRequest });
 		return { ok: true, pullRequest, commit: head, lockfileRewritten, workspace };
+	} catch (error) {
+		if (error instanceof GitOutputLimit) return refuse("too_large", "the work is too large to check");
+		throw error;
 	} finally {
 		await rm(dir, { recursive: true, force: true });
 	}
@@ -225,8 +248,8 @@ export async function submitWork(context: SubmitContext, submission: Submission)
 
 /** The commits in `range`, and the largest and total size of every object they add, inflated. */
 async function objectSizes(clone: ControlClone, range: string): Promise<{ commits: number; largest: number; total: number }> {
-	const objects = await clone.run(["rev-list", "--objects", "--no-object-names", range]);
-	const listed = await clone.run(["cat-file", "--batch-check=%(objecttype) %(objectsize)"], { stdin: objects });
+	const objects = await clone.run(["rev-list", "--objects", "--no-object-names", range], { maxBytes: MAX_LISTING_BYTES });
+	const listed = await clone.run(["cat-file", "--batch-check=%(objecttype) %(objectsize)"], { stdin: objects, maxBytes: MAX_LISTING_BYTES });
 	let commits = 0;
 	let largest = 0;
 	let total = 0;
@@ -242,27 +265,42 @@ async function objectSizes(clone: ControlClone, range: string): Promise<{ commit
 
 /** Every path a commit in `range` changes; a merge counts what it changes from its first parent. */
 async function changedPaths(clone: ControlClone, range: string): Promise<string[]> {
-	const listed = await clone.run(["log", "--name-only", "-z", "--format=", "--no-renames", "--diff-merges=first-parent", range]);
-	return [...new Set(listed.split("\0").map(path => path.replace(/^\n+/, "")).filter(Boolean))];
+	const listed = await clone.run(["log", "--name-only", "-z", "--format=", "--no-renames", "--diff-merges=first-parent", range], { maxBytes: MAX_LISTING_BYTES });
+	return [...new Set(listed.split("\0").filter(Boolean))];
 }
 
 /**
- * Rewrites every lockfile that names the gateway, in one commit on top of `incoming`,
- * made with git's plumbing in the bare clone and its own index, so nothing is checked
- * out. Returns the commit to push.
+ * The distinct blobs at `commit` for the paths `wanted` accepts, each with its paths and
+ * their modes, so a blob is read once however many paths share it.
  */
-async function rewriteLockfiles(context: SubmitContext, incoming: string, lockfiles: readonly string[], dir: string): Promise<string> {
-	const { clone } = context;
-	const changed: { path: string; mode: string; blob: string }[] = [];
-	for (const path of lockfiles) {
-		const text = await clone.show(incoming, path);
-		const rewritten = text === undefined ? undefined : rewriteLockfile(text);
-		if (rewritten === undefined) continue;
-		const mode = (await clone.run(["ls-tree", incoming, "--", path])).split(/\s/)[0] ?? "100644";
-		const blob = (await clone.run(["hash-object", "-w", "--stdin"], { stdin: rewritten })).trim();
-		changed.push({ path, mode, blob });
+async function blobsAt(clone: ControlClone, commit: string, wanted: (path: string) => boolean): Promise<Map<string, { path: string; mode: string }[]>> {
+	const listed = await clone.run(["ls-tree", "-r", "-z", "--full-tree", commit], { maxBytes: MAX_LISTING_BYTES });
+	const blobs = new Map<string, { path: string; mode: string }[]>();
+	for (const entry of listed.split("\0")) {
+		const tab = entry.indexOf("\t");
+		const [mode = "", type = "", sha = ""] = entry.slice(0, tab).split(" ");
+		const path = entry.slice(tab + 1);
+		if (tab === -1 || type !== "blob" || !wanted(path)) continue;
+		blobs.set(sha, [...(blobs.get(sha) ?? []), { path, mode }]);
 	}
-	if (changed.length === 0) return incoming;
+	return blobs;
+}
+
+/**
+ * Rewrites every changed lockfile that names the gateway, in one commit on top of
+ * `incoming`, made with git's plumbing in the bare clone and its own index, so nothing is
+ * checked out. Returns the commit to push.
+ */
+async function rewriteLockfiles(context: SubmitContext, incoming: string, changed: ReadonlySet<string>, dir: string): Promise<string> {
+	const { clone } = context;
+	const entries: string[] = [];
+	for (const [sha, files] of await blobsAt(clone, incoming, path => changed.has(path) && isLockfile(path))) {
+		const rewritten = rewriteLockfile(await clone.run(["cat-file", "blob", sha]));
+		if (rewritten === undefined) continue;
+		const blob = (await clone.run(["hash-object", "-w", "--stdin"], { stdin: rewritten })).trim();
+		for (const { path, mode } of files) entries.push(`${mode} ${blob}\t${path}\0`);
+	}
+	if (entries.length === 0) return incoming;
 	const env = {
 		GIT_INDEX_FILE: join(dir, "index"),
 		GIT_AUTHOR_NAME: FACTORY_BOT.name,
@@ -271,7 +309,7 @@ async function rewriteLockfiles(context: SubmitContext, incoming: string, lockfi
 		GIT_COMMITTER_EMAIL: FACTORY_BOT.email,
 	};
 	await clone.run(["read-tree", incoming], { env });
-	for (const { path, mode, blob } of changed) await clone.run(["update-index", "--cacheinfo", `${mode},${blob},${path}`], { env });
+	await clone.run(["update-index", "-z", "--index-info"], { env, stdin: entries.join("") });
 	const tree = (await clone.run(["write-tree"], { env })).trim();
 	return (await clone.run(["commit-tree", tree, "-p", incoming, "-F", "-"], { env, stdin: LOCKFILE_MESSAGE })).trim();
 }

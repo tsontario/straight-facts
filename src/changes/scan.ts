@@ -20,6 +20,8 @@ export class ScanError extends Error {
 }
 
 export interface Scanner {
+	/** True if the commits in `range` of the bare repository at `dir` hold no finding, by content or by path. */
+	commits(dir: string, range: string): Promise<boolean>;
 	/** True if `text` holds no finding. */
 	text(text: string): Promise<boolean>;
 }
@@ -29,7 +31,10 @@ export async function betterleaks(): Promise<Scanner> {
 	const pinned = /^VERSION=(\S+)$/m.exec(await Bun.file(join(ROOT, "scripts/install-betterleaks.sh")).text())?.[1];
 	const found = (await run(["betterleaks", "version"])).stdout.trim();
 	if (!pinned || found !== pinned) throw new ScanError(`the pinned Betterleaks ${pinned ?? "(unknown)"} is not installed (found ${found || "none"}); run scripts/install-betterleaks.sh`);
-	return { text: async text => verdict(await run(["betterleaks", "stdin", ...COMMON], text)) };
+	return {
+		commits: async (dir, range) => verdict(await run(["betterleaks", "git", dir, `--log-opts=${range}`, ...COMMON])),
+		text: async text => verdict(await run(["betterleaks", "stdin", ...COMMON], text)),
+	};
 }
 
 /** Betterleaks exits 0 when clean and 1 on a finding; anything else is a failed scan. */
@@ -39,8 +44,16 @@ function verdict(result: { code: number; stderr: string }): boolean {
 	throw new ScanError(`Betterleaks failed (exit ${result.code}): ${result.stderr.trim().slice(0, 500)}`);
 }
 
+/** The git Betterleaks runs sees no system or user configuration, as the control plane's own doesn't. */
+const GIT_ENV = { GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", HOME: mkdtempSync(join(tmpdir(), "sf-scan-home-")) };
+
 async function run(command: string[], stdin?: string): Promise<{ code: number; stdout: string; stderr: string }> {
-	const proc = Bun.spawn(command, { stdin: stdin === undefined ? "ignore" : new TextEncoder().encode(stdin), stdout: "pipe", stderr: "pipe" });
+	const proc = Bun.spawn(command, {
+		stdin: stdin === undefined ? "ignore" : new TextEncoder().encode(stdin),
+		stdout: "pipe",
+		stderr: "pipe",
+		env: { PATH: process.env.PATH ?? "/usr/bin:/bin", ...GIT_ENV },
+	});
 	const [stdout, stderr, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
 	return { code, stdout, stderr };
 }

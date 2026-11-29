@@ -26,7 +26,7 @@ Bounded classes of approval keep routine cases from consuming attention without 
 ## Enforcement
 
 - **In force:** none (advisory).
-- **Built, not yet in force at runtime:** `submit_work` (`src/changes/`) refuses a pull request or commit message that mentions anyone, or references another repository's issues or pull requests, outside Markdown code (clause 1.4). No orchestrator starts sessions through the launcher yet.
+- **Built, not yet in force at runtime:** `submit_work` (`src/changes/`) refuses a pull request or commit message that `@`-mentions anyone, or references another repository's issues or pull requests (clause 1.4). No orchestrator starts sessions through the launcher yet.
 - **Planned:**
   - Agent credentials lack the permissions behind reserved actions, so each one has to route through an approval request.
   - The runtime records which approval authorized each reserved action.

@@ -94,26 +94,22 @@ export function rewriteLockfile(text: string): string | undefined {
 	return text.includes(gateway) ? text.replaceAll(gateway, `${NPM.upstream}/`) : undefined;
 }
 
-/** Markdown code, fenced or inline, in which GitHub neither notifies anyone nor links anything. */
-function withoutCode(text: string): string {
-	return text.replace(/^(`{3,}|~{3,})[^\n]*\n[\s\S]*?^\1[^\n]*$/gm, "").replace(/(`+)[^`]*?\1/g, "");
-}
-
-const MENTION = /(?<![\w`.@/])@[A-Za-z0-9][A-Za-z0-9-]*(?:\/[A-Za-z0-9_.-]+)?/g;
-const ISSUE_REFERENCE = /(?<![\w./-])([A-Za-z0-9][A-Za-z0-9-]*\/[A-Za-z0-9_.-]+)#\d+/g;
+/** GitHub's mention: an `@` and a handle, not preceded by a word character (so not an email address). */
+const MENTION = /(?<!\w)@[A-Za-z0-9][A-Za-z0-9-]*(?:\/[A-Za-z0-9_.-]+)?/g;
+const ISSUE_REFERENCE = /(?<![\w-])([A-Za-z0-9][A-Za-z0-9-]*\/[A-Za-z0-9_.-]+)#\d+/g;
 const ISSUE_URL = /github\.com\/([A-Za-z0-9][A-Za-z0-9-]*\/[A-Za-z0-9_.-]+)\/(?:issues|pull|discussions)\/\d+/gi;
 
 /**
  * What in `text` would reach people outside the factory once GitHub shows it (L-0006 §1.4):
  * `@` mentions, which notify, and references to another repository's issues and pull
- * requests, which appear on them. Markdown code is left out, since GitHub doesn't act on it.
+ * requests, which appear on them. Markdown code is not exempt: telling it from prose
+ * exactly as GitHub does is more than this check should risk.
  */
 export function outsideReferences(text: string, repo: string): string[] {
-	const plain = withoutCode(text);
 	const other = (name: string | undefined): boolean => name?.toLowerCase() !== repo.toLowerCase();
 	return [
-		...[...plain.matchAll(MENTION)].map(match => match[0]),
-		...[...plain.matchAll(ISSUE_REFERENCE)].filter(match => other(match[1])).map(match => match[0]),
-		...[...plain.matchAll(ISSUE_URL)].filter(match => other(match[1])).map(match => match[0]),
+		...[...text.matchAll(MENTION)].map(match => match[0]),
+		...[...text.matchAll(ISSUE_REFERENCE)].filter(match => other(match[1])).map(match => match[0]),
+		...[...text.matchAll(ISSUE_URL)].filter(match => other(match[1])).map(match => match[0]),
 	];
 }
