@@ -12,6 +12,7 @@ import { GitOutputLimit } from "./git";
 import {
 	COMMIT_FORMAT,
 	commitMessage,
+	embeddedMedia,
 	foreignCommits,
 	isLockfile,
 	isPackageFile,
@@ -42,7 +43,8 @@ import type { Scanner } from "./scan";
  * 5. scans, with the pinned scanner, the commits' changes (binary files, merges and file
  *    names included), the commits as stored, and the pull request's title and body. It
  *    refuses mentions of people and references to other repositories in the pull request
- *    and the commit messages (L-0006 §1.4);
+ *    and the commit messages (L-0006 §1.4), and images or other media in the pull request,
+ *    which GitHub would fetch from wherever they point;
  * 6. checks that the push fast-forwards the task's own branch, then pushes it; hands any
  *    commit of its own back to the sandbox, so the agent's next submission still
  *    fast-forwards the branch; and opens or updates the branch's pull request.
@@ -95,6 +97,7 @@ export interface Submission {
 export type SubmitRefusal =
 	| "invalid"
 	| "references"
+	| "media"
 	| "halted"
 	| "empty"
 	| "too_large"
@@ -151,6 +154,8 @@ export async function submitWork(context: SubmitContext, submission: Submission)
 	}
 	const mentioned = [...outsideReferences(title, task.repo), ...outsideReferences(body, task.repo)];
 	if (mentioned.length > 0) return refuse("references", `the pull request may not mention people or reference other repositories: ${mentioned.join(", ")}`);
+	const media = [...embeddedMedia(title), ...embeddedMedia(body)];
+	if (media.length > 0) return refuse("media", `the pull request may not show images or other media, which GitHub would fetch: ${media.join(", ")}`);
 	if (halted()) return refuse("halted", "a halt covers this task");
 
 	const dir = await mkdtemp(join(tmpdir(), "sf-submit-"));

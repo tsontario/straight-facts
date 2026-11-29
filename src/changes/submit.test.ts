@@ -385,6 +385,17 @@ test("refuses mentions of people and references to other repositories in the pul
 	expect(await submit(feature)).toMatchObject({ ok: false, code: "references" });
 });
 
+test("refuses images and other media in the pull request, which GitHub would fetch when anyone looks", async () => {
+	const feature = kindOf(KINDS, "feature");
+	commit({ "a.ts": "1\n" });
+	const shown = ["![x](https://h.example/a?d=1)", "![x][ref]\n\n[ref]: https://h.example/a", '<img src="https://h.example/a">', "< IMG src=x>", "<picture><source srcset=x>", "<video src=x>", "<audio src=x>"];
+	for (const body of shown) expect(await submit(feature, { submission: { title: "A change", body } })).toMatchObject({ ok: false, code: "media" });
+	expect(await submit(feature, { submission: { title: "![x](https://h.example/a)", body: "" } })).toMatchObject({ ok: false, code: "media" });
+	// A link is followed only by someone who clicks it, and `!` or `<` alone is prose.
+	const quiet = "See [the docs](https://h.example/a)! x < y, <imgs> and <sources> aside.";
+	expect(await submit(feature, { submission: { title: "A change", body: quiet } })).toMatchObject({ ok: true });
+});
+
 test("refuses work too large to read once inflated, before reading it", async () => {
 	commit({ "big.txt": "a".repeat(17 * 1024 * 1024) });
 	expect(await submit(kindOf(KINDS, "feature"))).toMatchObject({ ok: false, code: "too_large" });

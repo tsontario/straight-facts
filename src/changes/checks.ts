@@ -113,3 +113,14 @@ export function outsideReferences(text: string, repo: string): string[] {
 		...[...text.matchAll(ISSUE_URL)].filter(match => other(match[1])).map(match => match[0]),
 	];
 }
+
+const MEDIA = /!\[|<\s*(?:img|picture|source|video|audio)\b/gi;
+
+/**
+ * Markup in `text` that GitHub would load from wherever it points as soon as anyone views
+ * it: Markdown images and HTML media. Its address could carry anything the agent read to a
+ * host it chose, with no one clicking. Markdown code is not exempt, as above.
+ */
+export function embeddedMedia(text: string): string[] {
+	return [...text.matchAll(MEDIA)].map(match => match[0]);
+}
