@@ -113,7 +113,7 @@ Starting the task again, from the current `main` on a new task branch and pull r
 
 ## Build order
 
-These follow step 6b of decision 0002. The net-change check of §2 already applies to 6a as it stands: it ships in its own pull request ahead of this decision.
+These follow step 6b of decision 0002. The net-change check of §2, measured from the task's base, already applies to 6a as it stands, through #15.
 
 1. **Judging submissions relative to `main` and the task branch** (§2). Tests:
    - a branch with `main` merged in passes, and the commits from `main` aren't judged;
