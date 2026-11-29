@@ -92,6 +92,10 @@ export type StopReason = "exited" | "stopped" | "deadline" | "halted";
 export interface Session {
 	/** omp's RPC channel, for commands beyond prompting. */
 	readonly rpc: OmpRpc;
+	/**
+	 * Prompts the agent once its session is idle. What the approvals channel tells the agent
+	 * reaches it as a follow-up, which starts a turn of its own if the agent was idle.
+	 */
 	prompt(message: string): Promise<PromptOutcome>;
 	/** Ends the session, and with it the task's sandbox, gateway and networks. */
 	stop(): Promise<StopReason>;
@@ -271,9 +275,7 @@ export async function launchTask(plane: ControlPlane, spec: TaskSpec): Promise<S
 			if (action.kind === "budget_raise") plane.proxy.raiseTaskBudget(spec.taskId, { nanoUsd: Math.round(action.moneyUsd * NANO_PER_USD), tokens: action.tokens });
 			else await taskNetwork.widen({ hosts: action.hosts, methods: action.methods, readOnly: action.readOnly });
 		},
-		notify: async message => {
-			await rpc.command("follow_up", { message });
-		},
+		notify: message => rpc.followUp(message),
 	});
 	// A failed poll, say GitHub being unreachable, is retried at the next one.
 	if (!exited) approvalPolls = setInterval(() => void executor.poll().catch(() => {}), APPROVAL_POLL_MS);

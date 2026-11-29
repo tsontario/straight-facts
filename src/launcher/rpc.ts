@@ -65,6 +65,15 @@ export class OmpRpc {
 	readonly #calls = new Map<string, AbortController>();
 	#next = 0;
 	#failure: Error | undefined;
+	/**
+	 * Whether the agent may be working, as omp's frames tell it, in the order omp wrote them:
+	 * a turn runs from `agent_start` to `session_settled`, messages wait in omp's queue, and
+	 * a prompt or follow-up of ours is on its way. omp refuses a prompt while it works.
+	 */
+	#running = false;
+	#queued = 0;
+	#sending = 0;
+	#changed = Promise.withResolvers<void>();
 
 	/** `onEvent` receives every frame that answers no request: session events, notices. */
 	constructor(stdin: RpcWriter, stdout: ReadableStream<Uint8Array>, onEvent: (frame: RpcFrame) => void = () => {}) {
@@ -108,29 +117,51 @@ export class OmpRpc {
 	}
 
 	/**
-	 * Sends a prompt and resolves with its outcome once the session has settled: the
-	 * response only admits a prompt, and omp reports its end with `prompt_result`.
+	 * Sends a prompt once the session is idle, one at a time, and resolves with its outcome
+	 * once the session has settled: the response only admits a prompt, and omp reports its
+	 * end with `prompt_result`.
 	 */
 	async prompt(message: string): Promise<PromptOutcome> {
+		while (!this.#failure && (this.#running || this.#queued > 0 || this.#sending > 0)) await this.#changed.promise;
 		if (this.#failure) throw this.#failure;
-		const id = this.#id();
-		const pending: PendingPrompt = { result: Promise.withResolvers<PromptOutcome>() };
-		// Rejected if omp fails while the prompt is still being admitted, before anyone awaits it.
-		pending.result.promise.catch(() => {});
-		this.#prompts.set(id, pending);
-		const response = this.#await(id);
-		this.#send({ id, type: "prompt", message });
-		const frame = await response;
-		if (frame.success !== true) {
-			this.#prompts.delete(id);
-			throw new RpcError(`prompt: ${typeof frame.error === "string" ? frame.error : "refused"}`);
+		this.#sending += 1;
+		try {
+			const id = this.#id();
+			const pending: PendingPrompt = { result: Promise.withResolvers<PromptOutcome>() };
+			// Rejected if omp fails while the prompt is still being admitted, before anyone awaits it.
+			pending.result.promise.catch(() => {});
+			this.#prompts.set(id, pending);
+			const response = this.#await(id);
+			this.#send({ id, type: "prompt", message });
+			const frame = await response;
+			if (frame.success !== true) {
+				this.#prompts.delete(id);
+				throw new RpcError(`prompt: ${typeof frame.error === "string" ? frame.error : "refused"}`);
+			}
+			// A prompt the agent never saw (a slash command, say) gets no prompt_result.
+			if (isRecord(frame.data) && frame.data.agentInvoked === false) {
+				this.#prompts.delete(id);
+				return { status: "completed" };
+			}
+			return await pending.result.promise;
+		} finally {
+			this.#sending -= 1;
+			this.#change();
 		}
-		// A prompt the agent never saw (a slash command, say) gets no prompt_result.
-		if (isRecord(frame.data) && frame.data.agentInvoked === false) {
-			this.#prompts.delete(id);
-			return { status: "completed" };
+	}
+
+	/**
+	 * Gives the agent a message after its current turn, or starts a turn with it if the
+	 * agent is idle; prompts wait until the session has settled after it.
+	 */
+	async followUp(message: string): Promise<void> {
+		this.#sending += 1;
+		try {
+			await this.command("follow_up", { message });
+		} finally {
+			this.#sending -= 1;
+			this.#change();
 		}
-		return pending.result.promise;
 	}
 
 	/** Ends the session: closes omp's stdin, which it treats as shutdown, and waits for its output to end. */
@@ -148,6 +179,12 @@ export class OmpRpc {
 		const response = Promise.withResolvers<RpcFrame>();
 		this.#responses.set(id, response);
 		return response.promise;
+	}
+
+	/** Wakes whatever waits on the session's state. */
+	#change(): void {
+		this.#changed.resolve();
+		this.#changed = Promise.withResolvers<void>();
 	}
 
 	#send(frame: RpcFrame): void {
@@ -209,12 +246,23 @@ export class OmpRpc {
 				return;
 			}
 		}
+		if (frame.type === "agent_start") {
+			this.#running = true;
+			this.#change();
+		}
+		if (frame.type === "queue_update") {
+			const length = (list: unknown): number => (Array.isArray(list) ? list.length : 0);
+			this.#queued = length(frame.steering) + length(frame.followUp);
+			this.#change();
+		}
 		if (frame.type === "session_settled") {
 			for (const [promptId, pending] of this.#prompts) {
 				if (!pending.outcome) continue;
 				this.#prompts.delete(promptId);
 				pending.result.resolve(pending.outcome);
 			}
+			this.#running = false;
+			this.#change();
 		}
 		if (frame.type === "host_tool_call" && id !== undefined) {
 			this.#call(id, typeof frame.toolName === "string" ? frame.toolName : "", frame.arguments);
@@ -259,6 +307,7 @@ export class OmpRpc {
 		for (const pending of this.#prompts.values()) pending.result.reject(this.#failure);
 		this.#responses.clear();
 		this.#prompts.clear();
+		this.#change();
 	}
 }
 

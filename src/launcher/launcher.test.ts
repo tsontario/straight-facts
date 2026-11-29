@@ -320,6 +320,8 @@ describe.skipIf(!dockerAvailable)("a session started by the launcher", () => {
 	const issues = new FakeIssues();
 	/** The budget raises the model proxy was asked for. */
 	const raises: { task: string; add: Amount }[] = [];
+	/** The messages of the model's latest request, as JSON: all the agent's session holds. */
+	let transcript = "";
 
 	beforeAll(async () => {
 		upstream = Bun.serve({
@@ -331,6 +333,7 @@ describe.skipIf(!dockerAvailable)("a session started by the launcher", () => {
 				if (path === "/v1/messages/count_tokens") return Response.json({ input_tokens: 2000 });
 				const parsed: unknown = JSON.parse(body);
 				const requested = isRecord(parsed) && typeof parsed.model === "string" ? parsed.model : "";
+				transcript = JSON.stringify(isRecord(parsed) ? parsed.messages : null);
 				const last: unknown = isRecord(parsed) && Array.isArray(parsed.messages) ? parsed.messages.at(-1) : undefined;
 				const content = isRecord(last) ? last.content : undefined;
 				const blocks = (Array.isArray(content) ? content : [{ type: "text", text: content }]).filter(isRecord);
@@ -614,7 +617,16 @@ describe.skipIf(!dockerAvailable)("a session started by the launcher", () => {
 		const taskId = `approve-${process.pid}`;
 		// Requests are scanned, with the real pinned scanner.
 		const session = await launchTask({ ...plane, scanner: await betterleaks() }, spec(taskId, new Date(Date.now() + 600_000)));
-		const sync = () => syncChannel({ log: plane.log, approvers: plane.approvers, issues, halt: { log: plane.log, approvers: plane.approvers, haltDir: plane.haltDir } });
+		const sync = () =>
+			syncChannel({
+				log: plane.log,
+				approvers: plane.approvers,
+				issues,
+				halt: { log: plane.log, approvers: plane.approvers, haltDir: plane.haltDir },
+				onError: (_, error) => {
+					throw error;
+				},
+			});
 		const until = new Date(Date.now() + 7 * 86_400_000).toISOString().slice(0, 10);
 		/** Has the scripted model ask for `action`; returns the approvals issue it opened. */
 		const ask = async (action: Record<string, unknown>): Promise<number> => {
@@ -642,6 +654,9 @@ describe.skipIf(!dockerAvailable)("a session started by the launcher", () => {
 			await sync();
 			await session.checkApprovals();
 			expect(raises).toEqual([{ task: taskId, add: { nanoUsd: 2_000_000_000, tokens: 1000 } }]);
+			// The agent is told in its session, where it starts a turn of its own; a prompt waits for that.
+			expect(await session.prompt("Carry on.")).toEqual({ status: "completed" });
+			expect(transcript).toContain("Approved by @approver and done: raise the task's budget by $2 and 1000 tokens.");
 
 			// A host outside the task's profile: the gateway refuses it until a widening is approved.
 			expect(await inSandbox(session, probe)).toBe("405\n");

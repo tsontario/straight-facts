@@ -93,6 +93,37 @@ test("resolves a prompt only once omp reports its outcome and the session has se
 	expect((await refused).message).toBe("prompt: session_busy");
 });
 
+test("holds a prompt while the agent works, on a follow-up or another prompt, until the session settles", async () => {
+	const { rpc, sent, emit } = fakeOmp();
+	const prompts = () => sent.filter(frame => frame.type === "prompt").map(frame => frame.message);
+	// A follow-up to an idle agent starts a turn; omp queues it first.
+	const told = tracked(rpc.followUp("approved"));
+	expect(sent).toEqual([{ id: "sf-1", type: "follow_up", message: "approved" }]);
+	const next = tracked(rpc.prompt("next"));
+	await emit({ type: "queue_update", steering: [], followUp: ["approved"] });
+	await emit({ type: "response", id: "sf-1", command: "follow_up", success: true });
+	expect(told.done()).toBe(true);
+	// Queued, not yet started: still not idle.
+	expect(prompts()).toEqual([]);
+	await emit({ type: "agent_start" });
+	await emit({ type: "queue_update", steering: [], followUp: [] });
+	await emit({ type: "agent_end" });
+	expect(prompts()).toEqual([]);
+	await emit({ type: "session_settled" });
+	expect(prompts()).toEqual(["next"]);
+
+	// A second prompt waits for the first to settle.
+	const after = tracked(rpc.prompt("after"));
+	await emit({ type: "response", id: "sf-2", command: "prompt", success: true });
+	await emit({ type: "agent_start" });
+	await emit({ type: "prompt_result", id: "sf-2", agentInvoked: true, status: "completed", sessionSettled: false });
+	expect(prompts()).toEqual(["next"]);
+	await emit({ type: "session_settled" });
+	expect(await next.promise).toEqual({ status: "completed" });
+	expect(prompts()).toEqual(["next", "after"]);
+	expect(after.done()).toBe(false);
+});
+
 interface Call {
 	readonly args: unknown;
 	readonly signal: AbortSignal;
