@@ -407,8 +407,19 @@ test("judges a path by its exact name, a leading line break included", async () 
 	expect(await submit(kindOf(KINDS, "core"))).toMatchObject({ ok: false, code: "writes", detail: "a core task may not change: \nprotected/x.ts" });
 });
 
-test("refuses a file the scanner flags by its path alone", async () => {
+test("refuses a file the scanner flags by its path alone, even one added only in a merge", async () => {
 	commit({ "keys/store.pfx": "not really a keystore\n" });
+	expect(await submit(kindOf(KINDS, "feature"))).toMatchObject({ ok: false, code: "secret" });
+	sh(work, ["reset", "--quiet", "--hard", base]);
+	sh(work, ["checkout", "--quiet", "-b", "side"]);
+	commit({ "side.ts": "1\n" });
+	sh(work, ["checkout", "--quiet", "task"]);
+	commit({ "main.ts": "1\n" });
+	sh(work, ["merge", "--quiet", "--no-commit", "side"], BOT);
+	mkdirSync(join(work, "keys"), { recursive: true });
+	writeFileSync(join(work, "keys/store.pfx"), "not really a keystore\n");
+	sh(work, ["add", "keys/store.pfx"]);
+	sh(work, ["commit", "--quiet", "--no-edit"], BOT);
 	expect(await submit(kindOf(KINDS, "feature"))).toMatchObject({ ok: false, code: "secret" });
 });
 
