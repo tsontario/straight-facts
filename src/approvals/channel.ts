@@ -218,8 +218,11 @@ export interface ChannelContext {
 	 * than any approval lasts. `syncChannel` moves it forward.
 	 */
 	readonly cursor?: { since?: Date };
-	/** Hears what went wrong with one issue; the pass goes on with the others. */
-	readonly onError?: (issue: number, error: unknown) => void;
+	/**
+	 * Hears what went wrong with one issue, or, as issue 0, with work that isn't one
+	 * issue's; the pass goes on with the rest.
+	 */
+	readonly onError: (issue: number, error: unknown) => void;
 }
 
 /** A comment edited or posted this close to the cursor is read again, for clock skew. */
@@ -240,7 +243,7 @@ export async function syncChannel(context: ChannelContext): Promise<void> {
 			await work();
 		} catch (error) {
 			complete = false;
-			context.onError?.(issue, error);
+			context.onError(issue, error);
 		}
 	};
 	const closeIssue = async (issue: number): Promise<void> => {

@@ -39,7 +39,10 @@ const raise: ApprovalRequest = {
 	action: { kind: "budget_raise", moneyUsd: 2, tokens: 100_000 },
 };
 const context = (): RequestContext => ({ log, approvers, issues, scanner, task });
-const sync = () => syncChannel({ log, approvers, issues, halt: { log, approvers, haltDir: join(root, "halt") }, now: () => NOW });
+const rethrow = (_: number, error: unknown): never => {
+	throw error;
+};
+const sync = () => syncChannel({ log, approvers, issues, halt: { log, approvers, haltDir: join(root, "halt") }, now: () => NOW, onError: rethrow });
 const events = (type: string): unknown[] => [...log.read()].filter(event => event.type === type).map(event => ({ actor: event.actor, ...(isRecord(event.payload) ? event.payload : {}) }));
 
 test("opens a private issue for a request, and records the action, never the agent's text", async () => {
@@ -162,7 +165,7 @@ test("lets an unused approval lapse at its date, and closes a request once it is
 	issues.add(1, "@approver", "/approve until 2026-12-01");
 	issues.add(2, "@approver", "/approve until 2026-12-15");
 	await sync();
-	const late = () => syncChannel({ log, approvers, issues, halt: { log, approvers, haltDir: join(root, "halt") }, now: () => new Date("2026-12-02T00:00:01Z") });
+	const late = () => syncChannel({ log, approvers, issues, halt: { log, approvers, haltDir: join(root, "halt") }, now: () => new Date("2026-12-02T00:00:01Z"), onError: rethrow });
 	await late();
 	expect(events("reserved.failed")).toEqual([{ actor: "control-plane", request: channelState(log, approvers).byIssue.get(1)?.request, code: "expired" }]);
 	const second = channelState(log, approvers).byIssue.get(2);

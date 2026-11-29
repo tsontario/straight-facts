@@ -58,7 +58,17 @@ const executor = () =>
 		},
 		now: () => now,
 	});
-const sync = () => syncChannel({ log, approvers, issues, halt: { log, approvers, haltDir: join(root, "halt") }, now: () => now });
+const sync = () =>
+	syncChannel({
+		log,
+		approvers,
+		issues,
+		halt: { log, approvers, haltDir: join(root, "halt") },
+		now: () => now,
+		onError: (_, error) => {
+			throw error;
+		},
+	});
 const types = (): string[] => [...log.read()].map(event => event.type).filter(type => type.startsWith("reserved."));
 
 /** Requests `widen`, and has @approver approve it on GitHub until mid-December. */

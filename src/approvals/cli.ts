@@ -12,9 +12,14 @@ import { githubIssues } from "./issues";
  * A pass delivers pending interruptions and in-force halts as issues, then records the
  * approvers' replies and lifts the halts they lift. Approved actions are carried out by
  * the task's own session, which checks each approval with GitHub first.
+ *
+ * Run one watcher: two would each deliver a pending interruption before either recorded
+ * it, and post it twice. A pass that fails with one issue goes on with the others, and
+ * `sync` then exits 1.
  */
 const args = process.argv.slice(2);
-const every = Number(args[args.indexOf("--every") + 1] ?? "30");
+const at = args.indexOf("--every");
+const every = at === -1 ? 30 : Number(args[at + 1]);
 if (args[0] !== "sync" && args[0] !== "watch") {
 	console.error("usage: bun src/approvals/cli.ts sync | watch [--every seconds]");
 	process.exit(2);
@@ -26,10 +31,22 @@ if (args[0] === "watch" && (!Number.isInteger(every) || every < 5)) {
 
 const log = openEventLog();
 const issues = githubIssues();
+const cursor: { since?: Date } = {};
+const message = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 const pass = async (): Promise<void> => {
 	// The roster is read each pass, so a roster change takes effect without a restart.
 	const approvers = await loadApprovers();
-	await syncChannel({ log, approvers, issues, halt: { log, approvers, haltDir: HALT_DIR } });
+	await syncChannel({
+		log,
+		approvers,
+		issues,
+		halt: { log, approvers, haltDir: HALT_DIR },
+		cursor,
+		onError: (issue, error) => {
+			process.exitCode = 1;
+			console.error(`approvals: ${issue === 0 ? "" : `issue #${issue}: `}${message(error)}`);
+		},
+	});
 };
 
 try {
@@ -38,7 +55,7 @@ try {
 	} else {
 		for (;;) {
 			// A failed pass, say GitHub being unreachable, is reported and retried.
-			await pass().catch((error: unknown) => console.error(`approvals: ${error instanceof Error ? error.message : String(error)}`));
+			await pass().catch((error: unknown) => console.error(`approvals: ${message(error)}`));
 			await Bun.sleep(every * 1000);
 		}
 	}
