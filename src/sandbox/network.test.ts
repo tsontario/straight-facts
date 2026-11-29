@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, renameSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { EventLog } from "../event-log/event-log";
@@ -148,4 +148,19 @@ describe.skipIf(!dockerAvailable)("widening a task network's profile", () => {
 		expect(gatewayState()).toEqual(before);
 		expect(JSON.parse(before.config)).toMatchObject({ profile: { name: "none", hosts: ["example.com"], methods: ["GET", "HEAD"], readOnly: [] } });
 	}, 60_000);
+
+	test("puts the profile back when the gateway can't be restarted on the widened one", async () => {
+		const gateway = network?.gateway ?? "";
+		const haltDir = join(stateDir ?? "", "halt");
+		// Without the halt directory to mount, the gateway can't start at all.
+		renameSync(haltDir, `${haltDir}.away`);
+		const error = await network?.widen({ hosts: ["example.org"] }).catch((caught: unknown) => caught);
+		renameSync(`${haltDir}.away`, haltDir);
+		expect(error).toBeInstanceOf(SandboxError);
+		// What the gateway starts on now is the profile as it was.
+		expect(Bun.spawnSync(["docker", "start", gateway]).exitCode).toBe(0);
+		expect(JSON.parse(gatewayState().config)).toMatchObject({ profile: { name: "none", hosts: ["example.com"], methods: ["GET", "HEAD"], readOnly: [] } });
+		// A later widening builds on that, not on the one that failed.
+		expect(await network?.widen({ hosts: ["example.net"] })).toEqual({ name: "none", hosts: ["example.com", "example.net"], methods: ["GET", "HEAD"], readOnly: [] });
+	}, 120_000);
 });

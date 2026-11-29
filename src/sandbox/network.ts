@@ -40,7 +40,8 @@ export interface TaskNetwork {
 	/**
 	 * Adds hosts, methods and read-only endpoints to the task's profile, after an
 	 * approver approved them, restarts the gateway on the widened profile and
-	 * returns it. A profile the gateway would refuse changes nothing.
+	 * returns it. A profile the gateway would refuse changes nothing; one it can't be
+	 * restarted on is put back as it was, and the gateway restarted on that.
 	 */
 	widen(extra: { readonly hosts?: readonly string[]; readonly methods?: readonly string[]; readonly readOnly?: readonly string[] }): Promise<GatewayProfile>;
 	/** Removes the gateway, both networks and the gateway's config. */
@@ -160,14 +161,24 @@ export async function startTaskNetwork(gatewayImage: string, spec: TaskNetworkSp
 			throw new SandboxError(`the widened profile is invalid: ${error instanceof Error ? error.message : String(error)}`);
 		}
 		// Rewritten in place: the mount binds this file's inode, so a renamed replacement
-		// would leave the gateway reading the old one.
-		await writeFile(configFile, text);
+		// would leave the gateway reading the old one. The gateway reads its profile only
+		// when it starts.
+		const restartOn = async (config: string): Promise<void> => {
+			await writeFile(configFile, config);
+			await docker(["restart", container]);
+			// Every line the old process logged, its `gateway.started` among them, came before it finished.
+			const finished = (await docker(["inspect", "--format", "{{.State.FinishedAt}}", container])).trim();
+			await waitForStart(container, finished);
+		};
+		try {
+			await restartOn(text);
+		} catch (error) {
+			// No profile stays in force that the gateway wasn't seen to start on. If even this
+			// fails, the gateway is down, and the task reaches nothing.
+			await restartOn(JSON.stringify(current)).catch(() => {});
+			throw error;
+		}
 		current = next;
-		// The gateway reads its profile only when it starts.
-		await docker(["restart", container]);
-		// Every line the old process logged, its `gateway.started` among them, came before it finished.
-		const finished = (await docker(["inspect", "--format", "{{.State.FinishedAt}}", container])).trim();
-		await waitForStart(container, finished);
 		return profile;
 	};
 	// One widening at a time, each building on the last.
