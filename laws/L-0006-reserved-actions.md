@@ -30,9 +30,10 @@ Bounded classes of approval keep routine cases from consuming attention without 
     - an agent has no tool for a reserved action; its only route is `request_approval`, which opens an issue in a private approvals repository;
     - the control plane carries the action out only after a matching, unexpired `/approve until <date>` from a person on the roster ([L-0004](L-0004-approver-roster.md)). It first checks with GitHub who replied, what the reply says, and that the issue the factory opened shows that same action. It then records the action as `reserved.taken`, citing that approval (clauses 1 and 2);
     - an approval the event log claims but GitHub doesn't bear out, or one edited since, or one for a different action than the issue showed, is never acted on;
-    - a refusal binds: a later request for the same kind of action for the same task cites it, and only the approver who refused can approve it (clause 4).
+    - a refusal binds: a later request for the same kind of action for the same task cites it, and only the approver who refused can approve it; while a refusal stands, no request for the same thing is carried out, even one opened before it (clause 4).
   - The factory's GitHub App can't destroy history: rulesets block deleting and force-pushing every branch and tag for it (clause 1.1). Its tokens carry only the permissions each use needs.
   - Limit: an agent session run directly on the approver's Mac, outside the launcher, holds the App's credentials and the approver's `gh` login. It can act without asking, and can post `/approve` as the approver (decision 0002 §7). Clauses 1 and 4 hold against such a session only once every session runs in a sandbox.
+  - Limit: GitHub says who wrote a comment or opened an issue, not who edited it since. Whoever holds a token with the App's `issues: write` on the approvals repository can edit the factory's issue to show another action, or an approver's comment; the session in the limit above is such a holder (decision 0002 §7).
   - Limit: an approval covers exactly the action its request names; bounded classes of actions (clause 2) can't be approved yet.
   - Limit: two reserved actions can be carried out once approved: raising a task's budget (clause 1.3) and widening its network (clause 1.2). No other reserved action has any route yet.
 - **Built, not yet in force at runtime:**
