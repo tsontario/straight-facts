@@ -667,3 +667,28 @@ test("hands the branch's head back when the branch has moved on GitHub", async (
 	sh(work, ["merge", "--quiet", "--no-edit", "refs/sf/published"], BOT);
 	expect(await submit(docs)).toMatchObject({ ok: true, commit: sh(work, ["rev-parse", "HEAD"]) });
 });
+
+test("hands nothing back under a halt, even when the branch has moved on GitHub", async () => {
+	const docs = kindOf(KINDS, "docs");
+	commit({ "docs/x.md": "doc\n" });
+	expect(await submit(docs)).toMatchObject({ ok: true });
+	moveMain({ "src/other.ts": "1\n" });
+	updateBranch();
+	commit({ "docs/y.md": "more\n" });
+	let handedBack = false;
+	expect(await submit(docs, { duringScan: halt, onHandBack: () => (handedBack = true) })).toMatchObject({ ok: false, code: "halted" });
+	expect(handedBack).toBe(false);
+});
+
+test("measures a merge with more than one parent on main from the newest of them", async () => {
+	commit({ "docs/x.md": "doc\n" });
+	const older = moveMain({ "docs/older.md": "1\n" });
+	const newer = moveMain({ "src/other.ts": "1\n" });
+	sh(work, ["fetch", "--quiet", "origin"]);
+	// git merge would drop the older parent, so the merge is made by hand: from the newer
+	// main commit it adds only the task's own change, not main's src/other.ts.
+	const tree = sh(work, ["merge-tree", "--write-tree", "HEAD", newer]);
+	const merge = sh(work, ["commit-tree", tree, "-p", "HEAD", "-p", older, "-p", newer, "-m", "merge main"], BOT);
+	sh(work, ["reset", "--quiet", "--hard", merge]);
+	expect(await submit(kindOf(KINDS, "docs"))).toMatchObject({ ok: true, commit: merge });
+});

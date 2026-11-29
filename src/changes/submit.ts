@@ -383,7 +383,8 @@ async function changedPaths(clone: ControlClone, changes: readonly Change[], net
 function lastPushed(context: SubmitContext, branch: string): string | undefined {
 	let last: string | undefined;
 	for (const event of context.log.read()) {
-		if (event.type !== "change.pushed" || event.task !== context.task.taskId || !isRecord(event.payload) || event.payload.branch !== branch) continue;
+		// The branch is the task's own, sf/<task>, so it alone identifies the task.
+		if (event.type !== "change.pushed" || !isRecord(event.payload) || event.payload.branch !== branch) continue;
 		if (typeof event.payload.commit === "string") last = event.payload.commit;
 	}
 	return last;
