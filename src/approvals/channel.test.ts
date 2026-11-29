@@ -136,7 +136,7 @@ test("reads new comments in one call each pass; one issue's trouble stops nothin
 	const pass = () => syncChannel({ log, approvers, issues, halt: { log, approvers, haltDir: join(root, "halt") }, now: () => NOW, cursor, onError: issue => failed.push(issue) });
 	// A request whose issue can't take the factory's reply, and a halt.
 	await requestApproval(context(), raise);
-	issues.add(1, "@approver", "/approve until 2026-12-15");
+	issues.add(1, "@approver", "/approve until 2026-12-15", true, new Date(Date.now() - 3_600_000));
 	log.append({ type: "halt.raised", actor: "@approver", payload: { scope: "factory", reason: "test" } });
 	await pass();
 	// The approval was recorded before its reply failed, so the cursor moves on.

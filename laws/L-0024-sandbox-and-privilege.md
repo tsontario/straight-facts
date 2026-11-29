@@ -39,7 +39,7 @@ Declaring network defaults per task kind places them in the protected core along
 - **Built, not yet in force at runtime:**
   - The launcher (`src/launcher/`) starts each session in its own sandbox behind its own gateway, with the network profile the task's kind declares (clause 2). The model token it gives a task's gateway expires when the task ends (clause 4).
   - The workspace is data (decision 0002 §5). A sandbox, not the control plane, fills it from a bundle of the task's base commit. The agent's work leaves only through the `submit_work` tool (`src/changes/`): git in the sandbox bundles it with the workspace's hooks and fsmonitor off, and the control plane fetches the bundle into a bare clone of its own.
-  - GitHub would fetch an image in a pull request from any host, outside the task's network profile (clause 2), so `submit_work` refuses images and other media in a pull request's title or body. The approvals channel shows an agent's text only in code blocks, which GitHub renders without fetching anything.
+  - GitHub would fetch an image from any host, outside the task's network profile (clause 2), whenever someone views it. So `submit_work` refuses images and other media in a pull request's title or body, and any commit that makes a Markdown file show one from outside the repository. It doesn't read other markup GitHub renders, such as reStructuredText or AsciiDoc. The approvals channel shows an agent's text only in code blocks, which GitHub renders without fetching anything.
   - No orchestrator starts sessions through the launcher yet.
 - **Planned:**
   - Every session the factory starts, verifiers included, goes through the launcher (`runtime`).

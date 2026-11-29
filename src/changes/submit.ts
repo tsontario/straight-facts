@@ -15,9 +15,11 @@ import {
 	embeddedMedia,
 	foreignCommits,
 	isLockfile,
+	isMarkdownPath,
 	isPackageFile,
 	isWorkflowPath,
 	namesGateway,
+	outsideImages,
 	outsideReferences,
 	parseCommits,
 	rewriteLockfile,
@@ -40,12 +42,13 @@ import type { Scanner } from "./scan";
  *    anyone reviews it;
  * 4. points any lockfile that names the gateway back at the public registry, in a commit
  *    of its own, and refuses a package file that still names the gateway;
- * 5. scans, with the pinned scanner, the commits' changes (binary files, merges and file
+ * 5. refuses a commit that makes a Markdown file show an image or other media from
+ *    outside the repository, which GitHub would fetch whenever anyone views the file;
+ * 6. scans, with the pinned scanner, the commits' changes (binary files, merges and file
  *    names included), the commits as stored, and the pull request's title and body. It
  *    refuses mentions of people and references to other repositories in the pull request
- *    and the commit messages (L-0006 §1.4), and images or other media in the pull request,
- *    which GitHub would fetch from wherever they point;
- * 6. checks that the push fast-forwards the task's own branch, then pushes it; hands any
+ *    and the commit messages (L-0006 §1.4), and images or other media in the pull request;
+ * 7. checks that the push fast-forwards the task's own branch, then pushes it; hands any
  *    commit of its own back to the sandbox, so the agent's next submission still
  *    fast-forwards the branch; and opens or updates the branch's pull request.
  *
@@ -211,10 +214,25 @@ export async function submitWork(context: SubmitContext, submission: Submission)
 		}
 		if (gateway.length > 0) return refuse("lockfile", `these files name the sandbox's gateway, which exists only in the sandbox: ${gateway.sort().join(", ")}`);
 
+		// GitHub fetches a Markdown file's images when anyone views it rendered, at any commit,
+		// from wherever they point: outside the task's network profile (L-0024 §2). Each commit
+		// may show only the outside images its parent already did.
+		const finalRange = `${task.base}..${head}`;
+		const shown = new Set<string>();
+		for (const sha of (await clone.run(["rev-list", finalRange], { maxBytes: MAX_LISTING_BYTES })).split("\n").filter(Boolean)) {
+			const files = (await clone.run(["diff", "--name-only", "-z", "--no-renames", `${sha}^1`, sha], { maxBytes: MAX_LISTING_BYTES })).split("\0").filter(isMarkdownPath);
+			for (const path of files) {
+				const after = await clone.show(sha, path);
+				if (after === undefined) continue;
+				const before = new Set(outsideImages((await clone.show(`${sha}^1`, path)) ?? ""));
+				for (const address of outsideImages(after)) if (!before.has(address)) shown.add(`${path}: ${address}`);
+			}
+		}
+		if (shown.size > 0) return refuse("media", `Markdown files may not show images or other media from outside the repository, which GitHub would fetch: ${[...shown].join(", ")}`);
+
 		// git leaves out binary files and merges' changes unless asked; the scanner reads the
 		// patches as text, each commit's and the net one from the base. Their headers name
 		// every file changed. Betterleaks' own git scan adds its rules that match on a path alone.
-		const finalRange = `${task.base}..${head}`;
 		const text = ["-U0", "--text", "--no-renames", "--no-color", "--no-ext-diff", "--no-textconv"];
 		const patch = await clone.run(["log", "-p", ...text, "--diff-merges=first-parent", "--format=%H", finalRange], { maxBytes: MAX_PATCH_BYTES });
 		const net = await clone.run(["diff", ...text, task.base, head], { maxBytes: MAX_PATCH_BYTES });
