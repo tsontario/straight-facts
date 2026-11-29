@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
-import { OmpRpc, RpcError, type RpcFrame, type RpcWriter } from "./rpc";
+import { HostToolError, OmpRpc, RpcError, type HostTool, type RpcFrame, type RpcWriter } from "./rpc";
+import { isRecord } from "../util/guards";
 
 /** An omp stand-in: what the client sends is recorded, and `emit` writes omp's frames. */
 function fakeOmp() {
@@ -92,10 +93,85 @@ test("resolves a prompt only once omp reports its outcome and the session has se
 	expect((await refused).message).toBe("prompt: session_busy");
 });
 
-test("refuses every host tool call, since it registers none", async () => {
-	const { sent, emit } = fakeOmp();
-	await emit({ type: "host_tool_call", id: "host_1", toolCallId: "toolu_1", toolName: "anything", arguments: {} });
-	expect(sent).toEqual([{ type: "host_tool_result", id: "host_1", isError: true, result: { content: [{ type: "text", text: "no such host tool" }] } }]);
+interface Call {
+	readonly args: unknown;
+	readonly signal: AbortSignal;
+	readonly settle: PromiseWithResolvers<string>;
+}
+
+/** A host tool whose calls the test settles. */
+function heldTool(name: string): { tool: HostTool; calls: Call[] } {
+	const calls: Call[] = [];
+	const run = (args: unknown, signal: AbortSignal): Promise<string> => {
+		const settle = Promise.withResolvers<string>();
+		calls.push({ args, signal, settle });
+		return settle.promise;
+	};
+	return { tool: { name, label: `The ${name} tool`, description: `Does ${name}.`, parameters: { type: "object" }, run }, calls };
+}
+
+/** Registers `tools` with the fake omp, which accepts them. */
+async function register(omp: ReturnType<typeof fakeOmp>, tools: readonly HostTool[]): Promise<void> {
+	const registering = omp.rpc.setHostTools(tools);
+	const id = omp.sent.at(-1)?.id;
+	await omp.emit({ type: "response", id, command: "set_host_tools", success: true });
+	await registering;
+}
+
+const toolResult = (id: string, text: string, isError = false) => ({ type: "host_tool_result", id, ...(isError ? { isError: true } : {}), result: { content: [{ type: "text", text }] } });
+
+test("gives the agent its host tools as top-level tools, and answers a call with what the tool returns, once it returns", async () => {
+	const omp = fakeOmp();
+	const { tool, calls } = heldTool("submit_work");
+	await register(omp, [tool]);
+	expect(omp.sent).toEqual([
+		{ type: "set_host_tools", id: "sf-1", tools: [{ name: "submit_work", label: "The submit_work tool", description: "Does submit_work.", parameters: { type: "object" }, loadMode: "essential" }] },
+	]);
+	await omp.emit({ type: "host_tool_call", id: "host_1", toolCallId: "toolu_1", toolName: "submit_work", arguments: { title: "t" } });
+	expect(calls.map(call => call.args)).toEqual([{ title: "t" }]);
+	expect(omp.sent).toHaveLength(1);
+	calls[0]?.settle.resolve("submitted");
+	await Bun.sleep(0);
+	expect(omp.sent.slice(1)).toEqual([toolResult("host_1", "submitted")]);
+});
+
+test("refuses a call to a tool it doesn't have, and tells the agent only a HostToolError's message", async () => {
+	const omp = fakeOmp();
+	const failing: HostTool = {
+		...heldTool("fails").tool,
+		run: async args => {
+			throw isRecord(args) && args.expected ? new HostToolError("Not submitted (writes): a docs task may not change: src/app.ts") : new Error("ENOENT: /Users/someone/secret/path");
+		},
+	};
+	await register(omp, [failing]);
+	await omp.emit({ type: "host_tool_call", id: "host_1", toolCallId: "toolu_1", toolName: "anything", arguments: {} });
+	await omp.emit({ type: "host_tool_call", id: "host_2", toolCallId: "toolu_2", toolName: "fails", arguments: { expected: true } });
+	await omp.emit({ type: "host_tool_call", id: "host_3", toolCallId: "toolu_3", toolName: "fails", arguments: {} });
+	expect(omp.sent.slice(1)).toEqual([
+		toolResult("host_1", "no such host tool", true),
+		toolResult("host_2", "Not submitted (writes): a docs task may not change: src/app.ts", true),
+		toolResult("host_3", "fails failed", true),
+	]);
+});
+
+test("aborts a call omp cancels, and every call in progress when omp's output ends", async () => {
+	const omp = fakeOmp();
+	const { tool, calls } = heldTool("slow");
+	await register(omp, [tool]);
+	await omp.emit({ type: "host_tool_call", id: "host_1", toolCallId: "toolu_1", toolName: "slow", arguments: {} });
+	await omp.emit({ type: "host_tool_call", id: "host_2", toolCallId: "toolu_2", toolName: "slow", arguments: {} });
+	await omp.emit({ type: "host_tool_cancel", targetId: "host_1" });
+	expect(calls.map(call => call.signal.aborted)).toEqual([true, false]);
+	calls[0]?.settle.reject(new HostToolError("cancelled"));
+	await Bun.sleep(0);
+	expect(omp.sent.slice(1)).toEqual([toolResult("host_1", "cancelled", true)]);
+	await omp.finish();
+	await Bun.sleep(0);
+	expect(calls.map(call => call.signal.aborted)).toEqual([true, true]);
+	// omp is gone: a call that settles afterwards is answered to no one.
+	calls[1]?.settle.resolve("too late");
+	await Bun.sleep(0);
+	expect(omp.sent).toHaveLength(2);
 });
 
 test("passes other frames through as events, and skips lines that aren't JSON objects", async () => {

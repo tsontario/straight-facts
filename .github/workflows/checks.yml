@@ -26,6 +26,12 @@ jobs:
       - name: Install locked dependencies
         run: bun install --frozen-lockfile
 
+      # Submissions are scanned with the pinned Betterleaks (L-0038), and their tests use it.
+      - name: Install pinned Betterleaks
+        run: |
+          scripts/install-betterleaks.sh "$RUNNER_TEMP/bin"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
       - name: Typecheck (strict)
         run: bun run typecheck
 

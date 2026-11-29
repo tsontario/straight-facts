@@ -77,6 +77,12 @@ jobs:
         with:
           bun-version-file: .bun-version
 
+      # The launcher's tests submit work, which is scanned with the pinned Betterleaks (L-0038).
+      - name: Install pinned Betterleaks
+        run: |
+          scripts/install-betterleaks.sh "$RUNNER_TEMP/bin"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
       - name: Build and test the image
         run: |
           read -ra dirs <<< "$TESTS"
