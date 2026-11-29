@@ -114,7 +114,7 @@ export function outsideReferences(text: string, repo: string): string[] {
 	];
 }
 
-const MEDIA = /!\[|<\s*(?:img|picture|source|video|audio)\b/gi;
+const MEDIA = /!\[|<\s*(?:img|image|picture|source|video|audio)\b/gi;
 
 /**
  * Markup in `text` that GitHub would load from wherever it points as soon as anyone views
@@ -134,9 +134,9 @@ export function isMarkdownPath(path: string): boolean {
 
 /** A plain relative path, which GitHub serves from the repository itself. Anything else may be another host. */
 const IN_REPOSITORY = /^(?![\\/]{2})[A-Za-z0-9._~/-]*$/;
-/** A link reference definition, in a block quote or list item too: `[label]: destination`. */
-const DEFINITION = /^[^\S\n]*(?:>[^\S\n]*)*(?:(?:[*+-]|\d{1,9}[.)])[^\S\n]+)?\[((?:[^\]\\\n]|\\.)+)\]:[^\S\n]*\n?[^\S\n]*(<[^>\n]*>|\S+)/gm;
-const MEDIA_OPEN = /<\s*(?:img|picture|source|video|audio)\b/gi;
+/** A link reference definition, `[label]: destination`, read anywhere on a line, so in any container, with its label over lines too. */
+const DEFINITION = /\[((?:[^\]\\]|\\.)+)\]:[^\S\n]*\n?[^\S\n]*(<[^>\n]*>|\S+)/g;
+const MEDIA_OPEN = /<\s*(?:img|image|picture|source|video|audio)\b/gi;
 const MEDIA_SOURCE = /(?<=^|[\s/"'])(?:src|srcset|poster)\s*=\s*("[^"]*"?|'[^']*'?|[^\s>]*)/gi;
 const PARAGRAPH_END = /\n[^\S\n]*\n/g;
 /** A reference label as CommonMark matches it: whitespace collapsed, case folded (so `ẞ` matches `SS`). */

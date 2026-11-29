@@ -216,15 +216,17 @@ export async function submitWork(context: SubmitContext, submission: Submission)
 
 		// GitHub fetches a Markdown file's images when anyone views it rendered, at any commit,
 		// from wherever they point: outside the task's network profile (L-0024 §2). Each commit
-		// may show only the outside images its parent already did.
+		// may show only the outside images its parent already did; a root commit, from merging
+		// an unrelated history, has no parent, and shows all of them anew.
 		const finalRange = `${task.base}..${head}`;
 		const shown = new Set<string>();
-		for (const sha of (await clone.run(["rev-list", finalRange], { maxBytes: MAX_LISTING_BYTES })).split("\n").filter(Boolean)) {
-			const files = (await clone.run(["diff", "--name-only", "-z", "--no-renames", `${sha}^1`, sha], { maxBytes: MAX_LISTING_BYTES })).split("\0").filter(isMarkdownPath);
-			for (const path of files) {
+		for (const line of (await clone.run(["rev-list", "--parents", finalRange], { maxBytes: MAX_LISTING_BYTES })).split("\n").filter(Boolean)) {
+			const [sha = "", parent] = line.split(" ");
+			const listing = parent ? ["diff", "--name-only", "-z", "--no-renames", parent, sha] : ["ls-tree", "-r", "--name-only", "-z", sha];
+			for (const path of (await clone.run(listing, { maxBytes: MAX_LISTING_BYTES })).split("\0").filter(isMarkdownPath)) {
 				const after = await clone.show(sha, path);
 				if (after === undefined) continue;
-				const before = new Set(outsideImages((await clone.show(`${sha}^1`, path)) ?? ""));
+				const before = new Set(outsideImages((parent && (await clone.show(parent, path))) || ""));
 				for (const address of outsideImages(after)) if (!before.has(address)) shown.add(`${path}: ${address}`);
 			}
 		}
