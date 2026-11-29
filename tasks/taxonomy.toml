@@ -68,7 +68,17 @@ description = "The change is the exact inverse of earlier changes in the same la
 [gates.untrusted-refused]
 law = "L-0017"
 enforced = "manual"
-description = "No entry labeled untrusted is promoted."
+description = "A factory entry copies no lane entry's text, and cites no memory entry, message or untrusted content as support."
+
+[gates.entry-structure]
+law = "L-0017"
+enforced = "manual"
+description = "A factory entry follows the fixed structure."
+
+[gates.evidence-cited]
+law = "L-0017"
+enforced = "manual"
+description = "Every event a factory entry cites exists, is of a kind that may be cited, and supports the claim."
 
 [gates.approver-review]
 law = "L-0001"
@@ -193,7 +203,7 @@ writes = ["**"]
 
 [kinds.memory-promotion]
 produces = "memory-promotion"
-gates = ["entry-secret-scan", "untrusted-refused"]
+gates = ["entry-secret-scan", "untrusted-refused", "entry-structure", "evidence-cited"]
 network = "none"
 writes = []
 
