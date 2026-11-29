@@ -171,7 +171,7 @@ export async function launchTask(plane: ControlPlane, spec: TaskSpec): Promise<S
 	if (halted.some(scope => scopeCovers(scope, target))) throw refuse("halted", {}, haltMessage);
 	if (spec.deadline.getTime() <= Date.now()) throw refuse("deadline", {}, "the task's deadline passed while it was being launched");
 	const clone = await plane.clone(spec.repo);
-	const main = await clone.fetchBranch("main", "refs/sf/main");
+	const main = await clone.fetchBranch("main", `refs/sf/remote-main/${spec.taskId}`);
 	if (main === undefined || !(await clone.isAncestor(spec.base, main).catch(() => false))) throw new LaunchError(`${spec.base} is not on ${spec.repo}'s main`);
 
 	const token = randomToken();
