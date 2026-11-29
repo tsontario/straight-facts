@@ -41,26 +41,36 @@ if [ "$(${WORKSPACE_GIT.join(" ")} rev-parse HEAD)" = "$2" ] && ${WORKSPACE_GIT.
 `;
 
 /**
- * Run in the sandbox with a bundle on stdin, or nothing when the sandbox already has every
- * commit; the prefix of the bundle's refs as $1, main's commit as $2, and the task branch's
- * as $3, or empty if there is none. Unless the workspace lacks a commit the bundle requires,
- * fetches it, then points refs/sf/main and refs/sf/published at the commits, which git
- * checks it has. Nothing is checked out. Prints how far it got.
+ * The delivery script, for git run as `git`: in the sandbox, `WORKSPACE_GIT`; its tests run
+ * it against a repository of their own. Run with a bundle on stdin, or nothing when the
+ * sandbox already has every commit; the prefix of the bundle's refs as $1, main's commit as
+ * $2, and the task branch's as $3, or empty if there is none. It fetches the bundle, then
+ * points refs/sf/main and refs/sf/published at the commits. If the workspace lacks a commit
+ * the bundle requires, or one of those two, which an earlier delivery gave it, it says so,
+ * so the control plane can send everything from the base. Nothing is checked out. Prints how
+ * far it got.
  */
-const DELIVER = `set -e
-cat > /tmp/sf-main.bundle
-if [ -s /tmp/sf-main.bundle ]; then
-	if ! ${WORKSPACE_GIT.join(" ")} bundle verify --quiet /tmp/sf-main.bundle > /dev/null 2>&1; then rm -f /tmp/sf-main.bundle; echo lacking; exit 0; fi
-	${WORKSPACE_GIT.join(" ")} fetch --quiet --no-tags /tmp/sf-main.bundle "+$1/*:refs/sf/*"
+export function deliverScript(git: readonly string[] = WORKSPACE_GIT): string {
+	const run = git.map(arg => `'${arg}'`).join(" ");
+	return `set -e
+bundle=$(mktemp)
+trap 'rm -f "$bundle"' EXIT
+cat > "$bundle"
+if [ -s "$bundle" ]; then
+	if ! ${run} bundle verify --quiet "$bundle" > /dev/null 2>&1; then echo lacking; exit 0; fi
+	${run} fetch --quiet --no-tags "$bundle" "+$1/*:refs/sf/*"
 fi
-rm -f /tmp/sf-main.bundle
-${WORKSPACE_GIT.join(" ")} update-ref --no-deref refs/sf/main "$2"
+for commit in "$2" "$3"; do
+	if [ -n "$commit" ] && ! ${run} cat-file -e "$commit^{commit}" 2> /dev/null; then echo lacking; exit 0; fi
+done
+${run} update-ref --no-deref refs/sf/main "$2"
 if [ -n "$3" ]; then
-	${WORKSPACE_GIT.join(" ")} update-ref --no-deref refs/sf/published "$3"
-	if ! ${WORKSPACE_GIT.join(" ")} merge-base --is-ancestor refs/sf/published HEAD; then echo branch_moved; exit 0; fi
+	${run} update-ref --no-deref refs/sf/published "$3"
+	if ! ${run} merge-base --is-ancestor refs/sf/published HEAD; then echo branch_moved; exit 0; fi
 fi
 echo delivered
 `;
+}
 
 /**
  * Runs a task's submissions and deliveries one at a time. Each fetches into the task's refs
@@ -182,9 +192,9 @@ export async function handBackToSandbox(taskId: string, file: string, ref: strin
 	return result === "fast_forwarded" || result === "fetched" ? result : "failed";
 }
 
-/** Gives the sandbox the bundle at `file`, if there is one, and moves its refs; see `DELIVER`. */
+/** Gives the sandbox the bundle at `file`, if there is one, and moves its refs; see `deliverScript`. */
 export async function deliverToSandbox(taskId: string, file: string | undefined, prefix: string, main: string, branch: string | undefined): Promise<DeliveryResult> {
-	const proc = Bun.spawn(["docker", "exec", "-i", `sf-sandbox-${taskId}`, "sh", "-c", DELIVER, "sh", prefix, main, branch ?? ""], {
+	const proc = Bun.spawn(["docker", "exec", "-i", `sf-sandbox-${taskId}`, "sh", "-c", deliverScript(), "sh", prefix, main, branch ?? ""], {
 		stdin: file === undefined ? "ignore" : Bun.file(file),
 		stdout: "pipe",
 		stderr: "ignore",

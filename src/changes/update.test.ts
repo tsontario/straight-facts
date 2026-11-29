@@ -1,10 +1,11 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FACTORY_BOT } from "../control-plane/identity";
 import { EventLog } from "../event-log/event-log";
 import { ControlClone } from "./clone";
+import { deliverScript } from "./tool";
 import { updateFromMain, type DeliveryResult, type UpdateContext } from "./update";
 
 const BOT = { GIT_AUTHOR_NAME: FACTORY_BOT.name, GIT_AUTHOR_EMAIL: FACTORY_BOT.email, GIT_COMMITTER_NAME: FACTORY_BOT.name, GIT_COMMITTER_EMAIL: FACTORY_BOT.email };
@@ -81,21 +82,19 @@ function moveMain(path: string, content: string): string {
 let excluded: string[] = [];
 
 /**
- * The sandbox's side, played by the work repository, as the delivery script does it: it
- * refuses a bundle it lacks a prerequisite of, fetches one it doesn't, and points its refs at
- * the delivered commits.
+ * The sandbox's side: the delivery script itself, run against the work repository, with
+ * the workspace's hooks and fsmonitor off as in the sandbox.
  */
 const deliver: UpdateContext["deliver"] = async (file, prefix, main, branch): Promise<DeliveryResult> => {
 	deliveries.push(file === undefined ? undefined : excluded);
 	if (failSandbox) return "failed";
-	if (file !== undefined) {
-		if (!succeeds(work, ["bundle", "verify", "--quiet", file])) return "lacking";
-		sh(work, ["fetch", "--quiet", "--no-tags", file, `+${prefix}/*:refs/sf/*`]);
-	}
-	sh(work, ["update-ref", "--no-deref", "refs/sf/main", main]);
-	if (branch === undefined) return "delivered";
-	sh(work, ["update-ref", "--no-deref", "refs/sf/published", branch]);
-	return succeeds(work, ["merge-base", "--is-ancestor", "refs/sf/published", "HEAD"]) ? "delivered" : "branch_moved";
+	const script = deliverScript(["git", "-C", work, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"]);
+	const run = Bun.spawnSync(["sh", "-c", script, "sh", prefix, main, branch ?? ""], {
+		stdin: file === undefined ? new Uint8Array() : readFileSync(file),
+		env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null" },
+	});
+	const result = run.stdout.toString().trim();
+	return run.exitCode === 0 && (result === "delivered" || result === "branch_moved" || result === "lacking") ? result : "failed";
 };
 
 /** Delivers main to the work repository; `onBundle` runs as the control plane makes the bundle. */
@@ -203,6 +202,24 @@ test("tries once more with only the base when the sandbox lacks a commit it was 
 	expect(deliveries).toEqual([[base], [first, head].sort(), [base]]);
 	expect(ref("refs/sf/main")).toBe(second);
 	expect(delivered()).toHaveLength(2);
+});
+
+test("tries once more with only the base when the sandbox lacks a commit the bundle leaves out", async () => {
+	const theirs = moveMain("other.md", "1\n");
+	commit("a.ts", "1\n");
+	const head = publish();
+	expect(await update()).toMatchObject({ ok: true, branch: head });
+	// The agent leaves the branch's head behind and prunes it. Nothing has moved since, so
+	// the next bundle would leave it out, and the sandbox couldn't point its ref at it.
+	sh(work, ["reset", "--quiet", "--hard", base]);
+	for (const name of sh(work, ["for-each-ref", "--format=%(refname)", "--contains", head]).split("\n").filter(Boolean)) sh(work, ["update-ref", "-d", name]);
+	rmSync(join(work, ".git/FETCH_HEAD"), { force: true });
+	sh(work, ["reflog", "expire", "--expire=now", "--all"]);
+	sh(work, ["gc", "--quiet", "--prune=now"]);
+	expect(succeeds(work, ["cat-file", "-e", head])).toBe(false);
+	expect(await update()).toEqual({ ok: true, main: theirs, branch: head, branchMoved: true });
+	expect(deliveries).toEqual([[base], undefined, [base]]);
+	expect(ref("refs/sf/published")).toBe(head);
 });
 
 test("says when the task's branch has commits the sandbox's HEAD lacks", async () => {
