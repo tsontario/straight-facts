@@ -192,7 +192,7 @@ export async function submitWork(context: SubmitContext, submission: Submission)
 				throw error;
 			}
 		}
-		const paths = await changedPaths(clone, range);
+		const paths = await changedPaths(clone, task.base, incoming);
 		const workflows = paths.filter(isWorkflowPath);
 		if (workflows.length > 0) return refuse("workflows", `no task may change CI workflows or actions: ${workflows.join(", ")}`);
 		const outside = paths.filter(path => !writesAllowed(task.kind, [path], isProtected));
@@ -207,13 +207,13 @@ export async function submitWork(context: SubmitContext, submission: Submission)
 		if (gateway.length > 0) return refuse("lockfile", `these files name the sandbox's gateway, which exists only in the sandbox: ${gateway.sort().join(", ")}`);
 
 		// git leaves out binary files and merges' changes unless asked; the scanner reads the
-		// patch as text. Its headers name every file changed. Betterleaks' own git scan adds
-		// its rules that match on a file's path alone.
+		// patches as text, each commit's and the net one from the base. Their headers name
+		// every file changed. Betterleaks' own git scan adds its rules that match on a path alone.
 		const finalRange = `${task.base}..${head}`;
-		const patch = await clone.run(["log", "-p", "-U0", "--text", "--no-color", "--no-ext-diff", "--no-textconv", "--diff-merges=first-parent", "--format=%H", finalRange], {
-			maxBytes: MAX_PATCH_BYTES,
-		});
-		if (!(await context.scanner.text(patch)) || !(await context.scanner.commits(clone.dir, finalRange))) {
+		const text = ["-U0", "--text", "--no-renames", "--no-color", "--no-ext-diff", "--no-textconv"];
+		const patch = await clone.run(["log", "-p", ...text, "--diff-merges=first-parent", "--format=%H", finalRange], { maxBytes: MAX_PATCH_BYTES });
+		const net = await clone.run(["diff", ...text, task.base, head], { maxBytes: MAX_PATCH_BYTES });
+		if (!(await context.scanner.text(patch)) || !(await context.scanner.text(net)) || !(await context.scanner.commits(clone.dir, finalRange))) {
 			return refuse("secret", "the scanner found a secret or personal data in the commits' changes or file names");
 		}
 		if (!(await context.scanner.text(commits.map(commit => commit.raw).join("\n")))) {
@@ -263,10 +263,16 @@ async function objectSizes(clone: ControlClone, range: string): Promise<{ commit
 	return { commits, largest, total };
 }
 
-/** Every path a commit in `range` changes; a merge counts what it changes from its first parent. */
-async function changedPaths(clone: ControlClone, range: string): Promise<string[]> {
-	const listed = await clone.run(["log", "--name-only", "-z", "--format=", "--no-renames", "--diff-merges=first-parent", range], { maxBytes: MAX_LISTING_BYTES });
-	return [...new Set(listed.split("\0").filter(Boolean))];
+/**
+ * Every path the work changes: each commit's own change (a merge's, from its first
+ * parent), and the net change from the base. A merge can bring back an older version of a
+ * file that no single commit's change shows; the net change shows it.
+ */
+async function changedPaths(clone: ControlClone, base: string, incoming: string): Promise<string[]> {
+	const options = { maxBytes: MAX_LISTING_BYTES };
+	const perCommit = await clone.run(["log", "--name-only", "-z", "--format=", "--no-renames", "--diff-merges=first-parent", `${base}..${incoming}`], options);
+	const net = await clone.run(["diff", "--name-only", "-z", "--no-renames", base, incoming], options);
+	return [...new Set(`${perCommit}\0${net}`.split("\0").filter(Boolean))];
 }
 
 /**

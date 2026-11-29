@@ -32,7 +32,8 @@ export async function betterleaks(): Promise<Scanner> {
 	const found = (await run(["betterleaks", "version"])).stdout.trim();
 	if (!pinned || found !== pinned) throw new ScanError(`the pinned Betterleaks ${pinned ?? "(unknown)"} is not installed (found ${found || "none"}); run scripts/install-betterleaks.sh`);
 	return {
-		commits: async (dir, range) => verdict(await run(["betterleaks", "git", dir, `--log-opts=${range}`, ...COMMON])),
+		// A merge shows no diff unless asked, and its files would miss the rules that match on a path.
+		commits: async (dir, range) => verdict(await run(["betterleaks", "git", dir, `--log-opts=--diff-merges=first-parent ${range}`, ...COMMON])),
 		text: async text => verdict(await run(["betterleaks", "stdin", ...COMMON], text)),
 	};
 }
