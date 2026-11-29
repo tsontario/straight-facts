@@ -98,12 +98,16 @@ const deliver: UpdateContext["deliver"] = async (file, prefix, main, branch): Pr
 	return succeeds(work, ["merge-base", "--is-ancestor", "refs/sf/published", "HEAD"]) ? "delivered" : "branch_moved";
 };
 
-async function update() {
+/** Delivers main to the work repository; `onBundle` runs as the control plane makes the bundle. */
+async function update(options: { readonly onBundle?: () => void } = {}) {
 	const clone = await ControlClone.open(join(root, "clone.git"), remote);
 	const run = clone.run.bind(clone);
-	clone.run = (args, options) => {
-		if (args[0] === "bundle") excluded = args.filter(arg => arg.startsWith("^")).map(arg => arg.slice(1)).sort();
-		return run(args, options);
+	clone.run = (args, runOptions) => {
+		if (args[0] === "bundle") {
+			excluded = args.filter(arg => arg.startsWith("^")).map(arg => arg.slice(1)).sort();
+			options.onBundle?.();
+		}
+		return run(args, runOptions);
 	};
 	const task = { taskId: "t-1", laneId: "lane-0001", repo: "o/r", base };
 	return updateFromMain({ log, approvers: new Set(["@approver"]), task, clone, deliver });
@@ -215,6 +219,24 @@ test("under a halt, fetches, delivers and records nothing", async () => {
 	expect([deliveries, delivered()]).toEqual([[], []]);
 	expect(succeeds(join(root, "clone.git"), ["rev-parse", "--verify", "--quiet", "refs/sf/remote-main/t-1"])).toBe(false);
 	expect(succeeds(work, ["rev-parse", "--verify", "--quiet", "refs/sf/main"])).toBe(false);
+});
+
+test("a halt raised while the bundle is made stops the delivery", async () => {
+	moveMain("other.md", "1\n");
+	const halt = (): void => {
+		log.append({ type: "halt.raised", actor: "@approver", payload: { scope: "lane:lane-0001", reason: "test" } });
+	};
+	expect(await update({ onBundle: halt })).toEqual({ ok: false, code: "halted", detail: "a halt covers this task" });
+	expect([deliveries, delivered()]).toEqual([[], []]);
+});
+
+test("counts only the control plane's own records of this task's deliveries", async () => {
+	const theirs = moveMain("other.md", "1\n");
+	// Records naming main's tip, by someone else and for another task: neither may spare the base.
+	log.append({ type: "change.delivered", actor: "@someone", task: "t-1", lane: "lane-0001", payload: { main: theirs, branch: null } });
+	log.append({ type: "change.delivered", actor: "control-plane", task: "t-2", lane: "lane-0001", payload: { main: theirs, branch: null } });
+	expect(await update()).toMatchObject({ ok: true, main: theirs });
+	expect(deliveries).toEqual([[base]]);
 });
 
 test("records nothing when the sandbox can't take the delivery", async () => {
