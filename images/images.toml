@@ -31,8 +31,8 @@ arm64 = "92d4cce4b14814f6b838aa86dcec6359f0cb089cbcc300e8463cbb5326991fe0"
 [sandbox.pin]
 # The multi-arch index the publishing workflow attested, and the commit on main it was
 # built from.
-digest = "sha256:9f956e5c928066c8973766421ff5744633b764739ff6a3025dde2b6fc0851f68"
-commit = "6c9ecc8a52304e91a50e1e4c721095882e200a0e"
+digest = "sha256:1ab3b5452ccf9a966edfe32dfc7048a1cade805c2494665e3df66c5df870f0a6"
+commit = "b1ce7d01b9c4b792f31681ceeb7801dd4beafaf3"
 
 [gateway]
 repository = "ghcr.io/tsontario/straight-facts-gateway"
@@ -43,8 +43,8 @@ repository = "ghcr.io/tsontario/straight-facts-gateway"
 base = "oven/bun:1.4.5-distroless@sha256:3a210956422ad81cf7532e1fc1f2eb9275d6ef4c2337a9d25d530f798e80726a"
 
 [gateway.pin]
-digest = "sha256:f07b6ff7e28632b809766e1fb3c04fe63327f53f442d1314fce0347f2e90f47e"
-commit = "6c9ecc8a52304e91a50e1e4c721095882e200a0e"
+digest = "sha256:b3efe83ebbceea735963c1e16e25bf3523671fac8fb6a784d43dfb34c1e4da2a"
+commit = "f90950a9bb1d564bcf4ed53297c3c36157c551ca"
 
 [tools]
 # The scanner the publishing workflow runs on each image before pushing it, and the
