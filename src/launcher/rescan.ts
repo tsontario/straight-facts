@@ -1,0 +1,108 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DAY_MS, IMAGE_NAMES, PIN_MAX_AGE_DAYS, SOURCE_REPO, type ImageName } from "../images/images";
+import { isRecord } from "../util/guards";
+
+/**
+ * The launcher's image gate (decision 0002 §6). Before each task it reads the scheduled
+ * rescan's latest report, not the run's pass or fail status, for both images the task
+ * would run. A report that is missing, unreadable or more than 8 days old flags both
+ * images as critical: the scheduled workflow can be disabled, and an old clean report
+ * proves nothing.
+ */
+
+/** A report older than this flags every image. */
+const REPORT_MAX_AGE_DAYS = 8;
+/** Each GitHub call of the fetch is killed after this; a report it can't fetch counts as missing. */
+const FETCH_TIMEOUT_MS = 60_000;
+const ROOT = join(import.meta.dir, "../..");
+
+export type ImageFlag = "missing" | "old" | "critical";
+
+/** What the gate reads from a rescan report (`RescanReport` in src/images/images.ts). */
+export interface ScanSummary {
+	readonly scannedAt: string;
+	readonly images: readonly { readonly image: ImageName; readonly reference: string; readonly pinnedAt: string; readonly critical: readonly string[] }[];
+}
+
+export interface ImageAssessment {
+	/** Images the latest report does not clear: the task does not start. `scannedAt` is that report's time, if there is one. */
+	readonly flagged: readonly {
+		readonly image: ImageName;
+		readonly reference: string;
+		readonly flag: ImageFlag;
+		readonly critical: readonly string[];
+		readonly scannedAt: string | undefined;
+	}[];
+	/** Images whose pin is more than 31 days old: recorded, and the task still starts. */
+	readonly stale: readonly { readonly image: ImageName; readonly reference: string; readonly ageDays: number }[];
+}
+
+/** Judges the images a task would run, by reference, against the latest report. */
+export function assessImages(report: ScanSummary | undefined, references: Readonly<Record<ImageName, string>>, now: Date): ImageAssessment {
+	const old = report !== undefined && now.getTime() - Date.parse(report.scannedAt) > REPORT_MAX_AGE_DAYS * DAY_MS;
+	const flagged: ImageAssessment["flagged"][number][] = [];
+	const stale: ImageAssessment["stale"][number][] = [];
+	for (const image of IMAGE_NAMES) {
+		const reference = references[image];
+		const entry = report?.images.find(candidate => candidate.image === image && candidate.reference === reference);
+		const scannedAt = report?.scannedAt;
+		if (!entry) flagged.push({ image, reference, flag: "missing", critical: [], scannedAt });
+		else if (old) flagged.push({ image, reference, flag: "old", critical: [], scannedAt });
+		else if (entry.critical.length > 0) flagged.push({ image, reference, flag: "critical", critical: entry.critical, scannedAt });
+		// The pin keeps ageing after the scan, so its age is taken now.
+		const age = entry ? now.getTime() - Date.parse(entry.pinnedAt) : 0;
+		if (entry && age > PIN_MAX_AGE_DAYS * DAY_MS) stale.push({ image, reference, ageDays: Math.floor(age / DAY_MS) });
+	}
+	return { flagged, stale };
+}
+
+/** The parts of a rescan report the gate reads, if `value` is one; anything else counts as no report. */
+export function parseRescanReport(value: unknown): ScanSummary | undefined {
+	if (!isRecord(value) || typeof value.scannedAt !== "string" || Number.isNaN(Date.parse(value.scannedAt)) || !Array.isArray(value.images)) return undefined;
+	const images: ScanSummary["images"][number][] = [];
+	for (const entry of value.images) {
+		const image = isRecord(entry) ? IMAGE_NAMES.find(name => name === entry.image) : undefined;
+		if (!isRecord(entry) || image === undefined) return undefined;
+		const { reference, pinnedAt, critical } = entry;
+		if (typeof reference !== "string" || typeof pinnedAt !== "string" || Number.isNaN(Date.parse(pinnedAt))) return undefined;
+		if (!Array.isArray(critical) || !critical.every(id => typeof id === "string")) return undefined;
+		images.push({ image, reference, pinnedAt, critical });
+	}
+	return { scannedAt: value.scannedAt, images };
+}
+
+/**
+ * The report from the latest completed rescan of main, read as the factory's GitHub App
+ * (artifacts can't be downloaded anonymously). Undefined, which the gate treats as a
+ * missing report, when that run left none because it could not finish its scans, or when
+ * the report can't be fetched at all.
+ */
+export async function fetchRescanReport(): Promise<ScanSummary | undefined> {
+	const dir = await mkdtemp(join(tmpdir(), "sf-rescan-"));
+	try {
+		const runs = await exec(["scripts/as-factory.sh", "gh", "api", `repos/${SOURCE_REPO}/actions/workflows/rescan.yml/runs?branch=main&status=completed&per_page=1`]);
+		if (runs.code !== 0) return undefined;
+		const listed: unknown = JSON.parse(runs.stdout);
+		const run = isRecord(listed) && Array.isArray(listed.workflow_runs) ? listed.workflow_runs[0] : undefined;
+		if (!isRecord(run) || typeof run.id !== "number" || run.path !== ".github/workflows/rescan.yml" || run.head_branch !== "main") return undefined;
+		const download = await exec(["scripts/as-factory.sh", "gh", "run", "download", String(run.id), "--repo", SOURCE_REPO, "--name", "rescan-report", "--dir", dir]);
+		if (download.code !== 0) return undefined;
+		return parseRescanReport(JSON.parse(await Bun.file(join(dir, "rescan-report.json")).text()));
+	} catch {
+		return undefined;
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
+}
+
+async function exec(command: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
+	const proc = Bun.spawn(command, { cwd: ROOT, stdout: "pipe", stderr: "pipe", timeout: FETCH_TIMEOUT_MS });
+	const output = Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+	const code = await proc.exited;
+	// A killed command's own children can hold its pipes open, so its output is not waited
+	// for long after it exits.
+	const [stdout, stderr] = await Promise.race([output, Bun.sleep(1_000).then(() => ["", ""] as const)]);
+	return { code, stdout, stderr };
+}

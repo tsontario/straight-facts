@@ -1,0 +1,13 @@
+#!/bin/sh
+# Starts one agent session (decision 0002 §1): omp in RPC mode over stdin and stdout, with
+# the control plane as its host. The launcher runs it; its arguments choose the model.
+# Protected core (L-0001).
+#
+# omp writes its database next to models.yml, so the agent directory lives on the tmpfs.
+# omp starts from / and works in /workspace, so it reads no .env from the workspace, and
+# loads no extensions, hooks, custom tools or language servers from it.
+set -eu
+mkdir -p "$PI_CODING_AGENT_DIR"
+cp /etc/straight-facts/omp/models.yml "$PI_CODING_AGENT_DIR/models.yml"
+cd /
+exec omp --mode rpc --no-ui --no-session --no-extensions --no-lsp --cwd /workspace "$@"

@@ -64,7 +64,7 @@ export interface Images extends ImageBuilds {
 
 const ROOT = join(import.meta.dir, "../..");
 export const IMAGES_PATH = join(ROOT, "images/images.toml");
-const SOURCE_REPO = "tsontario/straight-facts";
+export const SOURCE_REPO = "tsontario/straight-facts";
 const PUBLISHING_WORKFLOW = `${SOURCE_REPO}/.github/workflows/images.yml`;
 const SHA256 = /^[0-9a-f]{64}$/;
 const DIGEST = /^sha256:[0-9a-f]{64}$/;
@@ -74,8 +74,8 @@ const REPOSITORY = /^ghcr\.io\/[a-z0-9-]+\/[a-z0-9._-]+$/;
 /** The label every build carries: the hash of its inputs. */
 const INPUTS_LABEL = "straight-facts.inputs";
 /** A pin older than this is due for a rebuild (decision 0002 §6). */
-const PIN_MAX_AGE_DAYS = 31;
-const DAY_MS = 86_400_000;
+export const PIN_MAX_AGE_DAYS = 31;
+export const DAY_MS = 86_400_000;
 
 export class ImageError extends Error {
 	override readonly name = "ImageError";
@@ -169,8 +169,8 @@ interface Recipe {
 	readonly dockerfileDir: string;
 	/** Repository directories copied into the build context at the same paths, without tests. */
 	readonly sources: readonly string[];
-	/** The tests the publishing workflow runs against the image before pushing it. */
-	readonly tests: string;
+	/** The test directories run against the image: before the publishing workflow pushes it, and in CI against its pin. */
+	readonly tests: readonly string[];
 }
 
 function recipe(images: ImageBuilds, name: ImageName): Recipe {
@@ -189,7 +189,8 @@ function recipe(images: ImageBuilds, name: ImageName): Recipe {
 			}),
 			dockerfileDir: "images/sandbox",
 			sources: [],
-			tests: "src/sandbox",
+			// The launcher's tests run a whole session, so they exercise both images.
+			tests: ["src/sandbox", "src/launcher"],
 		};
 	}
 	return {
@@ -198,7 +199,7 @@ function recipe(images: ImageBuilds, name: ImageName): Recipe {
 		args: buildArgs({ BASE_IMAGE: images.gateway.build.base }),
 		dockerfileDir: "images/gateway",
 		sources: ["src/gateway", "src/util"],
-		tests: "src/gateway",
+		tests: ["src/gateway", "src/launcher"],
 	};
 }
 
@@ -429,7 +430,7 @@ export async function unpublished(): Promise<{ images: ImageName[]; builds: { im
 	const images: ImageName[] = [];
 	for (const name of IMAGE_NAMES) if (!(await isPublished(name))) images.push(name);
 	const all = await loadImages();
-	const builds = images.flatMap(image => ARCHES.map(arch => ({ image, arch, runner: RUNNERS[arch], tests: recipe(all, image).tests })));
+	const builds = images.flatMap(image => ARCHES.map(arch => ({ image, arch, runner: RUNNERS[arch], tests: recipe(all, image).tests.join(" ") })));
 	return { images, builds };
 }
 
@@ -665,7 +666,8 @@ if (import.meta.main) {
 		const { current, lagging } = await verifyPins(image === undefined || image === "" ? undefined : image);
 		for (const name of lagging) console.log(`::warning title=Pin lags its inputs::[${name}.pin] was not built from the current inputs; pin the next published image.`);
 		const all = await loadImages();
-		await output({ current: current.join(","), lagging: lagging.join(","), tests: IMAGE_NAMES.map(name => recipe(all, name).tests).join(" ") });
+		const tests = [...new Set(IMAGE_NAMES.flatMap(name => recipe(all, name).tests))];
+		await output({ current: current.join(","), lagging: lagging.join(","), tests: tests.join(" ") });
 	} else if (command === "rescan" && image !== undefined) {
 		const report = await rescan();
 		await Bun.write(image, `${JSON.stringify(report, null, 2)}\n`);

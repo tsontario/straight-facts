@@ -1,0 +1,25 @@
+# omp's settings for every agent session (decision 0002 §1). Protected core (L-0001).
+# A read-only overlay, named by PI_CONFIG_FILES in the image: it outranks the global
+# settings and any project settings the workspace carries.
+
+# omp's own memory stays off; the factory's memory is its own (decision 0001).
+memory:
+  backend: off
+
+# No web search or page fetching: the network a task may reach is its gateway profile.
+web_search:
+  enabled: false
+fetch:
+  enabled: false
+providers:
+  webKeyless: false
+
+# No language servers or MCP servers chosen by the workspace.
+lsp:
+  enabled: false
+mcp:
+  enableProjectConfig: false
+
+# No reports to omp's QA endpoint.
+dev:
+  autoqa: false

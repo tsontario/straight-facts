@@ -1,0 +1,142 @@
+import { expect, test } from "bun:test";
+import { OmpRpc, RpcError, type RpcFrame, type RpcWriter } from "./rpc";
+
+/** An omp stand-in: what the client sends is recorded, and `emit` writes omp's frames. */
+function fakeOmp() {
+	const sent: Record<string, unknown>[] = [];
+	const events: RpcFrame[] = [];
+	const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>();
+	const out = writable.getWriter();
+	const encoder = new TextEncoder();
+	let ended = false;
+	const stdin: RpcWriter = {
+		write: data => {
+			for (const line of data.split("\n").filter(Boolean)) sent.push(JSON.parse(line) as Record<string, unknown>);
+		},
+		end: () => {
+			ended = true;
+		},
+	};
+	const rpc = new OmpRpc(stdin, readable, frame => events.push(frame));
+	// The client reads in its own loop; awaiting the write and two turns lets it dispatch.
+	const emit = async (frame: unknown): Promise<void> => {
+		await out.write(encoder.encode(typeof frame === "string" ? frame : `${JSON.stringify(frame)}\n`));
+		await Bun.sleep(0);
+		await Bun.sleep(0);
+	};
+	return { rpc, sent, events, emit, finish: () => out.close(), ended: () => ended };
+}
+
+function tracked<T>(promise: Promise<T>): { promise: Promise<T>; done: () => boolean } {
+	let done = false;
+	promise.then(
+		() => (done = true),
+		() => (done = true),
+	);
+	return { promise, done: () => done };
+}
+
+/**
+ * The error a promise rejects with. Bun's `expect(promise).rejects` blocks on the promise
+ * at once, so it can't be set up before the frame that settles it; this can.
+ */
+function rejection(promise: Promise<unknown>): Promise<Error> {
+	return promise.then(
+		value => {
+			throw new Error(`expected a rejection, got ${JSON.stringify(value)}`);
+		},
+		(error: unknown) => (error instanceof Error ? error : new Error(String(error))),
+	);
+}
+
+test("matches responses to commands by the ids it chose, and rejects a refused command", async () => {
+	const { rpc, sent, events, emit } = fakeOmp();
+	await emit({ type: "ready", protocolVersion: 1 });
+	expect(await rpc.ready()).toMatchObject({ type: "ready" });
+	const state = rpc.command("get_state", { id: "evil", type: "bash" });
+	await emit({ type: "response", id: "not-ours", success: true, data: "forged" });
+	await emit({ type: "response", id: "sf-1", command: "get_state", success: true, data: { isSettled: true } });
+	expect(await state).toEqual({ isSettled: true });
+	expect(sent[0]).toEqual({ id: "sf-1", type: "get_state" });
+	expect(events).toContainEqual({ type: "response", id: "not-ours", success: true, data: "forged" });
+	const refused = rejection(rpc.command("bash", { command: "true" }));
+	await emit({ type: "response", id: "sf-2", success: false, error: "nope" });
+	expect((await refused).message).toBe("bash: nope");
+});
+
+test("resolves a prompt only once omp reports its outcome and the session has settled", async () => {
+	const { rpc, emit } = fakeOmp();
+	const first = tracked(rpc.prompt("hi"));
+	await emit({ type: "response", id: "sf-1", command: "prompt", success: true });
+	await emit({ type: "prompt_result", id: "sf-1", agentInvoked: true, status: "completed", sessionSettled: false });
+	expect(first.done()).toBe(false);
+	await emit({ type: "session_settled" });
+	expect(await first.promise).toEqual({ status: "completed" });
+
+	const failed = rpc.prompt("again");
+	await emit({ type: "response", id: "sf-2", success: true });
+	await emit({ type: "prompt_result", id: "sf-2", status: "error", error: { message: "overloaded" }, sessionSettled: true });
+	expect(await failed).toEqual({ status: "error", error: { message: "overloaded" } });
+
+	// A prompt the agent never saw has no prompt_result; an unknown status counts as an error.
+	const command = rpc.prompt("/help");
+	await emit({ type: "response", id: "sf-3", success: true, data: { agentInvoked: false } });
+	expect(await command).toEqual({ status: "completed" });
+	const odd = rpc.prompt("odd");
+	await emit({ type: "response", id: "sf-4", success: true });
+	await emit({ type: "prompt_result", id: "sf-4", status: "weird", sessionSettled: true });
+	expect(await odd).toEqual({ status: "error" });
+
+	const refused = rejection(rpc.prompt("busy"));
+	await emit({ type: "response", id: "sf-5", success: false, error: "session_busy" });
+	expect((await refused).message).toBe("prompt: session_busy");
+});
+
+test("refuses every host tool call, since it registers none", async () => {
+	const { sent, emit } = fakeOmp();
+	await emit({ type: "host_tool_call", id: "host_1", toolCallId: "toolu_1", toolName: "anything", arguments: {} });
+	expect(sent).toEqual([{ type: "host_tool_result", id: "host_1", isError: true, result: { content: [{ type: "text", text: "no such host tool" }] } }]);
+});
+
+test("passes other frames through as events, and skips lines that aren't JSON objects", async () => {
+	const { events, emit } = fakeOmp();
+	await emit("not json\n");
+	await emit("[1,2]\n");
+	await emit({ type: "agent_start" });
+	expect(events).toEqual([{ type: "agent_start" }]);
+});
+
+test("fails every waiter, and every later request, when omp's output ends", async () => {
+	const { rpc, emit, finish } = fakeOmp();
+	// One prompt omp has admitted and is still running, one still waiting to be admitted.
+	const running = rejection(rpc.prompt("running"));
+	await emit({ type: "response", id: "sf-1", command: "prompt", success: true });
+	const waiters = [running, rejection(rpc.command("get_state")), rejection(rpc.prompt("hi")), rejection(rpc.ready())];
+	finish();
+	const errors = await Promise.all(waiters);
+	for (const error of errors) expect(error).toBeInstanceOf(RpcError);
+	expect(errors.map(error => error.message)).toEqual(Array(4).fill("omp ended its output"));
+	await expect(rpc.command("get_state")).rejects.toThrow(/ended its output/);
+});
+
+test("ends the session on a frame longer than omp's 1 MiB limit, whole or unfinished", async () => {
+	const unfinished = fakeOmp();
+	const waiting = rejection(unfinished.rpc.command("get_state"));
+	await unfinished.emit("x".repeat((1 << 20) + 1));
+	expect((await waiting).message).toBe("omp wrote a frame longer than 1 MiB");
+	await unfinished.rpc.closed;
+	// A whole frame, newline and all, in one chunk.
+	const whole = fakeOmp();
+	const pending = rejection(whole.rpc.command("get_state"));
+	await whole.emit(`${JSON.stringify({ type: "notice", message: "x".repeat(1 << 20) })}\n`);
+	expect((await pending).message).toBe("omp wrote a frame longer than 1 MiB");
+	expect(whole.events).toEqual([]);
+});
+
+test("closes omp's stdin to end the session", async () => {
+	const { rpc, finish, ended } = fakeOmp();
+	const closing = rpc.close();
+	expect(ended()).toBe(true);
+	finish();
+	await closing;
+});

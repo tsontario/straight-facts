@@ -3,7 +3,7 @@ id: L-0027
 title: Every level has a hard budget
 status: active
 derives_from: ["Art. VII §5", "Art. III §6"]
-enforcement: [advisory]
+enforcement: [ci]
 ---
 
 ## Statement
@@ -23,6 +23,20 @@ Budgets are enforced in code (clause 4) for the same reason as the halt: an agen
 
 ## Enforcement
 
-- **In force:** none (advisory).
+- **In force:** `ci`.
+  - Branch protection on `main` requires the `checks` job, which runs the model proxy's tests (decision 0002 §3). They show that a call is:
+    - refused before anything is counted when even its cheapest outcome can't fit;
+    - reserved against the task, lane and factory budgets, in dollars and tokens, and recorded before it is forwarded;
+    - refused when any budget can't cover it;
+    - settled from the response's usage.
+
+    They also show that a reservation never settled still counts after a restart.
+  - The same job runs the launcher's tests: a task is killed at its wall-clock deadline, and each sandbox's wall time is recorded (`sandbox.stopped`, clause 6).
+  - Limit: an agent session run directly on the approver's Mac, outside the launcher, calls models with its own credentials, so its spend is outside these budgets. It can also append correctly chained `model.call` and `model.reserved` events, which the model proxy replays as spend (decision 0002 §7). Clauses 4 and 6 hold against such a session only once every session runs in a sandbox and event writers are authenticated.
+- **Built, not yet in force at runtime:**
+  - The model proxy is not live until the factory's Anthropic key is in the keychain.
+  - No orchestrator starts sessions through the launcher yet.
 - **Planned:**
-  - The runtime meters model calls and sandbox time against the budget tree and stops work at the limit.
+  - Every session's model calls and sandbox time are metered against the budget tree, and work stops at the limit (`runtime`).
+  - When a lane's or the factory's wall-clock window closes, the control plane refuses new tasks in that scope and kills the running ones.
+  - A reminder each month to set the Anthropic workspace's spend limit to the factory budget remaining.

@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { FACTORY_BOT } from "../control-plane/identity";
 import { EventLog } from "../event-log/event-log";
 import { writeHaltFile } from "../halt/halt";
 import { loadImages, testImage } from "../images/images";
@@ -247,6 +248,13 @@ describe.skipIf(!dockerAvailable)("a running sandbox", () => {
 				https_proxy: gateway,
 				NO_PROXY: "gateway",
 				no_proxy: "gateway",
+				// Every commit is the factory bot's, and omp reads its settings from the image.
+				GIT_AUTHOR_NAME: FACTORY_BOT.name,
+				GIT_AUTHOR_EMAIL: FACTORY_BOT.email,
+				GIT_COMMITTER_NAME: FACTORY_BOT.name,
+				GIT_COMMITTER_EMAIL: FACTORY_BOT.email,
+				PI_CONFIG_FILES: "/etc/straight-facts/omp/overlay.yml",
+				PI_CODING_AGENT_DIR: "/tmp/omp/agent",
 			});
 		} finally {
 			rmSync(dockerConfig, { recursive: true, force: true });
