@@ -316,7 +316,7 @@ test("scans what a plain git log leaves out: binary files, merges' own changes, 
 	expect(pushed).toEqual([]);
 });
 
-test("refuses CI workflows and actions for every kind, and judges writes by every commit, not the net change", async () => {
+test("refuses CI workflows and actions for every kind, and judges writes by every commit, not just the net change", async () => {
 	commit({ ".github/workflows/x.yml": "on: pull_request\n" });
 	expect(await submit(kindOf(KINDS, "feature"))).toMatchObject({ ok: false, code: "workflows", detail: "no task may change CI workflows or actions: .github/workflows/x.yml" });
 	sh(work, ["reset", "--quiet", "--hard", base]);
@@ -328,6 +328,41 @@ test("refuses CI workflows and actions for every kind, and judges writes by ever
 	sh(work, ["rm", "--quiet", "src/app.ts"]);
 	commit({ "docs/guide.md": "ok\n" });
 	expect(await submit(kindOf(KINDS, "docs"))).toMatchObject({ ok: false, code: "writes", detail: "a docs task may not change: src/app.ts" });
+});
+
+test("judges writes by the net change too, which a merge onto an older main commit hides from every commit's own change", async () => {
+	// main: an old commit with a vulnerable file, then the task's base, which fixes it.
+	sh(work, ["checkout", "--quiet", "-b", "mainline", base]);
+	const old = commit({ "src/a.ts": "vulnerable\n" }, "old");
+	const fixed = commit({ "src/a.ts": "fixed\n" }, "fix");
+	sh(work, ["push", "--quiet", "origin", "mainline:main"]);
+	base = fixed;
+	// A docs change on the base, the same change on the old commit, and a merge that keeps the old side.
+	sh(work, ["checkout", "--quiet", "-b", "on-base", fixed]);
+	const onBase = commit({ "docs/x.md": "doc\n" });
+	sh(work, ["checkout", "--quiet", "-b", "hidden", old]);
+	commit({ "docs/x.md": "doc\n" });
+	sh(work, ["merge", "--quiet", "-s", "ours", "--no-edit", onBase], BOT);
+	expect(sh(work, ["show", "HEAD:src/a.ts"])).toBe("vulnerable");
+	expect(await submit(kindOf(KINDS, "docs"))).toMatchObject({ ok: false, code: "writes", detail: "a docs task may not change: src/a.ts" });
+	expect(pushed).toEqual([]);
+});
+
+test("scans the net change too, so a merge can't bring back content no commit's own change shows", async () => {
+	// main: an old commit with an address in it, then the task's base, which removes it.
+	const address = someAddress();
+	sh(work, ["checkout", "--quiet", "-b", "mainline", base]);
+	const old = commit({ "notes.ts": `// owner: ${address}\n` }, "old");
+	const removed = commit({ "notes.ts": "// owner: the team\n" }, "remove the address");
+	sh(work, ["push", "--quiet", "origin", "mainline:main"]);
+	base = removed;
+	sh(work, ["checkout", "--quiet", "-b", "on-base", removed]);
+	const onBase = commit({ "src/a.ts": "1\n" });
+	sh(work, ["checkout", "--quiet", "-b", "hidden", old]);
+	commit({ "src/a.ts": "1\n" });
+	sh(work, ["merge", "--quiet", "-s", "ours", "--no-edit", onBase], BOT);
+	expect(await submit(kindOf(KINDS, "feature"))).toMatchObject({ ok: false, code: "secret", detail: "the scanner found a secret or personal data in the commits' changes or file names" });
+	expect(pushed).toEqual([]);
 });
 
 test("refuses a package file that still names the gateway, which the rewrite doesn't cover", async () => {
