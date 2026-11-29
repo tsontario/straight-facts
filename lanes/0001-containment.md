@@ -1,10 +1,11 @@
 ---
 id: lane-0001
 title: Containment
-status: open
+status: closed
 priority: 1
 sponsor: "@tsontario"
 opened: 2026-11-27
+closed: 2026-11-29
 budget:
   money_usd: 750
   tokens: 75000000
