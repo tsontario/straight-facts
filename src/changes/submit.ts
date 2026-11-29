@@ -7,7 +7,6 @@ import { FACTORY_BOT } from "../control-plane/identity";
 import { CodeownersError, protectedCore } from "../control-plane/codeowners";
 import { HaltState } from "../halt/halt";
 import { writesAllowed, type TaskKind } from "../tasks/taxonomy";
-import { isRecord } from "../util/guards";
 import type { ControlClone } from "./clone";
 import { GitError, GitOutputLimit } from "./git";
 import {
@@ -57,8 +56,8 @@ import type { Scanner } from "./scan";
  * 7. checks that the push fast-forwards the task's own branch, then pushes it; hands any
  *    commit of its own back to the sandbox, so the agent's next submission still
  *    fast-forwards the branch; and opens or updates the branch's pull request. If the
- *    branch has moved on GitHub, it hands the branch's head back instead, for the agent to
- *    merge, and refuses the work.
+ *    work doesn't fast-forward the branch, say because it has moved on GitHub, it hands
+ *    the branch's head back instead, for the agent to merge, and refuses the work.
  *
  * A halt covering the task stops it before it starts, before the push, and before the
  * pull request (decision 0002 §4). Every outcome is recorded with a fixed code; nothing
@@ -179,9 +178,10 @@ export async function submitWork(context: SubmitContext, submission: Submission)
 		if (exported === "failed") return refuse("bundle", "the sandbox's commits could not be bundled");
 		const incoming = await clone.fetchBundle(bundle, `refs/sf/incoming/${task.taskId}`).catch(() => undefined);
 		if (incoming === undefined) return refuse("bundle", "the sandbox's bundle could not be read");
-		// Fetched from the fixed remote, never from the sandbox, whose refs/sf/main the agent controls.
+		// Fetched from the fixed remote, never from the sandbox, whose refs/sf/main the agent
+		// controls; into the task's own refs, so tasks submitting at once don't contend for one.
 		const branch = taskBranch(task.taskId);
-		const main = await clone.fetchBranch("main", "refs/sf/main");
+		const main = await clone.fetchBranch("main", `refs/sf/remote-main/${task.taskId}`);
 		if (main === undefined) throw new GitError("the remote has no main branch");
 		const published = await clone.fetchBranch(branch, `refs/sf/remote/${task.taskId}`);
 		if (!(await clone.isAncestor(task.base, incoming))) return refuse("not_on_base", "the work does not build on the task's base commit");
@@ -266,17 +266,14 @@ export async function submitWork(context: SubmitContext, submission: Submission)
 		if (!(await context.scanner.text(`${title}\n\n${body}`))) return refuse("secret", "the scanner found a secret or personal data in the pull request's title or body");
 
 		if (published !== undefined && !(await clone.isAncestor(published, head))) {
-			if (published === lastPushed(context, branch)) {
-				return refuse("not_fast_forward", `the work does not fast-forward ${branch}: build on the branch as last submitted, with any commit the control plane added (refs/sf/published)`);
-			}
-			// The branch has moved on GitHub since the control plane last pushed it: the agent
-			// gets its head, to merge.
+			// The branch moved on GitHub, or the agent's work left it behind: the agent gets its
+			// head, to merge. A head the sandbox already has costs nothing to hand back.
 			if (halted()) return refuse("halted", "a halt covers this task");
 			const workspace = await handBack(context, incoming, published, dir);
 			const detail =
 				workspace === "failed"
-					? `the work does not fast-forward ${branch}, which has moved on since the last submission, and its head couldn't be added to your workspace`
-					: `the work does not fast-forward ${branch}, which has moved on since the last submission: its head is at refs/sf/published in your workspace. Merge it, with \`git merge refs/sf/published\`, and submit again`;
+					? `the work does not fast-forward ${branch}, and the branch's head couldn't be added to your workspace`
+					: `the work does not fast-forward ${branch}: the branch's head is at refs/sf/published in your workspace. Merge it, with \`git merge refs/sf/published\`, and submit again`;
 			return refuse("not_fast_forward", detail, { workspace });
 		}
 		if (halted()) return refuse("halted", "a halt covers this task");
@@ -377,17 +374,6 @@ async function changedPaths(clone: ControlClone, changes: readonly Change[], net
 	const perCommit = await clone.run(["diff-tree", "--stdin", "-r", "--root", "--no-commit-id", "--name-only", "-z", "--no-renames"], { ...options, stdin: changeLines(changes) });
 	const net = await clone.run(["diff", "--name-only", "-z", "--no-renames", netBase, incoming], options);
 	return [...new Set(`${perCommit}\0${net}`.split("\0").filter(Boolean))];
-}
-
-/** The commit the control plane last pushed to `branch`, as its log records. */
-function lastPushed(context: SubmitContext, branch: string): string | undefined {
-	let last: string | undefined;
-	for (const event of context.log.read()) {
-		// The branch is the task's own, sf/<task>, so it alone identifies the task.
-		if (event.type !== "change.pushed" || !isRecord(event.payload) || event.payload.branch !== branch) continue;
-		if (typeof event.payload.commit === "string") last = event.payload.commit;
-	}
-	return last;
 }
 
 /**

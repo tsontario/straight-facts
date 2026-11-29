@@ -608,7 +608,7 @@ describe.skipIf(!dockerAvailable)("a session started by the launcher", () => {
 		}
 		// None of the workspace's hooks, nor its fsmonitor, ran, whether in the sandbox or on the host.
 		expect(readdirSync(task.workspace).filter(name => name.endsWith("-ran"))).toEqual([]);
-		expect(recorded("change.refused", taskId)).toEqual([{ code: "empty" }, { code: "author" }, { code: "writes" }, { code: "not_fast_forward" }]);
+		expect(recorded("change.refused", taskId)).toEqual([{ code: "empty" }, { code: "author" }, { code: "writes" }, { code: "not_fast_forward", workspace: "fetched" }]);
 		expect(recorded("change.submitted", taskId)).toHaveLength(2);
 		expect(pullRequests).toEqual([`sf/${taskId}`, `sf/${taskId}`]);
 	}, 300_000);
