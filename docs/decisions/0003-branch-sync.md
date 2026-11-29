@@ -20,7 +20,7 @@ So whenever `main` moves, every open task pull request is either *behind* (it me
 1. **The sandbox can't get the new `main`.** Its workspace was filled once, from a bundle of the task's base, and has no remote.
 2. **Commits from `main` fail the checks.** The checks cover every commit since the task's base. Merging `main` in brings other people's commits into that range, and the author check refuses them.
 3. **"Update branch" on GitHub blocks the task.**
-   - GitHub commits that merge as itself and signs it, so the author and header checks refuse it.
+   - GitHub commits that merge itself, with the approver who clicked as its author and GitHub as its committer, and signs it. So the author and header checks refuse it.
    - It is also missing from the sandbox, so the agent's next submission doesn't fast-forward the branch.
 4. **A task can't resume once its session has ended.** The launcher fills a workspace only from a commit on `main`.
 
@@ -44,11 +44,12 @@ Before every check, `submitWork` fetches `main` and the task's branch, `sf/<task
 - **The commits judged:** `git rev-list <incoming> ^<main> ^<published>`, where `<published>` is the task branch as fetched. These replace `<base>..<incoming>`.
   - Commits on `main` are not the task's.
   - Commits already on the task branch got there in one of three ways: an earlier submission, which was checked; the control plane, which commits only as the factory bot; or someone with write access on GitHub, such as an approver's "Update branch" or a suggested change accepted in review. The agent can't push to the branch directly.
+  - The one gap: anything holding the factory App's credentials can also put commits on the task branch without their being judged. That includes an agent session run directly on the approver's Mac, outside the launcher, through `scripts/as-factory.sh`. It is the known limit of decision 0002 §7, and closes with it.
 
-  Every check of 6a applies to the judged commits: size, author, headers, references and scans. Every judged commit must be the factory bot's, merges included. There is no exemption for any kind of merge: an agent can make a merge that looks clean under any identity it likes.
+  Every check of 6a applies to the judged commits: size, author, headers, references and scans. Every judged commit must be the factory bot's, merges included. There is no exemption for any kind of merge: an agent can make a merge that looks clean under any identity it likes. Betterleaks' own `git` scan runs over the judged commits with `--diff-merges=first-parent`, so its rules that match on a file's path alone see files a merge adds.
 - **Each judged commit's change:**
-  - A commit that isn't a merge: its diff against its parent.
-  - A merge: its diff against its parent on `main` if it has one. Otherwise, its diff against its parent on the task branch. Otherwise, its diff against its first parent.
+  - A commit that isn't a merge: its diff against its parent, or against the empty tree if it has none.
+  - A merge: its diff against its parent on `main` if it has one, the newest if it has more than one. Otherwise, its diff against its parent on the task branch. Otherwise, its diff against its first parent.
 
     That diff is what the merge adds to what was already accepted, including any conflict resolution. Example: an agent that has submitted before merges the new `main` in. Its first parent is on the task branch, and the diff against it would be everything `main` brought in. So the merge is judged against its `main` parent, which shows only the task's own changes and its resolution.
 
@@ -56,6 +57,7 @@ Before every check, `submitWork` fetches `main` and the task's branch, `sf/<task
 - **The net change:** the diff from `git merge-base <main> <incoming>` to `<incoming>`.
   - Because `main` is a straight line, that merge base is the newest `main` commit the work contains. Once the branch is up to date, this diff is exactly what the squash will put on `main`.
   - Every path in it must pass the kind's `writes` and the workflow rule, and its patch is scanned.
+  - The net change also includes commits on the branch that aren't the task's, such as an approver's edit. If such an edit changes a path outside the kind's `writes`, every later submission is refused. The task is then re-kinded or split ([L-0009](../../laws/L-0009-task-kinds.md) §4).
   - The net change catches what no single commit's change shows. Example: a merge onto an older `main` commit keeps that commit's version of `src/a.ts` while the docs task's own commits touch only `docs/`. The net change shows `src/a.ts`, so a docs task is refused. The same check applies in 6a as it stands: there, the net change is the diff from the task's base, and it ships in its own pull request.
 - **The branch must still fast-forward** from `<published>`.
 
@@ -81,7 +83,7 @@ When the branch has fallen behind `main`, `submit_work`'s result points the agen
 When `main` moves, the control plane tries a clean catch-up of each open task branch:
 
 1. In its own clone, it runs `git merge-tree --write-tree <branch> <main>`. The merge is clean only if that exits 0; a conflicted merge still writes a tree, with conflict markers in it.
-2. If it is clean, the control plane commits the merge as the factory bot, checks the halt, pushes the branch (a fast-forward), and records `change.synced`.
+2. If it is clean, the control plane commits the merge as the factory bot. Before pushing, it runs the `writes` and workflow checks on the merge's net change: a clean merge follows renames, so a task's edit to a file `main` moved lands at the new path, which the kind may not write. If those checks pass, it checks the halt, pushes the branch (a fast-forward), and records `change.synced`. If they fail, it treats the branch as conflicted.
 3. If the task's session is running, it hands the merge back to the sandbox, as it does a lockfile rewrite.
 
 If the merge isn't clean, it records `change.conflicted`, and the conflict goes to an agent (§5).
