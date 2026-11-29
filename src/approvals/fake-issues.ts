@@ -1,5 +1,5 @@
 import { FACTORY_BOT } from "../control-plane/identity";
-import type { IssueApi, IssueComment } from "./issues";
+import { IssueGoneError, type CommentPage, type IssueApi, type IssueComment } from "./issues";
 
 /**
  * GitHub's issues, in memory, for tests: the factory's App opens issues and replies; a
@@ -7,8 +7,10 @@ import type { IssueApi, IssueComment } from "./issues";
  */
 export class FakeIssues implements IssueApi {
 	readonly issues = new Map<number, { author: string; title: string; body: string; closed: boolean; comments: IssueComment[] }>();
-	/** When each comment was last written, as GitHub's `updated_at`. */
-	readonly #written = new Map<number, number>();
+	/** Issues deleted since they were opened: GitHub answers 410 for them. */
+	readonly gone = new Set<number>();
+	/** How many comments one listing reads, like GitHub's page cap. */
+	pageLimit = Number.POSITIVE_INFINITY;
 	#nextIssue = 1;
 	#nextComment = 1_000;
 	/** Calls that list comments, and that look one up, so a test can count them. */
@@ -21,9 +23,14 @@ export class FakeIssues implements IssueApi {
 		return number;
 	}
 
-	async commentsSince(since: Date): Promise<readonly IssueComment[]> {
+	async commentsSince(since: Date): Promise<CommentPage> {
 		this.reads += 1;
-		return [...this.issues.values()].flatMap(issue => issue.comments).filter(comment => (this.#written.get(comment.id) ?? 0) >= since.getTime());
+		const changed = [...this.issues.entries()]
+			.filter(([number]) => !this.gone.has(number))
+			.flatMap(([, issue]) => issue.comments)
+			.filter(comment => comment.updated >= since)
+			.sort((a, b) => a.updated.getTime() - b.updated.getTime() || a.id - b.id);
+		return { comments: changed.slice(0, this.pageLimit), complete: changed.length <= this.pageLimit };
 	}
 
 	async comment(id: number): Promise<IssueComment | undefined> {
@@ -32,26 +39,27 @@ export class FakeIssues implements IssueApi {
 	}
 
 	async issue(issue: number): Promise<{ readonly author: string; readonly body: string } | undefined> {
-		const found = this.issues.get(issue);
+		const found = this.gone.has(issue) ? undefined : this.issues.get(issue);
 		return found && { author: found.author, body: found.body };
 	}
 
 	async reply(issue: number, body: string): Promise<void> {
+		if (this.gone.has(issue)) throw new IssueGoneError(`no issue #${issue} to reply to`);
 		this.add(issue, `@${FACTORY_BOT.name}`, body, false);
 	}
 
 	async close(issue: number): Promise<void> {
+		if (this.gone.has(issue)) throw new IssueGoneError(`no issue #${issue} to close`);
 		const found = this.issues.get(issue);
 		if (found) found.closed = true;
 	}
 
-	/** Adds a comment as `author`, a person unless `byUser` says otherwise; returns it. */
-	add(issue: number, author: string, body: string, byUser = true): IssueComment {
+	/** Adds a comment as `author`, a person unless `byUser` says otherwise, written at `updated`; returns it. */
+	add(issue: number, author: string, body: string, byUser = true, updated = new Date()): IssueComment {
 		const found = this.issues.get(issue);
 		if (!found) throw new Error(`no issue #${issue}`);
-		const comment: IssueComment = { id: this.#nextComment++, issue, author, byUser, body };
+		const comment: IssueComment = { id: this.#nextComment++, issue, author, byUser, body, updated };
 		found.comments.push(comment);
-		this.#written.set(comment.id, Date.now());
 		return comment;
 	}
 
@@ -60,9 +68,8 @@ export class FakeIssues implements IssueApi {
 		for (const issue of this.issues.values()) {
 			const at = issue.comments.findIndex(comment => comment.id === id);
 			const found = issue.comments[at];
-			if (found) issue.comments[at] = { ...found, body };
+			if (found) issue.comments[at] = { ...found, body, updated: new Date() };
 		}
-		this.#written.set(id, Date.now());
 	}
 
 	/** The factory's own replies on an issue. */

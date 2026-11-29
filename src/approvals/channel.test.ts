@@ -118,7 +118,7 @@ test("a refusal binds requests opened before it too", async () => {
 	expect([events("approval.withdrawn").length, events("approval.granted").length]).toEqual([1, 1]);
 });
 
-test("reads new comments in one call each pass, from where the last clean pass began; an issue GitHub can't serve stops nothing else", async () => {
+test("reads new comments in one call each pass; one issue's trouble stops nothing else, and holds nothing back", async () => {
 	const asked: number[] = [];
 	class Broken extends FakeIssues {
 		override async commentsSince(since: Date) {
@@ -126,7 +126,7 @@ test("reads new comments in one call each pass, from where the last clean pass b
 			return super.commentsSince(since);
 		}
 		override async reply(issue: number, body: string) {
-			if (issue === 1) throw new Error("issue #1 was transferred");
+			if (issue === 1) throw new Error("GitHub is having trouble with #1");
 			return super.reply(issue, body);
 		}
 	}
@@ -139,22 +139,65 @@ test("reads new comments in one call each pass, from where the last clean pass b
 	issues.add(1, "@approver", "/approve until 2026-12-15");
 	log.append({ type: "halt.raised", actor: "@approver", payload: { scope: "factory", reason: "test" } });
 	await pass();
-	expect(cursor.since).toBeUndefined();
+	// The approval was recorded before its reply failed, so the cursor moves on.
+	expect(events("approval.granted")).toHaveLength(1);
+	expect(failed).toEqual([1]);
+	const mark = cursor.since?.getTime() ?? 0;
+	expect(mark).toBeGreaterThan(Date.now() - 60_000);
+	// The first pass read back further than any approval lasts; the next reads from the
+	// cursor, less five minutes for clock skew, in one call.
+	expect(asked[0]).toBeLessThan(Date.now() - 399 * 86_400_000);
 	issues.add(2, "@approver", "/lift");
 	const before = issues.reads;
 	await pass();
-	expect(issues.reads - before).toBe(1);
+	expect([issues.reads - before, asked.at(-1)]).toEqual([1, mark - 5 * 60_000]);
 	expect(new HaltState(log, approvers).refresh().scopes).toEqual([]);
-	expect(failed).toEqual([1]);
-	// The approval was still recorded, before its reply failed.
-	expect(events("approval.granted")).toHaveLength(1);
-	// Until a pass has no errors, each reads back further than any approval lasts.
-	expect(asked.every(time => time < Date.now() - 399 * 86_400_000)).toBe(true);
-	// Then the next reads from where that pass began, less five minutes for clock skew.
-	const mark = cursor.since?.getTime() ?? 0;
-	expect(mark).toBeGreaterThan(Date.now() - 60_000);
+});
+
+test("holds its cursor at a reply it couldn't record, records an issue GitHub lost as closed, and reads on where a listing stopped", async () => {
+	const failed: number[] = [];
+	const cursor: { since?: Date } = {};
+	const pass = () => syncChannel({ log, approvers, issues, halt: { log, approvers, haltDir: join(root, "halt") }, now: () => NOW, cursor, onError: issue => failed.push(issue) });
+	await requestApproval(context(), raise);
+	const approval = issues.add(1, "@approver", "/approve until 2026-12-15", true, new Date(Date.now() - 3_600_000));
+	// The log refuses the approval once, as SQLite does when another writer holds it.
+	const append = log.append.bind(log);
+	let busy = true;
+	log.append = event => {
+		if (event.type === "approval.granted" && busy) {
+			busy = false;
+			throw new Error("database is locked");
+		}
+		return append(event);
+	};
 	await pass();
-	expect(asked.at(-1)).toBe(mark - 5 * 60_000);
+	expect([failed, events("approval.granted"), cursor.since]).toEqual([[1], [], approval.updated]);
+	await pass();
+	expect(events("approval.granted")).toHaveLength(1);
+	expect(cursor.since?.getTime()).toBeGreaterThan(approval.updated.getTime());
+
+	// Carried out, then the issue was deleted: recorded closed once, not retried.
+	const request = channelState(log, approvers).byIssue.get(1)?.request ?? "";
+	log.append({ type: "reserved.taken", actor: "control-plane", task: "t-1", lane: "lane-0001", payload: { request } });
+	issues.gone.add(1);
+	await pass();
+	await pass();
+	expect(failed).toEqual([1]);
+	expect(events("approvals.closed")).toEqual([{ actor: "control-plane", issue: 1, gone: true }]);
+
+	// A listing that stops short is read on from its last comment, at the next pass.
+	await requestApproval(context(), { ...raise, action: { kind: "network_widen", hosts: ["example.com"], methods: [], readOnly: [] } });
+	issues.pageLimit = 2;
+	delete cursor.since;
+	issues.add(2, "@someone", "first", true, new Date(Date.now() - 3 * 3_600_000));
+	const second = issues.add(2, "@someone", "second", true, new Date(Date.now() - 2 * 3_600_000));
+	issues.add(2, "@approver", "/approve until 2026-12-15", true, new Date(Date.now() - 3_600_000));
+	await pass();
+	expect(events("approval.granted")).toHaveLength(1);
+	const reached = (): Date | undefined => cursor.since;
+	expect(reached()).toEqual(second.updated);
+	await pass();
+	expect(events("approval.granted")).toHaveLength(2);
 });
 
 test("withdraws a refusal on its own issue, and closes it", async () => {

@@ -1,5 +1,8 @@
+import { rename, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { loadApprovers } from "../control-plane/roster";
-import { HALT_DIR, openEventLog } from "../control-plane/state";
+import { HALT_DIR, openEventLog, STATE_DIR } from "../control-plane/state";
+import { isRecord } from "../util/guards";
 import { syncChannel } from "./channel";
 import { githubIssues } from "./issues";
 
@@ -15,7 +18,8 @@ import { githubIssues } from "./issues";
  *
  * Run one watcher: two would each deliver a pending interruption before either recorded
  * it, and post it twice. A pass that fails with one issue goes on with the others, and
- * `sync` then exits 1.
+ * `sync` then exits 1. Where the last pass read comments up to is kept in the state
+ * directory, so the next `sync`, or a restarted watcher, reads only what came after.
  */
 const args = process.argv.slice(2);
 const at = args.indexOf("--every");
@@ -31,7 +35,12 @@ if (args[0] === "watch" && (!Number.isInteger(every) || every < 5)) {
 
 const log = openEventLog();
 const issues = githubIssues();
-const cursor: { since?: Date } = {};
+const CURSOR_PATH = join(STATE_DIR, "approvals-cursor.json");
+const saved: unknown = await Bun.file(CURSOR_PATH)
+	.json()
+	.catch(() => undefined);
+const savedSince = isRecord(saved) && typeof saved.since === "string" ? new Date(saved.since) : undefined;
+const cursor: { since?: Date } = savedSince && !Number.isNaN(savedSince.getTime()) ? { since: savedSince } : {};
 const message = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 const pass = async (): Promise<void> => {
 	// The roster is read each pass, so a roster change takes effect without a restart.
@@ -47,6 +56,11 @@ const pass = async (): Promise<void> => {
 			console.error(`approvals: ${issue === 0 ? "" : `issue #${issue}: `}${message(error)}`);
 		},
 	});
+	if (cursor.since) {
+		// Written whole, then renamed over the old one, so a crash never leaves half a file.
+		await writeFile(`${CURSOR_PATH}.new`, JSON.stringify({ since: cursor.since.toISOString() }));
+		await rename(`${CURSOR_PATH}.new`, CURSOR_PATH);
+	}
 };
 
 try {

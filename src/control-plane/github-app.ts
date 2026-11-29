@@ -25,16 +25,22 @@ export class GitHubAppError extends Error {
 }
 
 const cache = new Map<string, Promise<{ token: string; expires: number }>>();
+const cacheKey = (scope: TokenScope): string => JSON.stringify([scope.repo, Object.entries(scope.permissions).sort()]);
 
 /** A token for `scope`, from the cache while it has more than five minutes left. */
 export async function appToken(scope: TokenScope): Promise<string> {
-	const key = JSON.stringify([scope.repo, Object.entries(scope.permissions).sort()]);
+	const key = cacheKey(scope);
 	const cached = cache.get(key);
 	const held = cached ? await cached.catch(() => undefined) : undefined;
 	if (held && held.expires - Date.now() > RENEW_MS) return held.token;
 	const minted = mint(scope);
 	cache.set(key, minted);
 	return (await minted).token;
+}
+
+/** Drops `scope`'s cached token, which GitHub refused, so the next call mints another. */
+export function forgetAppToken(scope: TokenScope): void {
+	cache.delete(cacheKey(scope));
 }
 
 async function mint(scope: TokenScope): Promise<{ token: string; expires: number }> {

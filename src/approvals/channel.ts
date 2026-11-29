@@ -4,7 +4,7 @@ import { outsideReferences } from "../changes/checks";
 import type { Scanner } from "../changes/scan";
 import { HaltState, liftHalt, type HaltOptions } from "../halt/halt";
 import { isRecord } from "../util/guards";
-import type { IssueApi, IssueComment } from "./issues";
+import { IssueGoneError, type IssueApi, type IssueComment } from "./issues";
 import { parseReply, unexpired } from "./replies";
 import { actionJson, describeAction, equivalenceKey, parseAction, type ApprovalRequest, type ReservedAction } from "./requests";
 
@@ -209,9 +209,10 @@ export interface ChannelContext {
 	readonly halt: HaltOptions;
 	readonly now?: () => Date;
 	/**
-	 * Where the last pass without errors started. A pass reads the comments written since
-	 * then, all in one call, or, without it, those of the last 400 days, which is longer
-	 * than any approval lasts. `syncChannel` moves it forward.
+	 * Where the next pass reads comments from; without it, a pass reads those of the last
+	 * 400 days, longer than any approval lasts. Each pass that lists comments moves it on:
+	 * to where the pass began, or, if the listing stopped short, to the last comment read.
+	 * A reply whose action failed before it was recorded holds it there, to be read again.
 	 */
 	readonly cursor?: { since?: Date };
 	/**
@@ -233,12 +234,13 @@ export async function syncChannel(context: ChannelContext): Promise<void> {
 	const { log, approvers, issues } = context;
 	const now = context.now?.() ?? new Date();
 	const started = new Date();
-	let complete = true;
-	const guarded = async (issue: number, work: () => Promise<void>): Promise<void> => {
+	/** Replies whose action failed; read again unless the action was recorded anyway. */
+	const failed: IssueComment[] = [];
+	const guarded = async (issue: number, work: () => Promise<void>, comment?: IssueComment): Promise<void> => {
 		try {
 			await work();
 		} catch (error) {
-			complete = false;
+			if (comment) failed.push(comment);
 			context.onError(issue, error);
 		}
 	};
@@ -246,13 +248,26 @@ export async function syncChannel(context: ChannelContext): Promise<void> {
 		await issues.close(issue);
 		log.append({ type: "approvals.closed", actor: "control-plane", payload: { issue } });
 	};
+	/** Says `text` and closes the issue; one GitHub no longer has is recorded closed, so no pass tries it again. */
+	const settle = async (issue: number, text: string): Promise<void> => {
+		try {
+			await issues.reply(issue, text);
+			await closeIssue(issue);
+		} catch (error) {
+			if (!(error instanceof IssueGoneError)) throw error;
+			log.append({ type: "approvals.closed", actor: "control-plane", payload: { issue, gone: true } });
+		}
+	};
 
 	await guarded(0, () => reportHalts(context));
 	let state = channelState(log, approvers);
 	const replies = new Map<number, IssueComment[]>();
 	const since = context.cursor?.since ? new Date(context.cursor.since.getTime() - CURSOR_OVERLAP_MS) : new Date(started.getTime() - LOOK_BACK_MS);
+	let readThrough: Date | undefined;
 	await guarded(0, async () => {
-		for (const comment of await issues.commentsSince(since)) replies.set(comment.issue, [...(replies.get(comment.issue) ?? []), comment]);
+		const page = await issues.commentsSince(since);
+		for (const comment of page.comments) replies.set(comment.issue, [...(replies.get(comment.issue) ?? []), comment]);
+		readThrough = page.complete ? started : (page.comments.at(-1)?.updated ?? since);
 	});
 	/** An approver's replies on `issue` not yet acted on. */
 	const fresh = (issue: number): { comment: IssueComment; approver: string }[] =>
@@ -264,45 +279,49 @@ export async function syncChannel(context: ChannelContext): Promise<void> {
 	const active = new HaltState(log, approvers).refresh().scopes;
 	for (const [issue, halt] of state.haltIssues) {
 		if (halt.closed) continue;
-		await guarded(issue, async () => {
-			if (!active.includes(halt.scope)) {
-				await issues.reply(issue, "The halt is no longer in force.");
-				await closeIssue(issue);
-				return;
-			}
-			const lift = fresh(issue).find(({ comment }) => parseReply(comment.body, now)?.command === "lift");
-			if (!lift) return;
-			await liftHalt(context.halt, halt.scope, lift.approver, lift.comment.id);
-			await issues.reply(issue, `Lifted by ${lift.approver}.`);
-			await closeIssue(issue);
-		});
+		if (!active.includes(halt.scope)) {
+			await guarded(issue, () => settle(issue, "The halt is no longer in force."));
+			continue;
+		}
+		const lift = fresh(issue).find(({ comment }) => parseReply(comment.body, now)?.command === "lift");
+		if (!lift) continue;
+		await guarded(
+			issue,
+			async () => {
+				await liftHalt(context.halt, halt.scope, lift.approver, lift.comment.id);
+				await settle(issue, `Lifted by ${lift.approver}.`);
+			},
+			lift.comment,
+		);
 	}
 
 	await guarded(0, () => deliverInterruptions(context));
 	state = channelState(log, approvers);
 	for (const record of state.requests.values()) {
 		if (record.closed) continue;
-		await guarded(record.issue, async () => {
-			if (record.outcome !== undefined) {
-				await issues.reply(record.issue, record.outcome === "taken" ? "Carried out." : "Not carried out: the approval expired, or the action failed. The task can ask again.");
-				await closeIssue(record.issue);
-				return;
-			}
-			if (record.decision?.kind === "granted" && !unexpired(record.decision.until, now)) {
-				// Granted, but its session never carried it out in time: it lapses.
-				log.append({ type: "reserved.failed", actor: "control-plane", task: record.task, lane: record.lane, payload: { request: record.request, code: "expired" } });
-				record.outcome = "failed";
-			}
-		});
+		if (record.outcome !== undefined) {
+			await guarded(record.issue, () => settle(record.issue, record.outcome === "taken" ? "Carried out." : "Not carried out: the approval expired, or the action failed. The task can ask again."));
+		} else if (record.decision?.kind === "granted" && !unexpired(record.decision.until, now)) {
+			// Granted, but its session never carried it out in time: it lapses.
+			log.append({ type: "reserved.failed", actor: "control-plane", task: record.task, lane: record.lane, payload: { request: record.request, code: "expired" } });
+			record.outcome = "failed";
+		}
 	}
 	// Replies are decided in the order they were written, across issues, so a refusal binds
 	// every approval written after it, on whichever request.
 	const open = [...state.requests.values()].filter(record => !record.closed && record.outcome === undefined);
 	const written = open.flatMap(record => fresh(record.issue).map(reply => ({ record, ...reply }))).sort((a, b) => a.comment.id - b.comment.id);
 	for (const { record, comment, approver } of written) {
-		await guarded(record.issue, () => decide(context, state, record, comment, approver, now, closeIssue));
+		await guarded(record.issue, () => decide(context, state, record, comment, approver, now, closeIssue), comment);
 	}
-	if (complete && context.cursor) context.cursor.since = started;
+
+	if (readThrough && context.cursor) {
+		// Every decision and lift is recorded before GitHub hears of it, so only a reply whose
+		// record failed is unfinished.
+		const handled = channelState(log, approvers).handled;
+		const unfinished = failed.filter(comment => !handled.has(comment.id)).map(comment => comment.updated.getTime());
+		context.cursor.since = new Date(Math.min(readThrough.getTime(), ...unfinished));
+	}
 }
 
 /** Acts on one approver's reply to a request. */

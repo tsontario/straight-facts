@@ -238,6 +238,8 @@ export class OmpRpc {
 			if (pending) {
 				const outcome = promptOutcome(frame);
 				if (frame.sessionSettled === true) {
+					// The session has settled, whether or not a `session_settled` frame follows.
+					this.#running = false;
 					this.#prompts.delete(id);
 					pending.result.resolve(outcome);
 				} else {

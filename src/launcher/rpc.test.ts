@@ -122,6 +122,15 @@ test("holds a prompt while the agent works, on a follow-up or another prompt, un
 	expect(await next.promise).toEqual({ status: "completed" });
 	expect(prompts()).toEqual(["next", "after"]);
 	expect(after.done()).toBe(false);
+	// A turn whose prompt_result says the session settled frees the next prompt, even with no
+	// session_settled frame after it.
+	const last = tracked(rpc.prompt("last"));
+	await emit({ type: "response", id: "sf-3", command: "prompt", success: true });
+	await emit({ type: "agent_start" });
+	await emit({ type: "prompt_result", id: "sf-3", agentInvoked: true, status: "completed", sessionSettled: true });
+	expect(await after.promise).toEqual({ status: "completed" });
+	expect(prompts()).toEqual(["next", "after", "last"]);
+	expect(last.done()).toBe(false);
 });
 
 interface Call {
