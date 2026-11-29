@@ -6,7 +6,8 @@ import { EventLog } from "../event-log/event-log";
 import { HostToolError } from "../launcher/rpc";
 import type { TaskKind } from "../tasks/taxonomy";
 import { ControlClone } from "./clone";
-import { readCapped, submitWorkTool } from "./tool";
+import { readCapped } from "./stream";
+import { submitWorkTool } from "./tool";
 
 let root: string;
 let log: EventLog;
@@ -29,7 +30,7 @@ test("refuses arguments that aren't a title and a body, both strings, before the
 	const kind: TaskKind = { name: "feature", produces: "code-change", gates: [], network: { name: "none", hosts: [], methods: [], readOnly: [] }, writes: ["**"] };
 	const clone = await ControlClone.open(join(root, "clone.git"), join(root, "remote.git"));
 	const task = { taskId: "t-1", laneId: "lane-0001", repo: "o/r", base: "a".repeat(40), kind };
-	const tool = submitWorkTool({ log, approvers: new Set(), task, clone, publisher: { push: unused, pullRequest: unused }, scanner: { text: unused } });
+	const tool = submitWorkTool({ log, approvers: new Set(), task, clone, publisher: { push: unused, pullRequest: unused }, scanner: { commits: unused, text: unused } });
 	for (const args of [undefined, null, "a title", { title: "t" }, { title: 1, body: "b" }, { title: "t", body: ["b"] }]) {
 		const error = await tool.run(args, new AbortController().signal).catch((caught: unknown) => caught);
 		expect(error).toBeInstanceOf(HostToolError);

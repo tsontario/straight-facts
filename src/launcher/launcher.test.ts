@@ -110,7 +110,7 @@ describe("refusing a task before anything starts", () => {
 			},
 			clone: async () => unused(),
 			publisher: { push: unused, pullRequest: unused },
-			scanner: { text: unused },
+			scanner: { commits: unused, text: unused },
 		};
 	}
 
@@ -382,7 +382,7 @@ describe.skipIf(!dockerAvailable)("a session started by the launcher", () => {
 			rescanReport: async () => report,
 			clone: repo => ControlClone.open(join(clones, `${repo}.git`), seeded.remote),
 			publisher: { push: unused, pullRequest: unused },
-			scanner: { text: unused },
+			scanner: { commits: unused, text: unused },
 		};
 	}, 600_000);
 

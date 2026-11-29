@@ -1,6 +1,7 @@
 import { dockerClientEnv } from "../sandbox/sandbox";
 import { isRecord } from "../util/guards";
 import { HostToolError, type HostTool } from "../launcher/rpc";
+import { readCapped } from "./stream";
 import { submitWork, type ExportResult, type HandBackResult, type SubmitContext } from "./submit";
 
 /**
@@ -117,26 +118,4 @@ export async function handBackToSandbox(taskId: string, file: string, ref: strin
 	if ((await proc.exited) !== 0) return "failed";
 	const result = stdout?.trim();
 	return result === "fast_forwarded" || result === "fetched" ? result : "failed";
-}
-
-/**
- * Reads `stream` as text, or, if it runs past `limit` bytes, stops reading, calls
- * `overflow`, and gives undefined.
- */
-export async function readCapped(stream: ReadableStream<Uint8Array>, limit: number, overflow: () => void): Promise<string | undefined> {
-	const chunks: Uint8Array[] = [];
-	let size = 0;
-	const reader = stream.getReader();
-	for (;;) {
-		const { done, value } = await reader.read();
-		if (done) break;
-		size += value.byteLength;
-		if (size > limit) {
-			overflow();
-			await reader.cancel();
-			return undefined;
-		}
-		chunks.push(value);
-	}
-	return new TextDecoder().decode(Buffer.concat(chunks));
 }

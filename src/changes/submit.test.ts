@@ -110,6 +110,8 @@ interface Options {
 	readonly afterPush?: () => void;
 	/** Runs when the sandbox is asked for its work. */
 	readonly onExport?: () => void;
+	/** Runs when the control plane hands a commit back to the sandbox. */
+	readonly onHandBack?: () => void;
 }
 
 /** Submits the work repository's commits. */
@@ -137,12 +139,17 @@ async function submit(kind: TaskKind, options: Options = {}) {
 	};
 	// And what the sandbox does with a commit the control plane hands back.
 	const handBack = async (file: string, ref: string, head: string): Promise<HandBackResult> => {
+		options.onHandBack?.();
 		sh(work, ["fetch", "--quiet", "--no-tags", file, `+${ref}:refs/sf/published`]);
 		if (sh(work, ["rev-parse", "HEAD"]) !== head) return "fetched";
 		sh(work, ["merge", "--ff-only", "--quiet", "refs/sf/published"]);
 		return "fast_forwarded";
 	};
 	const scanning: Scanner = {
+		commits: (dir, range) => {
+			options.duringScan?.();
+			return scanner.commits(dir, range);
+		},
 		text: text => {
 			options.duringScan?.();
 			return scanner.text(text);
@@ -328,14 +335,16 @@ test("refuses a package file that still names the gateway, which the rewrite doe
 	expect(await submit(kindOf(KINDS, "feature"))).toMatchObject({ ok: false, code: "lockfile", detail: "these files name the sandbox's gateway, which exists only in the sandbox: .npmrc, package.json" });
 });
 
-test("refuses mentions of people and references to other repositories, outside code, in the pull request and the commit messages", async () => {
+test("refuses mentions of people and references to other repositories in the pull request and the commit messages", async () => {
 	const feature = kindOf(KINDS, "feature");
 	commit({ "a.ts": "1\n" });
-	for (const body of ["Thanks @someone", "Fixes other/repo#1", "See https://github.com/other/repo/issues/2"]) {
-		expect(await submit(feature, { submission: { title: "A change", body } })).toMatchObject({ ok: false, code: "references" });
-	}
-	// In code, about this repository, or in an address, nothing is sent to anyone.
-	const quiet = "Uses `@decorator` and\n```\n@Component\n```\nFixes #3 and o/r#4, see https://github.com/o/r/pull/5, for ops@example.com.";
+	// Markdown code is no exemption: whether GitHub reads text as code is hard to tell exactly.
+	const loud = ["Thanks @someone", "Thanks.@someone", "@@someone", "Uses `@decorator`", "```\n@Component\n```", "Fixes other/repo#1", "See https://github.com/other/repo/issues/2"];
+	for (const body of loud) expect(await submit(feature, { submission: { title: "A change", body } })).toMatchObject({ ok: false, code: "references" });
+	// The title and body are read apart, so neither can hide the other's mention.
+	expect(await submit(feature, { submission: { title: "```", body: "Thanks @someone\n```" } })).toMatchObject({ ok: false, code: "references" });
+	// About this repository, or in an address, nothing reaches anyone.
+	const quiet = "Fixes #3 and o/r#4, see https://github.com/o/r/pull/5, for ops@example.com.";
 	expect(await submit(feature, { submission: { title: "A change", body: quiet } })).toMatchObject({ ok: true });
 	commit({ "b.ts": "2\n" }, "Fixes other/repo#1");
 	expect(await submit(feature)).toMatchObject({ ok: false, code: "references" });
@@ -344,6 +353,28 @@ test("refuses mentions of people and references to other repositories, outside c
 test("refuses work too large to read once inflated, before reading it", async () => {
 	commit({ "big.txt": "a".repeat(17 * 1024 * 1024) });
 	expect(await submit(kindOf(KINDS, "feature"))).toMatchObject({ ok: false, code: "too_large" });
+});
+
+test("refuses work whose patch outgrows what the control plane reads, though its objects are small", async () => {
+	// One 4 MiB blob, added and removed again and again: each commit's patch repeats it.
+	const blob = "b".repeat(4 * 1024 * 1024);
+	for (let round = 0; round < 13; round += 1) {
+		commit({ "big.txt": blob });
+		sh(work, ["rm", "--quiet", "big.txt"]);
+		commit({});
+	}
+	expect(await submit(kindOf(KINDS, "feature"))).toMatchObject({ ok: false, code: "too_large", detail: "the work is too large to check" });
+});
+
+test("judges a path by its exact name, a leading line break included", async () => {
+	// Without its line break, this would be the protected core a core task may write.
+	commit({ "\nprotected/x.ts": "x\n" });
+	expect(await submit(kindOf(KINDS, "core"))).toMatchObject({ ok: false, code: "writes", detail: "a core task may not change: \nprotected/x.ts" });
+});
+
+test("refuses a file the scanner flags by its path alone", async () => {
+	commit({ "keys/store.pfx": "not really a keystore\n" });
+	expect(await submit(kindOf(KINDS, "feature"))).toMatchObject({ ok: false, code: "secret" });
 });
 
 const halt = (): void => {
@@ -373,4 +404,24 @@ test("a halt raised just after the push stops the pull request, and the push is 
 		["change.pushed", { branch: "sf/t-1", commit: head }],
 		["change.refused", { code: "halted" }],
 	]);
+});
+
+test("a halt raised while a commit is handed back stops the pull request", async () => {
+	commit({ "bun.lock": GATEWAY_LOCK });
+	let handedBack = false;
+	const outcome = await submit(kindOf(KINDS, "feature"), {
+		onHandBack: () => {
+			handedBack = true;
+			halt();
+		},
+	});
+	expect(outcome).toMatchObject({ ok: false, code: "halted" });
+	expect([handedBack, pushed.length, pullRequests]).toEqual([true, 1, []]);
+});
+
+test("a halt raised just after the push stops the hand-back and the pull request", async () => {
+	commit({ "bun.lock": GATEWAY_LOCK });
+	let handedBack = false;
+	expect(await submit(kindOf(KINDS, "feature"), { afterPush: halt, onHandBack: () => (handedBack = true) })).toMatchObject({ ok: false, code: "halted" });
+	expect([handedBack, pushed.length, pullRequests]).toEqual([false, 1, []]);
 });

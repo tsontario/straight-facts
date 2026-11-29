@@ -1,6 +1,7 @@
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { readCapped } from "./stream";
 
 /**
  * git as the control plane runs it (decision 0002 §5): only in its own bare clones, never
@@ -10,7 +11,12 @@ import { join } from "node:path";
  */
 
 export class GitError extends Error {
-	override readonly name = "GitError";
+	override readonly name: string = "GitError";
+}
+
+/** git wrote more than the caller would read. */
+export class GitOutputLimit extends GitError {
+	override readonly name = "GitOutputLimit";
 }
 
 export interface GitOptions {
@@ -21,6 +27,8 @@ export interface GitOptions {
 	readonly stdin?: Uint8Array | string;
 	/** Extra configuration, e.g. a credential helper for a push. */
 	readonly config?: readonly string[];
+	/** The most output to read: past it, git is stopped and `GitOutputLimit` thrown. */
+	readonly maxBytes?: number;
 }
 
 export interface GitResult {
@@ -31,6 +39,8 @@ export interface GitResult {
 
 /** An empty home directory, so git finds no user configuration through HOME either. */
 const HOME = mkdtempSync(join(tmpdir(), "sf-git-home-"));
+/** git's error output is kept only this long. */
+const MAX_STDERR_BYTES = 64 * 1024;
 
 /** The configuration every control-plane git command runs with. */
 export function safeConfig(allowFile: boolean): string[] {
@@ -67,8 +77,14 @@ export async function git(dir: string, args: readonly string[], options: GitOpti
 			...options.env,
 		},
 	});
-	const [stdout, stderr, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
-	return { code, stdout, stderr };
+	const limit = options.maxBytes ?? Number.POSITIVE_INFINITY;
+	const [stdout, stderr, code] = await Promise.all([
+		readCapped(proc.stdout, limit, () => proc.kill()),
+		readCapped(proc.stderr, MAX_STDERR_BYTES, () => proc.kill()),
+		proc.exited,
+	]);
+	if (stdout === undefined) throw new GitOutputLimit(`git ${args[0] ?? ""} wrote more than ${limit} bytes`);
+	return { code, stdout, stderr: stderr ?? "(git's error output was too long)" };
 }
 
 /** Runs git and returns its output, or throws with its error. */
