@@ -166,7 +166,7 @@ const refusals = (): unknown[] => [...log.read()].filter(event => event.type ===
 test("pushes the factory bot's work to the task's branch and opens its pull request", async () => {
 	const head = commit({ "src/feature.ts": "export const x = 1;\n" });
 	const outcome = await submit(kindOf(KINDS, "feature"));
-	expect(outcome).toEqual({ ok: true, pullRequest: "https://example.invalid/pull/1", commit: head, lockfileRewritten: false, workspace: "unchanged" });
+	expect(outcome).toEqual({ ok: true, pullRequest: "https://example.invalid/pull/1", commit: head, lockfileRewritten: false, workspace: "unchanged", behindMain: false });
 	expect(sh(remote, ["rev-parse", `refs/heads/${taskBranch("t-1")}`])).toBe(head);
 	expect(pullRequests).toEqual([{ branch: "sf/t-1", title: "Do the thing", body: "What and why." }]);
 	const submitted = [...log.read()].filter(event => event.type === "change.submitted").map(event => event.payload);
@@ -659,6 +659,8 @@ test("hands the branch's head back when the branch has moved on GitHub", async (
 	const outcome = await submit(docs);
 	expect(outcome).toMatchObject({ ok: false, code: "not_fast_forward" });
 	expect(outcome.ok ? "" : outcome.detail).toContain("refs/sf/published");
+	// The merge on the branch brought main in, so there is nothing more to fetch.
+	expect(outcome.ok ? "" : outcome.detail).not.toContain("update_from_main");
 	expect(sh(work, ["rev-parse", "refs/sf/published"])).toBe(update);
 	expect(sh(work, ["rev-parse", "HEAD"])).toBe(next);
 	expect(refusals()).toEqual([{ code: "not_fast_forward", workspace: "fetched" }]);
@@ -666,6 +668,31 @@ test("hands the branch's head back when the branch has moved on GitHub", async (
 	// The agent merges it and submits again.
 	sh(work, ["merge", "--quiet", "--no-edit", "refs/sf/published"], BOT);
 	expect(await submit(docs)).toMatchObject({ ok: true, commit: sh(work, ["rev-parse", "HEAD"]) });
+});
+
+test("points the agent to update_from_main when neither its work nor the branch contains main", async () => {
+	const docs = kindOf(KINDS, "docs");
+	commit({ "docs/x.md": "doc\n" });
+	expect(await submit(docs)).toMatchObject({ ok: true, behindMain: false });
+	moveMain({ "src/other.ts": "1\n" });
+	// Accepted, but the pull request can't merge until it contains main.
+	commit({ "docs/y.md": "more\n" });
+	expect(await submit(docs)).toMatchObject({ ok: true, behindMain: true });
+	// Someone with write access commits to the branch on GitHub, a suggested change say, while the agent works on.
+	const other = mkdtempSync(join(root, "suggestion-"));
+	sh(root, ["clone", "--quiet", "--branch", "sf/t-1", remote, other]);
+	writeFileSync(join(other, "docs/y.md"), "suggested\n");
+	sh(other, ["commit", "--quiet", "--all", "-m", "suggestion"], PERSON);
+	sh(other, ["push", "--quiet", "origin", "HEAD:sf/t-1"]);
+	commit({ "docs/z.md": "even more\n" });
+	const outcome = await submit(docs);
+	expect(outcome).toMatchObject({ ok: false, code: "not_fast_forward" });
+	expect(outcome.ok ? "" : outcome.detail).toContain("main has moved on too: call update_from_main");
+	expect(refusals()).toEqual([{ code: "not_fast_forward", workspace: "fetched" }]);
+	// Once the agent has merged both, its work is no longer behind.
+	sh(work, ["merge", "--quiet", "--no-edit", "refs/sf/published"], BOT);
+	mergeMain();
+	expect(await submit(docs)).toMatchObject({ ok: true, behindMain: false });
 });
 
 test("hands nothing back under a halt, even when the branch has moved on GitHub", async () => {

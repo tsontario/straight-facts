@@ -9,7 +9,7 @@ import type { ControlClone } from "../changes/clone";
 import type { Publisher } from "../changes/publish";
 import type { Scanner } from "../changes/scan";
 import { taskBranch } from "../changes/submit";
-import { submitWorkTool } from "../changes/tool";
+import { submitWorkTool, taskQueue, updateFromMainTool } from "../changes/tool";
 import type { JsonValue } from "../event-log/canonical-json";
 import type { EventLog } from "../event-log/event-log";
 import { scopeCovers } from "../gateway/halt";
@@ -38,7 +38,8 @@ import { assessImages, type ImageAssessment, type ScanSummary } from "./rescan";
  *    (§5); then starts the session's sandbox, where omp runs in RPC mode (§1, §2);
  * 5. once omp is up, checks the halt once more, so a halt raised while the sandbox was
  *    starting, which its kill may have missed, still stops it; then gives the agent its
- *    `submit_work` tool (§5);
+ *    host tools: `submit_work` and `update_from_main` (§5, decision 0003 §3), and
+ *    `request_approval`;
  * 6. records `sandbox.started` and `sandbox.stopped`, with the wall time sandbox spend is
  *    computed from (L-0027 §6), and kills the task at its deadline, retrying until it is
  *    gone.
@@ -256,9 +257,12 @@ export async function launchTask(plane: ControlPlane, spec: TaskSpec): Promise<S
 		throw refuse("halted", {}, haltMessage);
 	}
 	const task = { taskId: spec.taskId, laneId: spec.laneId, repo: spec.repo, base: spec.base, kind: spec.kind };
+	// A task's submissions and deliveries of main run one at a time.
+	const queue = taskQueue();
 	try {
 		await rpc.setHostTools([
-			submitWorkTool({ log: plane.log, approvers: plane.approvers, task, clone, publisher: plane.publisher, scanner: plane.scanner }),
+			submitWorkTool({ log: plane.log, approvers: plane.approvers, task, clone, publisher: plane.publisher, scanner: plane.scanner }, queue),
+			updateFromMainTool({ log: plane.log, approvers: plane.approvers, task, clone }, queue),
 			requestApprovalTool({ log: plane.log, approvers: plane.approvers, issues: plane.approvals, scanner: plane.scanner, task }),
 		]);
 	} catch (error) {
