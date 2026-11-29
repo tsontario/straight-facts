@@ -19,10 +19,12 @@ import { actionJson, describeAction, type ReservedAction } from "./requests";
  * - it is on the request's issue, which the factory's App opened, and whose action line
  *   names the same request and the same action as the log.
  *
- * Then, unless the approval has expired, a halt covers the task, a refusal of the same
- * thing still stands, or its comment has already carried an action out, it carries the
- * action out once, records `reserved.taken` citing the approval, and tells the agent. An
- * approval GitHub doesn't bear out is looked at again later, less and less often.
+ * Then, unless the approval has expired, a halt covers the task, or a refusal of the same
+ * thing still stands, it carries the action out once, records `reserved.taken` citing the
+ * approval, and tells the agent. Only a request's first record and first outcome count, so
+ * a request replayed in the log is never carried out again; a replayed comment fails the
+ * action-line check, which names the request. An approval GitHub doesn't bear out is
+ * looked at again later, less and less often.
  */
 
 const FIRST_DOUBT_MS = 15_000;
@@ -86,8 +88,6 @@ export class ApprovalExecutor {
 				continue;
 			}
 			if (new HaltState(log, approvers).refresh().covers({ lane: task.laneId, repo: task.repo })) continue;
-			// An approval's comment carries out one action, once.
-			if (state.used.has(decision.comment)) continue;
 			// A refusal of the same thing still standing binds, whenever it came (L-0006 §4).
 			if (standingRefusals(state, request.key).some(other => other.request !== request.request)) continue;
 			const doubt = this.#doubted.get(request.request);

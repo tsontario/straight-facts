@@ -224,6 +224,12 @@ test("fails every waiter, and every later request, when omp's output ends", asyn
 	for (const error of errors) expect(error).toBeInstanceOf(RpcError);
 	expect(errors.map(error => error.message)).toEqual(Array(4).fill("omp ended its output"));
 	await expect(rpc.command("get_state")).rejects.toThrow(/ended its output/);
+	// A prompt held back only by a turn the agent is running fails too.
+	const turn = fakeOmp();
+	await turn.emit({ type: "agent_start" });
+	const held = rejection(turn.rpc.prompt("held"));
+	turn.finish();
+	expect((await held).message).toBe("omp ended its output");
 });
 
 test("ends the session on a frame longer than omp's 1 MiB limit, whole or unfinished", async () => {

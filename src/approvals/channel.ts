@@ -57,8 +57,6 @@ export interface ChannelState {
 	readonly delivered: ReadonlySet<number>;
 	/** Comments already acted on: decisions, lifts, and approvals a standing refusal blocked. */
 	readonly handled: ReadonlySet<number>;
-	/** Approving comments some action has already been taken or failed on. */
-	readonly used: ReadonlySet<number>;
 }
 
 /** Replays the channel's state from the log. Decisions count only under an approver's name. */
@@ -69,7 +67,6 @@ export function channelState(log: EventLog, approvers: ReadonlySet<string>): Cha
 	const reportedHalts = new Set<number>();
 	const delivered = new Set<number>();
 	const handled = new Set<number>();
-	const used = new Set<number>();
 	for (const event of log.read()) {
 		const payload = event.payload;
 		if (!isRecord(payload)) continue;
@@ -94,7 +91,6 @@ export function channelState(log: EventLog, approvers: ReadonlySet<string>): Cha
 			else if (event.type === "approval.withdrawn") record.withdrawn = true;
 		} else if (event.actor === "control-plane" && record && (event.type === "reserved.taken" || event.type === "reserved.failed")) {
 			record.outcome ??= event.type === "reserved.taken" ? "taken" : "failed";
-			if (comment !== undefined) used.add(comment);
 		} else if (event.actor === "control-plane" && event.type === "approvals.closed" && typeof payload.issue === "number") {
 			const closed = byIssue.get(payload.issue) ?? haltIssues.get(payload.issue);
 			if (closed) closed.closed = true;
@@ -109,7 +105,7 @@ export function channelState(log: EventLog, approvers: ReadonlySet<string>): Cha
 			handled.add(comment);
 		}
 	}
-	return { requests, byIssue, haltIssues, reportedHalts, delivered, handled, used };
+	return { requests, byIssue, haltIssues, reportedHalts, delivered, handled };
 }
 
 /** The refusals still standing for `key`: refused, and not withdrawn. */
@@ -295,10 +291,16 @@ export async function syncChannel(context: ChannelContext): Promise<void> {
 			if (record.decision?.kind === "granted" && !unexpired(record.decision.until, now)) {
 				// Granted, but its session never carried it out in time: it lapses.
 				log.append({ type: "reserved.failed", actor: "control-plane", task: record.task, lane: record.lane, payload: { request: record.request, code: "expired" } });
-				return;
+				record.outcome = "failed";
 			}
-			for (const { comment, approver } of fresh(record.issue)) await decide(context, state, record, comment, approver, now, closeIssue);
 		});
+	}
+	// Replies are decided in the order they were written, across issues, so a refusal binds
+	// every approval written after it, on whichever request.
+	const open = [...state.requests.values()].filter(record => !record.closed && record.outcome === undefined);
+	const written = open.flatMap(record => fresh(record.issue).map(reply => ({ record, ...reply }))).sort((a, b) => a.comment.id - b.comment.id);
+	for (const { record, comment, approver } of written) {
+		await guarded(record.issue, () => decide(context, state, record, comment, approver, now, closeIssue));
 	}
 	if (complete && context.cursor) context.cursor.since = started;
 }

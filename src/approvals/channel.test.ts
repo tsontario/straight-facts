@@ -107,18 +107,24 @@ test("a refusal binds: a later request for the same thing cites it, and only the
 test("a refusal binds requests opened before it too", async () => {
 	await requestApproval(context(), raise);
 	await requestApproval(context(), { ...raise, action: { kind: "budget_raise", moneyUsd: 1, tokens: 0 } });
-	issues.add(1, "@approver", "/refuse");
-	issues.add(2, "@second", "/approve until 2026-12-15");
+	issues.add(2, "@approver", "/refuse");
+	issues.add(1, "@second", "/approve until 2026-12-15");
 	await sync();
 	expect(events("approval.granted")).toEqual([]);
-	expect(issues.replies(2)).toEqual(["Not approved: @approver's refusal on #1 still stands. Only they can withdraw it."]);
+	expect(issues.replies(1)).toEqual(["Not approved: @approver's refusal on #2 still stands. Only they can withdraw it."]);
+	issues.add(1, "@approver", "/approve until 2026-12-15");
 	issues.add(2, "@approver", "/approve until 2026-12-15");
 	await sync();
 	expect([events("approval.withdrawn").length, events("approval.granted").length]).toEqual([1, 1]);
 });
 
-test("reads new comments in one call each pass; an issue GitHub can't serve stops nothing else", async () => {
+test("reads new comments in one call each pass, from where the last clean pass began; an issue GitHub can't serve stops nothing else", async () => {
+	const asked: number[] = [];
 	class Broken extends FakeIssues {
+		override async commentsSince(since: Date) {
+			asked.push(since.getTime());
+			return super.commentsSince(since);
+		}
 		override async reply(issue: number, body: string) {
 			if (issue === 1) throw new Error("issue #1 was transferred");
 			return super.reply(issue, body);
@@ -133,6 +139,7 @@ test("reads new comments in one call each pass; an issue GitHub can't serve stop
 	issues.add(1, "@approver", "/approve until 2026-12-15");
 	log.append({ type: "halt.raised", actor: "@approver", payload: { scope: "factory", reason: "test" } });
 	await pass();
+	expect(cursor.since).toBeUndefined();
 	issues.add(2, "@approver", "/lift");
 	const before = issues.reads;
 	await pass();
@@ -141,8 +148,13 @@ test("reads new comments in one call each pass; an issue GitHub can't serve stop
 	expect(failed).toEqual([1]);
 	// The approval was still recorded, before its reply failed.
 	expect(events("approval.granted")).toHaveLength(1);
-	// A pass with no errors moves the cursor on.
-	expect(cursor.since).toBeInstanceOf(Date);
+	// Until a pass has no errors, each reads back further than any approval lasts.
+	expect(asked.every(time => time < Date.now() - 399 * 86_400_000)).toBe(true);
+	// Then the next reads from where that pass began, less five minutes for clock skew.
+	const mark = cursor.since?.getTime() ?? 0;
+	expect(mark).toBeGreaterThan(Date.now() - 60_000);
+	await pass();
+	expect(asked.at(-1)).toBe(mark - 5 * 60_000);
 });
 
 test("withdraws a refusal on its own issue, and closes it", async () => {
@@ -170,6 +182,8 @@ test("lets an unused approval lapse at its date, and closes a request once it is
 	expect(events("reserved.failed")).toEqual([{ actor: "control-plane", request: channelState(log, approvers).byIssue.get(1)?.request, code: "expired" }]);
 	const second = channelState(log, approvers).byIssue.get(2);
 	log.append({ type: "reserved.taken", actor: "control-plane", task: "t-1", lane: "lane-0001", payload: { request: second?.request ?? "" } });
+	// Only a request's first outcome counts.
+	log.append({ type: "reserved.failed", actor: "control-plane", task: "t-1", lane: "lane-0001", payload: { request: second?.request ?? "", code: "failed" } });
 	await late();
 	expect([issues.issues.get(1)?.closed, issues.issues.get(2)?.closed]).toEqual([true, true]);
 	expect(issues.replies(2).at(-1)).toBe("Carried out.");

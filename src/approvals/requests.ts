@@ -90,7 +90,7 @@ export function parseAction(value: unknown): ReservedAction {
 			if (!Array.isArray(entries) || entries.length > LIMITS.list) throw new RequestError(`${field} must list at most ${LIMITS.list} entries`);
 			return entries.map(entry => {
 				if (typeof entry === "string" && entry.includes("*")) throw new RequestError(`${field} holds a wildcard; name each host`);
-				if (typeof entry !== "string" || !/^[A-Za-z0-9.-]{1,253}$/.test(entry)) throw new RequestError(`${field} holds an entry that is not a host name or method`);
+				if (typeof entry !== "string" || !/^[A-Za-z0-9.*-]{1,253}$/.test(entry)) throw new RequestError(`${field} holds an entry that is not a host name or method`);
 				return entry;
 			});
 		};
