@@ -58,7 +58,7 @@ Before every check, `submitWork` fetches `main` and the task's branch, `sf/<task
   - Because `main` is a straight line, that merge base is the newest `main` commit the work contains. Once the branch is up to date, this diff is exactly what the squash will put on `main`.
   - Every path in it must pass the kind's `writes` and the workflow rule, and its patch is scanned.
   - The net change also includes commits on the branch that aren't the task's, such as an approver's edit. If such an edit changes a path outside the kind's `writes`, every later submission is refused. The task is then re-kinded or split ([L-0009](../../laws/L-0009-task-kinds.md) §4).
-  - The net change catches what no single commit's change shows. Example: a merge onto an older `main` commit keeps that commit's version of `src/a.ts` while the docs task's own commits touch only `docs/`. The net change shows `src/a.ts`, so a docs task is refused. The same check applies in 6a as it stands: there, the net change is the diff from the task's base, and it ships in its own pull request.
+  - The net change catches what no single commit's change shows. Example: a merge onto an older `main` commit keeps that commit's version of `src/a.ts` while the docs task's own commits touch only `docs/`. The net change shows `src/a.ts`, so a docs task is refused. The same check applies to 6a as it stands, where the net change is the diff from the task's base: #15 adds it.
 - **The branch must still fast-forward** from `<published>`.
 
   When it doesn't because the branch has moved on GitHub, the refusal also hands the branch's head back to the sandbox at `refs/sf/published`, as the lockfile hand-back does. The agent merges it and submits again.
