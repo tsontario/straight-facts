@@ -241,7 +241,7 @@ export async function launchTask(plane: ControlPlane, spec: TaskSpec): Promise<S
 	}
 	try {
 		const task = { taskId: spec.taskId, laneId: spec.laneId, repo: spec.repo, base: spec.base, kind: spec.kind };
-		await rpc.setHostTools([submitWorkTool({ log: plane.log, task, clone, publisher: plane.publisher, scanner: plane.scanner })]);
+		await rpc.setHostTools([submitWorkTool({ log: plane.log, approvers: plane.approvers, task, clone, publisher: plane.publisher, scanner: plane.scanner })]);
 	} catch (error) {
 		await stop("stopped");
 		throw new LaunchError(`omp did not take the host tools: ${error instanceof Error ? error.message : String(error)}`);
