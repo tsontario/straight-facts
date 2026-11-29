@@ -7,8 +7,9 @@ import { FACTORY_BOT } from "../control-plane/identity";
 import { CodeownersError, protectedCore } from "../control-plane/codeowners";
 import { HaltState } from "../halt/halt";
 import { writesAllowed, type TaskKind } from "../tasks/taxonomy";
+import { isRecord } from "../util/guards";
 import type { ControlClone } from "./clone";
-import { GitOutputLimit } from "./git";
+import { GitError, GitOutputLimit } from "./git";
 import {
 	COMMIT_FORMAT,
 	commitMessage,
@@ -33,24 +34,31 @@ import type { Scanner } from "./scan";
  * the sandbox writes its commits as a git bundle; and the control plane:
  *
  * 1. fetches the bundle into its own clone, which has no hooks and a fixed remote, and
- *    refuses it if what it adds is too large to read, once inflated;
- * 2. checks that the work builds on the task's base, and that every commit is authored
- *    and committed by the factory bot, with no other headers;
- * 3. checks every path any commit changes against the task kind's `writes`, reading the
- *    protected core from the base commit, so a task can't widen it by editing `CODEOWNERS`.
- *    No task may change CI workflows or actions, which run on its pull request before
- *    anyone reviews it;
+ *    fetches `main` and the task's branch from that remote itself (decision 0003 §2);
+ * 2. checks that the work builds on the task's base. It judges only the commits the work
+ *    adds to `main` and the task's branch, and refuses them if what they add is too large
+ *    to read, once inflated, or if any, merges included, isn't authored and committed by
+ *    the factory bot, with no other headers;
+ * 3. checks every path any judged commit changes, and every path of the net change from
+ *    the newest `main` commit the work contains, against the task kind's `writes`, reading
+ *    the protected core from the base commit, so a task can't widen it by editing
+ *    `CODEOWNERS`. A merge's change is measured from its parent on `main`, else its parent
+ *    on the task's branch, else its first parent. No task may change CI workflows or
+ *    actions, which run on its pull request before anyone reviews it;
  * 4. points any lockfile that names the gateway back at the public registry, in a commit
  *    of its own, and refuses a package file that still names the gateway;
  * 5. refuses a commit that makes a Markdown file show an image or other media from
  *    outside the repository, which GitHub would fetch whenever anyone views the file;
- * 6. scans, with the pinned scanner, the commits' changes (binary files, merges and file
- *    names included), the commits as stored, and the pull request's title and body. It
- *    refuses mentions of people and references to other repositories in the pull request
- *    and the commit messages (L-0006 §1.4), and images or other media in the pull request;
+ * 6. scans, with the pinned scanner, the judged commits' changes and the net change
+ *    (binary files, merges and file names included), the commits as stored, and the pull
+ *    request's title and body. It refuses mentions of people and references to other
+ *    repositories in the pull request and the commit messages (L-0006 §1.4), and images or
+ *    other media in the pull request;
  * 7. checks that the push fast-forwards the task's own branch, then pushes it; hands any
  *    commit of its own back to the sandbox, so the agent's next submission still
- *    fast-forwards the branch; and opens or updates the branch's pull request.
+ *    fast-forwards the branch; and opens or updates the branch's pull request. If the
+ *    branch has moved on GitHub, it hands the branch's head back instead, for the agent to
+ *    merge, and refuses the work.
  *
  * A halt covering the task stops it before it starts, before the push, and before the
  * pull request (decision 0002 §4). Every outcome is recorded with a fixed code; nothing
@@ -85,9 +93,10 @@ export interface SubmitContext {
 	/** Writes the sandbox's commits since the base to `file`, as a git bundle. */
 	readonly exportBundle: (file: string) => Promise<ExportResult>;
 	/**
-	 * Gives the sandbox the bundle at `file`, whose one ref, `ref`, is the pushed commit on
-	 * top of the sandbox's `head`: fetched to `refs/sf/published`, and fast-forwarded to if
-	 * the sandbox's HEAD is still `head`.
+	 * Gives the sandbox the bundle at `file`, whose one ref, `ref`, is a commit the sandbox
+	 * lacks: the pushed commit on top of the sandbox's `head`, or the task branch's head.
+	 * Fetched to `refs/sf/published`, and fast-forwarded to if the sandbox's HEAD is still
+	 * `head` and the commit descends from it.
 	 */
 	readonly handBack: (file: string, ref: string, head: string) => Promise<HandBackResult>;
 }
@@ -143,8 +152,8 @@ export async function submitWork(context: SubmitContext, submission: Submission)
 	const record = (type: string, payload: JsonValue): void => {
 		log.append({ type, actor: "control-plane", task: task.taskId, lane: task.laneId, payload });
 	};
-	const refuse = (code: SubmitRefusal, detail: string): SubmitOutcome => {
-		record("change.refused", { code });
+	const refuse = (code: SubmitRefusal, detail: string, recorded: { readonly [key: string]: JsonValue } = {}): SubmitOutcome => {
+		record("change.refused", { code, ...recorded });
 		return { ok: false, code, detail };
 	};
 	const halted = (): boolean => new HaltState(log, context.approvers).refresh().covers({ lane: task.laneId, repo: task.repo });
@@ -170,21 +179,29 @@ export async function submitWork(context: SubmitContext, submission: Submission)
 		if (exported === "failed") return refuse("bundle", "the sandbox's commits could not be bundled");
 		const incoming = await clone.fetchBundle(bundle, `refs/sf/incoming/${task.taskId}`).catch(() => undefined);
 		if (incoming === undefined) return refuse("bundle", "the sandbox's bundle could not be read");
+		// Fetched from the fixed remote, never from the sandbox, whose refs/sf/main the agent controls.
+		const branch = taskBranch(task.taskId);
+		const main = await clone.fetchBranch("main", "refs/sf/main");
+		if (main === undefined) throw new GitError("the remote has no main branch");
+		const published = await clone.fetchBranch(branch, `refs/sf/remote/${task.taskId}`);
 		if (!(await clone.isAncestor(task.base, incoming))) return refuse("not_on_base", "the work does not build on the task's base commit");
 
+		// The commits judged: the work's, less what is on main or already on the task's branch,
+		// which an earlier submission, the control plane or someone with write access put there.
+		const excluded = [`^${main}`, ...(published === undefined ? [] : [`^${published}`])];
+		const judged = [incoming, ...excluded];
 		// Before anything reads their content: how large the new objects are, once inflated.
-		const range = `${task.base}..${incoming}`;
-		const sizes = await objectSizes(clone, range);
+		const sizes = await objectSizes(clone, judged);
 		if (sizes.largest > MAX_OBJECT_BYTES || sizes.total > MAX_TOTAL_BYTES || sizes.commits > MAX_COMMITS) {
 			return refuse("too_large", `a submission may add at most ${MAX_COMMITS} commits and ${MAX_TOTAL_BYTES} bytes, none of its files over ${MAX_OBJECT_BYTES} bytes`);
 		}
 
-		const foreign = foreignCommits(parseCommits(await clone.run(["log", `--format=${COMMIT_FORMAT}`, range], { maxBytes: MAX_LISTING_BYTES })));
+		// Every judged commit must be the factory bot's, merges included.
+		const foreign = foreignCommits(parseCommits(await clone.run(["log", `--format=${COMMIT_FORMAT}`, ...judged], { maxBytes: MAX_LISTING_BYTES })));
 		if (foreign.length > 0) return refuse("author", `commits not authored and committed as ${FACTORY_BOT.name}: ${foreign.join(", ")}`);
+		const changes = await judgedChanges(clone, judged, main, published);
 		const commits: { sha: string; raw: string }[] = [];
-		for (const sha of (await clone.run(["rev-list", range], { maxBytes: MAX_LISTING_BYTES })).split("\n").filter(Boolean)) {
-			commits.push({ sha, raw: await clone.run(["cat-file", "commit", sha]) });
-		}
+		for (const { sha } of changes) commits.push({ sha, raw: await clone.run(["cat-file", "commit", sha]) });
 		const odd = commits.filter(commit => unexpectedHeaders(commit.raw).length > 0).map(commit => commit.sha);
 		if (odd.length > 0) return refuse("headers", `commits with headers other than tree, parent, author and committer: ${odd.join(", ")}`);
 		const referenced = commits.flatMap(commit => outsideReferences(commitMessage(commit.raw), task.repo));
@@ -200,7 +217,10 @@ export async function submitWork(context: SubmitContext, submission: Submission)
 				throw error;
 			}
 		}
-		const paths = await changedPaths(clone, task.base, incoming);
+		// The net change: from the newest main commit the work contains, which is what the
+		// squash will put on main once the branch is up to date.
+		const netBase = (await clone.run(["merge-base", main, incoming])).trim();
+		const paths = await changedPaths(clone, changes, netBase, incoming);
 		const workflows = paths.filter(isWorkflowPath);
 		if (workflows.length > 0) return refuse("workflows", `no task may change CI workflows or actions: ${workflows.join(", ")}`);
 		const outside = paths.filter(path => !writesAllowed(task.kind, [path], isProtected));
@@ -213,15 +233,13 @@ export async function submitWork(context: SubmitContext, submission: Submission)
 			if (namesGateway(await clone.run(["cat-file", "blob", sha]))) gateway.push(...files.map(file => file.path));
 		}
 		if (gateway.length > 0) return refuse("lockfile", `these files name the sandbox's gateway, which exists only in the sandbox: ${gateway.sort().join(", ")}`);
-
 		// GitHub fetches a Markdown file's images when anyone views it rendered, at any commit,
-		// from wherever they point: outside the task's network profile (L-0024 §2). Each commit
-		// may show only the outside images its parent already did; a root commit, from merging
-		// an unrelated history, has no parent, and shows all of them anew.
-		const finalRange = `${task.base}..${head}`;
+		// from wherever they point: outside the task's network profile (L-0024 §2). Each judged
+		// commit may show only the outside images the commit its change is measured from already
+		// did; a root commit, from merging an unrelated history, has none, and shows all of them anew.
+		const finalChanges = head === incoming ? changes : [...changes, { sha: head, parent: incoming }];
 		const shown = new Set<string>();
-		for (const line of (await clone.run(["rev-list", "--parents", finalRange], { maxBytes: MAX_LISTING_BYTES })).split("\n").filter(Boolean)) {
-			const [sha = "", parent] = line.split(" ");
+		for (const { sha, parent } of finalChanges) {
 			const listing = parent ? ["diff", "--name-only", "-z", "--no-renames", parent, sha] : ["ls-tree", "-r", "--name-only", "-z", sha];
 			for (const path of (await clone.run(listing, { maxBytes: MAX_LISTING_BYTES })).split("\0").filter(isMarkdownPath)) {
 				const after = await clone.show(sha, path);
@@ -233,11 +251,12 @@ export async function submitWork(context: SubmitContext, submission: Submission)
 		if (shown.size > 0) return refuse("media", `Markdown files may not show images or other media from outside the repository, which GitHub would fetch: ${[...shown].join(", ")}`);
 
 		// git leaves out binary files and merges' changes unless asked; the scanner reads the
-		// patches as text, each commit's and the net one from the base. Their headers name
-		// every file changed. Betterleaks' own git scan adds its rules that match on a path alone.
+		// patches as text, each judged commit's and the net one. Their headers name every file
+		// changed. Betterleaks' own git scan adds its rules that match on a path alone.
 		const text = ["-U0", "--text", "--no-renames", "--no-color", "--no-ext-diff", "--no-textconv"];
-		const patch = await clone.run(["log", "-p", ...text, "--diff-merges=first-parent", "--format=%H", finalRange], { maxBytes: MAX_PATCH_BYTES });
-		const net = await clone.run(["diff", ...text, task.base, head], { maxBytes: MAX_PATCH_BYTES });
+		const patch = await clone.run(["diff-tree", "--stdin", "-r", "--root", "-p", ...text], { stdin: changeLines(finalChanges), maxBytes: MAX_PATCH_BYTES });
+		const net = await clone.run(["diff", ...text, netBase, head], { maxBytes: MAX_PATCH_BYTES });
+		const finalRange = [head, ...excluded].join(" ");
 		if (!(await context.scanner.text(patch)) || !(await context.scanner.text(net)) || !(await context.scanner.commits(clone.dir, finalRange))) {
 			return refuse("secret", "the scanner found a secret or personal data in the commits' changes or file names");
 		}
@@ -246,10 +265,19 @@ export async function submitWork(context: SubmitContext, submission: Submission)
 		}
 		if (!(await context.scanner.text(`${title}\n\n${body}`))) return refuse("secret", "the scanner found a secret or personal data in the pull request's title or body");
 
-		const branch = taskBranch(task.taskId);
-		const published = await clone.fetchBranch(branch, `refs/sf/remote/${task.taskId}`);
 		if (published !== undefined && !(await clone.isAncestor(published, head))) {
-			return refuse("not_fast_forward", `the work does not fast-forward ${branch}: build on the branch as last submitted, with any commit the control plane added (refs/sf/published)`);
+			if (published === lastPushed(context, branch)) {
+				return refuse("not_fast_forward", `the work does not fast-forward ${branch}: build on the branch as last submitted, with any commit the control plane added (refs/sf/published)`);
+			}
+			// The branch has moved on GitHub since the control plane last pushed it: the agent
+			// gets its head, to merge.
+			if (halted()) return refuse("halted", "a halt covers this task");
+			const workspace = await handBack(context, incoming, published, dir);
+			const detail =
+				workspace === "failed"
+					? `the work does not fast-forward ${branch}, which has moved on since the last submission, and its head couldn't be added to your workspace`
+					: `the work does not fast-forward ${branch}, which has moved on since the last submission: its head is at refs/sf/published in your workspace. Merge it, with \`git merge refs/sf/published\`, and submit again`;
+			return refuse("not_fast_forward", detail, { workspace });
 		}
 		if (halted()) return refuse("halted", "a halt covers this task");
 		await context.publisher.push(clone, head, branch);
@@ -271,9 +299,9 @@ export async function submitWork(context: SubmitContext, submission: Submission)
 	}
 }
 
-/** The commits in `range`, and the largest and total size of every object they add, inflated. */
-async function objectSizes(clone: ControlClone, range: string): Promise<{ commits: number; largest: number; total: number }> {
-	const objects = await clone.run(["rev-list", "--objects", "--no-object-names", range], { maxBytes: MAX_LISTING_BYTES });
+/** The objects `revisions` reach, and the largest and total size of them, inflated. */
+async function objectSizes(clone: ControlClone, revisions: readonly string[]): Promise<{ commits: number; largest: number; total: number }> {
+	const objects = await clone.run(["rev-list", "--objects", "--no-object-names", ...revisions], { maxBytes: MAX_LISTING_BYTES });
 	const listed = await clone.run(["cat-file", "--batch-check=%(objecttype) %(objectsize)"], { stdin: objects, maxBytes: MAX_LISTING_BYTES });
 	let commits = 0;
 	let largest = 0;
@@ -288,16 +316,77 @@ async function objectSizes(clone: ControlClone, range: string): Promise<{ commit
 	return { commits, largest, total };
 }
 
+/** A judged commit, and the commit its change is measured from: none for a root commit, which is measured from the empty tree. */
+interface Change {
+	readonly sha: string;
+	readonly parent: string | undefined;
+}
+
 /**
- * Every path the work changes: each commit's own change (a merge's, from its first
- * parent), and the net change from the base. A merge can bring back an older version of a
- * file that no single commit's change shows; the net change shows it.
+ * The commits `revisions` reach, each with the commit its change is measured from: its
+ * parent; for a merge, its parent on `main` (the newest, if several), else its parent on
+ * the task's branch, else its first parent. That is what a merge adds to what was already
+ * accepted, conflict resolutions included, and not what `main` brought in.
  */
-async function changedPaths(clone: ControlClone, base: string, incoming: string): Promise<string[]> {
+async function judgedChanges(clone: ControlClone, revisions: readonly string[], main: string, published: string | undefined): Promise<Change[]> {
+	const changes: Change[] = [];
+	for (const line of (await clone.run(["rev-list", "--parents", ...revisions], { maxBytes: MAX_LISTING_BYTES })).split("\n").filter(Boolean)) {
+		const [sha = "", ...parents] = line.split(" ");
+		changes.push({ sha, parent: parents.length > 1 ? await mergeParent(clone, parents, main, published) : parents[0] });
+	}
+	return changes;
+}
+
+async function mergeParent(clone: ControlClone, parents: readonly string[], main: string, published: string | undefined): Promise<string> {
+	const onMain: string[] = [];
+	for (const parent of parents) if (await clone.isAncestor(parent, main)) onMain.push(parent);
+	if (onMain.length > 0) return newest(clone, onMain);
+	const onBranch: string[] = [];
+	if (published !== undefined) for (const parent of parents) if (await clone.isAncestor(parent, published)) onBranch.push(parent);
+	if (onBranch.length > 0) return newest(clone, onBranch);
+	return parents[0] ?? "";
+}
+
+/**
+ * The newest of `commits`: the one the others are ancestors of. Of two that aren't related,
+ * which `main`, a straight line, never gives, the later by committer date, or the earlier
+ * parent if they tie.
+ */
+async function newest(clone: ControlClone, commits: readonly string[]): Promise<string> {
+	const committed = async (commit: string): Promise<number> => Number((await clone.run(["log", "-1", "--format=%ct", commit])).trim());
+	let best = commits[0] ?? "";
+	for (const commit of commits.slice(1)) {
+		if (await clone.isAncestor(best, commit)) best = commit;
+		else if (!(await clone.isAncestor(commit, best)) && (await committed(commit)) > (await committed(best))) best = commit;
+	}
+	return best;
+}
+
+/** `git diff-tree --stdin` lines: each commit, followed by the one parent its change is measured from. */
+function changeLines(changes: readonly Change[]): string {
+	return changes.map(({ sha, parent }) => (parent === undefined ? `${sha}\n` : `${sha} ${parent}\n`)).join("");
+}
+
+/**
+ * Every path the work changes: each judged commit's own change, and the net change from
+ * `netBase`. A merge can bring back an older version of a file that no single commit's
+ * change shows; the net change shows it.
+ */
+async function changedPaths(clone: ControlClone, changes: readonly Change[], netBase: string, incoming: string): Promise<string[]> {
 	const options = { maxBytes: MAX_LISTING_BYTES };
-	const perCommit = await clone.run(["log", "--name-only", "-z", "--format=", "--no-renames", "--diff-merges=first-parent", `${base}..${incoming}`], options);
-	const net = await clone.run(["diff", "--name-only", "-z", "--no-renames", base, incoming], options);
+	const perCommit = await clone.run(["diff-tree", "--stdin", "-r", "--root", "--no-commit-id", "--name-only", "-z", "--no-renames"], { ...options, stdin: changeLines(changes) });
+	const net = await clone.run(["diff", "--name-only", "-z", "--no-renames", netBase, incoming], options);
 	return [...new Set(`${perCommit}\0${net}`.split("\0").filter(Boolean))];
+}
+
+/** The commit the control plane last pushed to `branch`, as its log records. */
+function lastPushed(context: SubmitContext, branch: string): string | undefined {
+	let last: string | undefined;
+	for (const event of context.log.read()) {
+		if (event.type !== "change.pushed" || event.task !== context.task.taskId || !isRecord(event.payload) || event.payload.branch !== branch) continue;
+		if (typeof event.payload.commit === "string") last = event.payload.commit;
+	}
+	return last;
 }
 
 /**
@@ -345,7 +434,12 @@ async function rewriteLockfiles(context: SubmitContext, incoming: string, change
 	return (await clone.run(["commit-tree", tree, "-p", incoming, "-F", "-"], { env, stdin: LOCKFILE_MESSAGE })).trim();
 }
 
-/** Hands `head`, the control plane's commit on top of the sandbox's `incoming`, back to the sandbox. */
+/**
+ * Hands `head`, a commit the sandbox lacks, back to the sandbox, as a bundle of what it
+ * reaches that the sandbox's `incoming` doesn't: the control plane's commit on top of
+ * `incoming`, or the task branch's head once it has moved on. The sandbox fast-forwards to
+ * it only if its HEAD is still `incoming` and `head` descends from it.
+ */
 async function handBack(context: SubmitContext, incoming: string, head: string, dir: string): Promise<HandBackResult> {
 	const ref = `refs/sf/published/${context.task.taskId}`;
 	const file = join(dir, "published.bundle");

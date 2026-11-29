@@ -137,13 +137,14 @@ async function submit(kind: TaskKind, options: Options = {}) {
 		if (result.exitCode === 0) return "ok";
 		return /empty bundle/.test(result.stderr.toString()) ? "empty" : "failed";
 	};
-	// And what the sandbox does with a commit the control plane hands back.
+	// And what the sandbox does with a commit the control plane hands back: fast-forwards to
+	// it only if HEAD hasn't moved and the commit descends from it.
 	const handBack = async (file: string, ref: string, head: string): Promise<HandBackResult> => {
 		options.onHandBack?.();
 		sh(work, ["fetch", "--quiet", "--no-tags", file, `+${ref}:refs/sf/published`]);
 		if (sh(work, ["rev-parse", "HEAD"]) !== head) return "fetched";
-		sh(work, ["merge", "--ff-only", "--quiet", "refs/sf/published"]);
-		return "fast_forwarded";
+		const merged = Bun.spawnSync(["git", "-C", work, "merge", "--ff-only", "--quiet", "refs/sf/published"], { env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null" } });
+		return merged.exitCode === 0 ? "fast_forwarded" : "fetched";
 	};
 	const scanning: Scanner = {
 		commits: (dir, range) => {
@@ -396,6 +397,7 @@ test("refuses images and other media in the pull request, which GitHub would fet
 	expect(await submit(feature, { submission: { title: "A change", body: quiet } })).toMatchObject({ ok: true });
 });
 
+// Nineteen submissions, each fetching main and the task's branch: longer than the default timeout.
 test("refuses images from outside the repository that a Markdown file newly shows, at any commit", async () => {
 	const docs = kindOf(KINDS, "docs");
 	const shown = [
@@ -440,7 +442,7 @@ test("refuses images from outside the repository that a Markdown file newly show
 	sh(work, ["reset", "--quiet", "--hard", base]);
 	commit({ "README.md": "# project\n\n![build](https://ci.example/badge.svg)\n\n![flow](docs/flow.png) See [the docs](https://h.example/a).\n" });
 	expect(await submit(docs)).toMatchObject({ ok: true });
-});
+}, 20_000);
 
 test("refuses work too large to read once inflated, before reading it", async () => {
 	commit({ "big.txt": "a".repeat(17 * 1024 * 1024) });
@@ -527,4 +529,141 @@ test("a halt raised just after the push stops the hand-back and the pull request
 	let handedBack = false;
 	expect(await submit(kindOf(KINDS, "feature"), { afterPush: halt, onHandBack: () => (handedBack = true) })).toMatchObject({ ok: false, code: "halted" });
 	expect([handedBack, pushed.length, pullRequests]).toEqual([false, 1, []]);
+});
+
+const PERSON = { GIT_AUTHOR_NAME: "A Person", GIT_AUTHOR_EMAIL: "person@example.com", GIT_COMMITTER_NAME: "A Person", GIT_COMMITTER_EMAIL: "person@example.com" };
+
+/** Commits files to the remote's main as a person, as another task's merged pull request would. */
+function moveMain(files: Record<string, string>): string {
+	const other = mkdtempSync(join(root, "main-"));
+	sh(root, ["clone", "--quiet", remote, other]);
+	for (const [path, content] of Object.entries(files)) {
+		mkdirSync(dirname(join(other, path)), { recursive: true });
+		writeFileSync(join(other, path), content);
+	}
+	sh(other, ["add", "--all"]);
+	sh(other, ["commit", "--quiet", "-m", "another task"], PERSON);
+	sh(other, ["push", "--quiet", "origin", "HEAD:main"]);
+	return sh(other, ["rev-parse", "HEAD"]);
+}
+
+/**
+ * Merges the remote's main into the task's branch on the remote, as GitHub's "Update
+ * branch" does: authored by the person who clicked, committed by GitHub, and signed.
+ */
+function updateBranch(): string {
+	const tip = sh(remote, ["rev-parse", "refs/heads/sf/t-1"]);
+	const main = sh(remote, ["rev-parse", "refs/heads/main"]);
+	const tree = sh(remote, ["merge-tree", "--write-tree", tip, main]);
+	const github = `GitHub <${["noreply", "@", "github", ".", "com"].join("")}> 1700000000 +0000`;
+	const signature = ["-----BEGIN SSH SIGNATURE-----", " not a real signature", " -----END SSH SIGNATURE-----"].join("\n");
+	const raw = `tree ${tree}\nparent ${tip}\nparent ${main}\nauthor A Person <person@example.com> 1700000000 +0000\ncommitter ${github}\ngpgsig ${signature}\n\nMerge branch 'main' into sf/t-1\n`;
+	const merge = Bun.spawnSync(["git", "-C", remote, "hash-object", "-t", "commit", "-w", "--stdin"], { stdin: new TextEncoder().encode(raw) }).stdout.toString().trim();
+	sh(remote, ["update-ref", "refs/heads/sf/t-1", merge, tip]);
+	return merge;
+}
+
+/** Merges the remote's main into the work, as the factory bot unless `identity` says otherwise; `resolve` runs before the merge is committed. */
+function mergeMain(identity: Record<string, string> = BOT, resolve?: () => void): string {
+	sh(work, ["fetch", "--quiet", "origin"]);
+	sh(work, ["merge", "--quiet", "--no-commit", "origin/main"], identity);
+	resolve?.();
+	sh(work, ["add", "--all"]);
+	sh(work, ["commit", "--quiet", "--no-edit"], identity);
+	return sh(work, ["rev-parse", "HEAD"]);
+}
+
+const submissions = (): unknown[] => [...log.read()].filter(event => event.type === "change.submitted").map(event => event.payload);
+
+test("accepts a branch with main merged in, without judging main's commits", async () => {
+	const docs = kindOf(KINDS, "docs");
+	commit({ "docs/x.md": "doc\n" });
+	expect(await submit(docs)).toMatchObject({ ok: true });
+	// Another task's change, by a person and outside a docs task's writes, lands on main.
+	const theirs = moveMain({ "src/other.ts": "1\n" });
+	const merged = mergeMain();
+	expect(await submit(docs)).toMatchObject({ ok: true, commit: merged });
+	expect(sh(remote, ["rev-parse", "refs/heads/sf/t-1"])).toBe(merged);
+	sh(remote, ["merge-base", "--is-ancestor", theirs, "refs/heads/sf/t-1"]);
+	// Only the merge was judged.
+	expect(submissions()).toMatchObject([{ commits: 1 }, { commits: 1 }]);
+});
+
+test("accepts a GitHub \"Update branch\" merge already on the task's branch", async () => {
+	const docs = kindOf(KINDS, "docs");
+	commit({ "docs/x.md": "doc\n" });
+	expect(await submit(docs)).toMatchObject({ ok: true });
+	moveMain({ "src/other.ts": "1\n" });
+	const update = updateBranch();
+	// The agent has the merge, as a hand-back gives it, and works on top of it.
+	sh(work, ["fetch", "--quiet", "origin", "sf/t-1"]);
+	sh(work, ["reset", "--quiet", "--hard", update]);
+	const next = commit({ "docs/y.md": "more\n" });
+	expect(await submit(docs)).toMatchObject({ ok: true, commit: next });
+	expect(submissions()).toMatchObject([{ commits: 1 }, { commits: 1 }]);
+});
+
+test("refuses a merge of main the agent made under someone else's identity, however clean it is", async () => {
+	commit({ "docs/x.md": "doc\n" });
+	moveMain({ "docs/other.md": "1\n" });
+	const merged = mergeMain(PERSON);
+	const outcome = await submit(kindOf(KINDS, "docs"));
+	expect(outcome).toMatchObject({ ok: false, code: "author" });
+	expect(outcome.ok ? "" : outcome.detail).toContain(merged);
+	expect(pushed).toEqual([]);
+});
+
+test("refuses a merge resolution that changes a path outside the kind's writes", async () => {
+	commit({ "docs/x.md": "doc\n" });
+	moveMain({ "src/other.ts": "1\n" });
+	mergeMain(BOT, () => writeFileSync(join(work, "src/other.ts"), "2\n"));
+	expect(await submit(kindOf(KINDS, "docs"))).toMatchObject({ ok: false, code: "writes", detail: "a docs task may not change: src/other.ts" });
+	expect(pushed).toEqual([]);
+});
+
+test("refuses a merge of main that keeps an older main commit's file outside the kind's writes", async () => {
+	const docs = kindOf(KINDS, "docs");
+	const old = moveMain({ "src/a.ts": "vulnerable\n" });
+	moveMain({ "src/a.ts": "fixed\n" });
+	commit({ "docs/x.md": "doc\n" });
+	// The agent merges the older main commit, then the newer one keeping its own side.
+	sh(work, ["fetch", "--quiet", "origin"]);
+	sh(work, ["merge", "--quiet", "--no-edit", old], BOT);
+	expect(await submit(docs)).toMatchObject({ ok: true });
+	sh(work, ["merge", "--quiet", "-s", "ours", "--no-edit", "origin/main"], BOT);
+	expect(sh(work, ["show", "HEAD:src/a.ts"])).toBe("vulnerable");
+	expect(await submit(docs)).toMatchObject({ ok: false, code: "writes", detail: "a docs task may not change: src/a.ts" });
+	expect(pushed).toHaveLength(1);
+});
+
+test("finds a secret added while resolving a merge of main", async () => {
+	const feature = kindOf(KINDS, "feature");
+	const address = someAddress();
+	commit({ "src/a.ts": "1\n" });
+	expect(await submit(feature)).toMatchObject({ ok: true });
+	moveMain({ "src/other.ts": "1\n" });
+	mergeMain(BOT, () => writeFileSync(join(work, "merged.txt"), `owner ${address}\n`));
+	expect(await submit(feature)).toMatchObject({ ok: false, code: "secret", detail: "the scanner found a secret or personal data in the commits' changes or file names" });
+	expect(pushed).toHaveLength(1);
+	expect(JSON.stringify(refusals())).not.toContain(address);
+});
+
+test("hands the branch's head back when the branch has moved on GitHub", async () => {
+	const docs = kindOf(KINDS, "docs");
+	const first = commit({ "docs/x.md": "doc\n" });
+	expect(await submit(docs)).toMatchObject({ ok: true, commit: first });
+	moveMain({ "src/other.ts": "1\n" });
+	const update = updateBranch();
+	// The agent, not having the merge, works on.
+	const next = commit({ "docs/y.md": "more\n" });
+	const outcome = await submit(docs);
+	expect(outcome).toMatchObject({ ok: false, code: "not_fast_forward" });
+	expect(outcome.ok ? "" : outcome.detail).toContain("refs/sf/published");
+	expect(sh(work, ["rev-parse", "refs/sf/published"])).toBe(update);
+	expect(sh(work, ["rev-parse", "HEAD"])).toBe(next);
+	expect(refusals()).toEqual([{ code: "not_fast_forward", workspace: "fetched" }]);
+	expect(sh(remote, ["rev-parse", "refs/heads/sf/t-1"])).toBe(update);
+	// The agent merges it and submits again.
+	sh(work, ["merge", "--quiet", "--no-edit", "refs/sf/published"], BOT);
+	expect(await submit(docs)).toMatchObject({ ok: true, commit: sh(work, ["rev-parse", "HEAD"]) });
 });
