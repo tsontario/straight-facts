@@ -57,7 +57,9 @@ import type { Scanner } from "./scan";
  *    commit of its own back to the sandbox, so the agent's next submission still
  *    fast-forwards the branch; and opens or updates the branch's pull request. If the
  *    work doesn't fast-forward the branch, say because it has moved on GitHub, it hands
- *    the branch's head back instead, for the agent to merge, and refuses the work.
+ *    the branch's head back instead, for the agent to merge, and refuses the work. Either
+ *    way, if neither the work nor the branch contains `main`, it says so, pointing the
+ *    agent to `update_from_main` (decision 0003 §3).
  *
  * A halt covering the task stops it before it starts, before the push, and before the
  * pull request (decision 0002 §4). Every outcome is recorded with a fixed code; nothing
@@ -123,8 +125,9 @@ export type SubmitRefusal =
 	| "secret"
 	| "not_fast_forward";
 
+/** `behindMain`: the fetched `main` isn't in what was pushed, and the pull request can't merge until it is. */
 export type SubmitOutcome =
-	| { readonly ok: true; readonly pullRequest: string; readonly commit: string; readonly lockfileRewritten: boolean; readonly workspace: "unchanged" | HandBackResult }
+	| { readonly ok: true; readonly pullRequest: string; readonly commit: string; readonly lockfileRewritten: boolean; readonly workspace: "unchanged" | HandBackResult; readonly behindMain: boolean }
 	| { readonly ok: false; readonly code: SubmitRefusal; readonly detail: string };
 
 const TITLE_LIMIT = 200;
@@ -270,12 +273,15 @@ export async function submitWork(context: SubmitContext, submission: Submission)
 			// head, to merge. A head the sandbox already has costs nothing to hand back.
 			if (halted()) return refuse("halted", "a halt covers this task");
 			const workspace = await handBack(context, incoming, published, dir);
+			const behind = !(await clone.isAncestor(main, incoming)) && !(await clone.isAncestor(main, published));
 			const detail =
-				workspace === "failed"
+				(workspace === "failed"
 					? `the work does not fast-forward ${branch}, and the branch's head couldn't be added to your workspace`
-					: `the work does not fast-forward ${branch}: the branch's head is at refs/sf/published in your workspace. Merge it, with \`git merge refs/sf/published\`, and submit again`;
+					: `the work does not fast-forward ${branch}: the branch's head is at refs/sf/published in your workspace. Merge it, with \`git merge refs/sf/published\`, and submit again`) +
+				(behind ? `. main has moved on too: call update_from_main, which delivers it and the branch's head, and merge main as well, with \`git merge refs/sf/main\`` : "");
 			return refuse("not_fast_forward", detail, { workspace });
 		}
+		const behindMain = !(await clone.isAncestor(main, head));
 		if (halted()) return refuse("halted", "a halt covers this task");
 		await context.publisher.push(clone, head, branch);
 		record("change.pushed", { branch, commit: head });
@@ -287,7 +293,7 @@ export async function submitWork(context: SubmitContext, submission: Submission)
 		const pullRequest = await context.publisher.pullRequest(branch, title, body);
 		const lockfileRewritten = head !== incoming;
 		record("change.submitted", { branch, commit: head, commits: commits.length, paths: paths.length, lockfile_rewritten: lockfileRewritten, workspace, pull_request: pullRequest });
-		return { ok: true, pullRequest, commit: head, lockfileRewritten, workspace };
+		return { ok: true, pullRequest, commit: head, lockfileRewritten, workspace, behindMain };
 	} catch (error) {
 		if (error instanceof GitOutputLimit) return refuse("too_large", "the work is too large to check");
 		throw error;

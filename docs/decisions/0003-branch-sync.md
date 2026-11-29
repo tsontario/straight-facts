@@ -1,7 +1,7 @@
 # 0003: Keeping task branches current with main
 
 - **Status:** accepted when merged.
-- **Level:** policy. It extends the submission rules of [decision 0002](0002-containment-runtime.md) §5 and stays within [L-0006](../../laws/L-0006-reserved-actions.md) §1.1: nothing it adds rewrites or deletes history. §2 is built in `submit_work` (`src/changes/submit.ts`); nothing else described here exists yet.
+- **Level:** policy. It extends the submission rules of [decision 0002](0002-containment-runtime.md) §5 and stays within [L-0006](../../laws/L-0006-reserved-actions.md) §1.1: nothing it adds rewrites or deletes history. §2 is built in `submit_work` (`src/changes/submit.ts`), and §3 in `update_from_main` (`src/changes/update.ts`); nothing else described here exists yet.
 
 ## Context
 
