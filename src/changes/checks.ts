@@ -134,8 +134,8 @@ export function isMarkdownPath(path: string): boolean {
 
 /** A plain relative path, which GitHub serves from the repository itself. Anything else may be another host. */
 const IN_REPOSITORY = /^(?![\\/]{2})[A-Za-z0-9._~/-]*$/;
-/** A link reference definition, `[label]: destination`, read anywhere on a line, so in any container, with its label over lines too. */
-const DEFINITION = /\[((?:[^\]\\]|\\.)+)\]:[^\S\n]*\n?[^\S\n]*(<[^>\n]*>|\S+)/g;
+/** A link reference definition, `[label]: destination`, read anywhere on a line, so in any container, with its label over lines too; a label holds no unescaped `[`, so a stray one can't swallow it. */
+const DEFINITION = /\[((?:[^[\]\\]|\\.)+)\]:[^\S\n]*\n?[^\S\n]*(<[^>\n]*>|\S+)/g;
 const MEDIA_OPEN = /<\s*(?:img|image|picture|source|video|audio)\b/gi;
 const MEDIA_SOURCE = /(?<=^|[\s/"'])(?:src|srcset|poster)\s*=\s*("[^"]*"?|'[^']*'?|[^\s>]*)/gi;
 const PARAGRAPH_END = /\n[^\S\n]*\n/g;

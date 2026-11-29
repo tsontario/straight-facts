@@ -405,6 +405,7 @@ test("refuses images from outside the repository that a Markdown file newly show
 		"![x]\n\n- > [x]: https://h.example/a",
 		"![x]\n\n1. 2. [x]: https://h.example/a",
 		"![x y]\n\n[x\ny]: https://h.example/a",
+		"![x]\n\n[note\n\n[x]: https://h.example/a",
 		"![a [b](c) d](https://h.example/a)",
 		"![x][ẞ]\n\n[SS]: https://h.example/a",
 		"![x][r]\n\n[r]: https://h.example/a\n[r]: docs/a.png",
