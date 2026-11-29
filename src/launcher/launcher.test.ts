@@ -2,6 +2,8 @@ import { afterAll, beforeAll, beforeEach, afterEach, describe, expect, test } fr
 import { chmodSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { syncChannel } from "../approvals/channel";
+import { FakeIssues } from "../approvals/fake-issues";
 import { ControlClone } from "../changes/clone";
 import type { Publisher } from "../changes/publish";
 import { betterleaks } from "../changes/scan";
@@ -9,7 +11,7 @@ import { EventLog, type LoggedEvent } from "../event-log/event-log";
 import { TASK_TOKEN_HEADER } from "../gateway/endpoints";
 import { writeHaltFile } from "../halt/halt";
 import { testImage } from "../images/images";
-import { loadPricePolicy } from "../model-proxy/policy";
+import { loadPricePolicy, type Amount } from "../model-proxy/policy";
 import { ModelProxy, type ProxyTask } from "../model-proxy/proxy";
 import type { TaskKind } from "../tasks/taxonomy";
 import { isRecord } from "../util/guards";
@@ -101,7 +103,7 @@ describe("refusing a task before anything starts", () => {
 			log,
 			approvers: new Set(["@approver"]),
 			haltDir: join(dir, "halt"),
-			proxy: { registerTask: task => registered.push(task), unregisterTask: () => {} },
+			proxy: { registerTask: task => registered.push(task), unregisterTask: () => {}, raiseTaskBudget: unused },
 			proxyUrl: "http://host.docker.internal:1",
 			images: references,
 			rescanReport: async () => {
@@ -111,6 +113,7 @@ describe("refusing a task before anything starts", () => {
 			clone: async () => unused(),
 			publisher: { push: unused, pullRequest: unused },
 			scanner: { commits: unused, text: unused },
+			approvals: { open: unused, comments: unused, comment: unused, issue: unused, reply: unused, close: unused },
 		};
 	}
 
@@ -313,6 +316,10 @@ describe.skipIf(!dockerAvailable)("a session started by the launcher", () => {
 	/** The results of the agent's tool calls, as omp reported them to the model. */
 	const toolResults: { text: string; isError: boolean }[] = [];
 	let calls = 0;
+	/** The approvals channel's issues, where the tests play the approver. */
+	const issues = new FakeIssues();
+	/** The budget raises the model proxy was asked for. */
+	const raises: { task: string; add: Amount }[] = [];
 
 	beforeAll(async () => {
 		upstream = Bun.serve({
@@ -328,14 +335,15 @@ describe.skipIf(!dockerAvailable)("a session started by the launcher", () => {
 				const content = isRecord(last) ? last.content : undefined;
 				const blocks = (Array.isArray(content) ? content : [{ type: "text", text: content }]).filter(isRecord);
 				const id = (calls += 1);
-				// The scripted model: it notes a tool's result, and calls submit_work when a prompt says `SUBMIT {...}`.
+				// The scripted model: it notes a tool's result, and calls submit_work or request_approval
+				// when a prompt says `SUBMIT {...}` or `REQUEST {...}`.
 				const result = blocks.find(block => block.type === "tool_result");
 				if (result) {
 					toolResults.push({ text: contentText(result.content), isError: result.is_error === true });
 					return messageStream(requested, id, { type: "text", text: "noted" });
 				}
-				const submit = blocks.map(block => (typeof block.text === "string" ? /SUBMIT (\{.*\})/s.exec(block.text)?.[1] : undefined)).find(Boolean);
-				if (submit) return messageStream(requested, id, { type: "tool_use", name: "submit_work", input: JSON.parse(submit) });
+				const call = blocks.map(block => (typeof block.text === "string" ? /(SUBMIT|REQUEST) (\{.*\})/s.exec(block.text) : null)).find(Boolean);
+				if (call?.[2]) return messageStream(requested, id, { type: "tool_use", name: call[1] === "SUBMIT" ? "submit_work" : "request_approval", input: JSON.parse(call[2]) });
 				return messageStream(requested, id, { type: "text", text: "hello from upstream" });
 			},
 		});
@@ -376,6 +384,10 @@ describe.skipIf(!dockerAvailable)("a session started by the launcher", () => {
 					started.registerTask(task);
 				},
 				unregisterTask: token => started.unregisterTask(token),
+				raiseTaskBudget: (task, add) => {
+					raises.push({ task, add });
+					return started.raiseTaskBudget(task, add);
+				},
 			},
 			proxyUrl: `http://host.docker.internal:${started.port}`,
 			images,
@@ -383,6 +395,7 @@ describe.skipIf(!dockerAvailable)("a session started by the launcher", () => {
 			clone: repo => ControlClone.open(join(clones, `${repo}.git`), seeded.remote),
 			publisher: { push: unused, pullRequest: unused },
 			scanner: { commits: unused, text: unused },
+			approvals: issues,
 		};
 	}, 600_000);
 
@@ -435,8 +448,8 @@ describe.skipIf(!dockerAvailable)("a session started by the launcher", () => {
 			expect(await inSandbox(session, settings.map(key => `omp config get ${key}`).join("; "))).toBe("off\nfalse\nfalse\nfalse\nfalse\n");
 			const state = await session.rpc.command("get_state");
 			const tools = isRecord(state) && Array.isArray(state.dumpTools) ? state.dumpTools.map(tool => (isRecord(tool) ? tool.name : tool)) : [];
-			// omp's own tools, and the control plane's one: how the agent hands over its work.
-			expect(tools.sort()).toEqual(["bash", "edit", "eval", "glob", "grep", "read", "submit_work", "task", "todo", "wait", "write"]);
+			// omp's own tools, and the control plane's two: handing over work, and asking for approval.
+			expect(tools.sort()).toEqual(["bash", "edit", "eval", "glob", "grep", "read", "request_approval", "submit_work", "task", "todo", "wait", "write"]);
 			expect(isRecord(state) && isRecord(state.model) ? state.model.baseUrl : undefined).toBe("http://gateway:4080");
 			expect(await inSandbox(session, "ls /workspace | grep -c -- '-ran$'")).toBe("0\n");
 		} finally {
@@ -505,6 +518,7 @@ describe.skipIf(!dockerAvailable)("a session started by the launcher", () => {
 					log?.append({ type: "halt.raised", actor: "@approver", payload: { scope: `repo:${repo}`, reason: "test" } });
 				},
 				unregisterTask: token => plane.proxy.unregisterTask(token),
+				raiseTaskBudget: (task, add) => plane.proxy.raiseTaskBudget(task, add),
 			},
 		};
 		const refused = await launchTask(halting, { ...spec(taskId, new Date(Date.now() + 600_000)), repo }).catch((error: unknown) => error);
@@ -594,5 +608,55 @@ describe.skipIf(!dockerAvailable)("a session started by the launcher", () => {
 		expect(recorded("change.refused", taskId)).toEqual([{ code: "empty" }, { code: "author" }, { code: "writes" }, { code: "not_fast_forward" }]);
 		expect(recorded("change.submitted", taskId)).toHaveLength(2);
 		expect(pullRequests).toEqual([`sf/${taskId}`, `sf/${taskId}`]);
+	}, 300_000);
+
+	test("carries out a reserved action only once an approver approves it on the channel: a budget raise, and a network widening", async () => {
+		const taskId = `approve-${process.pid}`;
+		// Requests are scanned, with the real pinned scanner.
+		const session = await launchTask({ ...plane, scanner: await betterleaks() }, spec(taskId, new Date(Date.now() + 600_000)));
+		const sync = () => syncChannel({ log: plane.log, approvers: plane.approvers, issues, halt: { log: plane.log, approvers: plane.approvers, haltDir: plane.haltDir } });
+		const until = new Date(Date.now() + 7 * 86_400_000).toISOString().slice(0, 10);
+		/** Has the scripted model ask for `action`; returns the approvals issue it opened. */
+		const ask = async (action: Record<string, unknown>): Promise<number> => {
+			const before = toolResults.length;
+			const request = { decision: "Allow it?", options: ["Allow it", "Refuse it"], recommendation: "Allow it.", evidence: "The task needs it.", action };
+			expect(await session.prompt(`REQUEST ${JSON.stringify(request)}`)).toEqual({ status: "completed" });
+			const result = toolResults[before];
+			expect(result).toEqual({ isError: false, text: expect.stringContaining("Requested on approvals issue #") });
+			return Number(/#(\d+)/.exec(result?.text ?? "")?.[1]);
+		};
+		const probe = `bun -e "console.log(await fetch('http://example.com/', { proxy: process.env.HTTP_PROXY, signal: AbortSignal.timeout(5000) }).then(r => r.status, () => 'failed'))"`;
+		const forwarded = (): boolean =>
+			Bun.spawnSync(["docker", "logs", `sf-gateway-${taskId}`])
+				.stdout.toString()
+				.split("\n")
+				.some(line => line.includes('"decision":"forwarded"') && line.includes("example.com"));
+		try {
+			// Asking alone changes nothing.
+			const raise = await ask({ kind: "budget_raise", money_usd: 2, tokens: 1000 });
+			await sync();
+			await session.checkApprovals();
+			expect(raises).toEqual([]);
+			// The approver approves on GitHub; the channel records it; the session carries it out.
+			issues.add(raise, "@approver", `/approve until ${until}`);
+			await sync();
+			await session.checkApprovals();
+			expect(raises).toEqual([{ task: taskId, add: { nanoUsd: 2_000_000_000, tokens: 1000 } }]);
+
+			// A host outside the task's profile: the gateway refuses it until a widening is approved.
+			expect(await inSandbox(session, probe)).toBe("405\n");
+			const widen = await ask({ kind: "network_widen", hosts: ["example.com"], methods: ["GET"] });
+			await sync();
+			await session.checkApprovals();
+			expect(await inSandbox(session, probe)).toBe("405\n");
+			issues.add(widen, "@approver", `/approve until ${until}`);
+			await sync();
+			await session.checkApprovals();
+			await inSandbox(session, probe);
+			expect(forwarded()).toBe(true);
+		} finally {
+			expect(await session.stop()).toBe("stopped");
+		}
+		expect(recorded("reserved.taken", taskId)).toHaveLength(2);
 	}, 300_000);
 });

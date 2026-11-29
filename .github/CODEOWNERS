@@ -32,3 +32,4 @@
 /src/control-plane/               @tsontario
 /src/launcher/                    @tsontario
 /src/changes/                     @tsontario
+/src/approvals/                   @tsontario

@@ -32,6 +32,7 @@ Budgets are enforced in code (clause 4) for the same reason as the halt: an agen
 
     They also show that a reservation never settled still counts after a restart.
   - The same job runs the launcher's tests: a task is killed at its wall-clock deadline, and each sandbox's wall time is recorded (`sandbox.stopped`, clause 6).
+  - The approvals channel's tests and the launcher's show that a task's budget is raised only once an approver has approved it ([L-0006](L-0006-reserved-actions.md) §1.3).
   - Limit: an agent session run directly on the approver's Mac, outside the launcher, calls models with its own credentials, so its spend is outside these budgets. It can also append correctly chained `model.call` and `model.reserved` events, which the model proxy replays as spend (decision 0002 §7). Clauses 4 and 6 hold against such a session only once every session runs in a sandbox and event writers are authenticated.
 - **Built, not yet in force at runtime:**
   - The model proxy is not live until the factory's Anthropic key is in the keychain.

@@ -37,7 +37,7 @@ test("reads only the first line of a reply, and only a real date within a year",
 	expect(parseReply("\n  /approve until 2026-12-01\nthanks", now)).toEqual({ command: "approve", until: "2026-12-01" });
 	// An approval runs to the end of its day, so from noon on 1 December the last date within 366 days is a year on.
 	expect(parseReply("/approve until 2027-12-01", now)).toEqual({ command: "approve", until: "2027-12-01" });
-	for (const command of ["/refuse", "/withdraw", "/lift"]) expect(parseReply(command, now)).toEqual({ command: command.slice(1) });
+	for (const command of ["refuse", "withdraw", "lift"] as const) expect(parseReply(`/${command}`, now)).toEqual({ command });
 	for (const body of ["/approve until 2026-11-30", "/approve until 2027-12-02", "/approve until 2026-02-30", "/approve", "/approve until tomorrow", "please /refuse", "ok\n/refuse", "/refuse now", "/Approve until 2026-12-15"]) {
 		expect(parseReply(body, now)).toBeUndefined();
 	}

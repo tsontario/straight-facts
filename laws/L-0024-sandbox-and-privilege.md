@@ -32,6 +32,7 @@ Declaring network defaults per task kind places them in the protected core along
     - a session holds no host credentials and never sees its task's token;
     - the gateway refuses private and Docker addresses, CONNECT to any port but 443, and mismatched SNI;
     - each read-only endpoint refuses every method but `GET` and `HEAD`.
+  - The approvals channel's tests and the launcher's show that a task's network grows beyond its kind's profile only once an approver has approved it (clause 5, [L-0006](L-0006-reserved-actions.md)).
   - Limit: an agent session run directly on the approver's Mac, outside the launcher, holds the host's credentials. Clauses 1 to 3 hold only for sessions the launcher starts (decision 0002 §7).
   - Limit: `developer.mozilla.org`, `www.w3.org` and `www.npmjs.com` accept writes from anyone who holds a session cookie for them. The approver accepted this for these three hosts (decision 0002 §7).
   - Limit: `raw.githubusercontent.com`, `www.typescriptlang.org` and `tc39.es` also serve any GitHub Pages site the Host header names. The approver accepted this, because the content is static and read-only (decision 0002 §7).
