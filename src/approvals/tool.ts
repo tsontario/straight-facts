@@ -41,9 +41,9 @@ export function requestApprovalTool(context: RequestContext): HostTool {
 							type: "object",
 							properties: {
 								kind: { const: "network_widen" },
-								hosts: hostList("Hosts to reach through the gateway, e.g. registry.yarnpkg.com."),
-								methods: hostList("HTTP methods for plain HTTP to those hosts, e.g. GET."),
-								read_only: hostList("Hosts to read through the gateway's read-only endpoints."),
+								hosts: hostList("Hosts to reach through the gateway, each by name (no wildcards), e.g. registry.yarnpkg.com. Reachable over HTTPS with any method."),
+								methods: hostList("HTTP methods to allow over plain HTTP, e.g. GET. They hold for every host the task may reach, not only these."),
+								read_only: hostList("Hosts to read, GET and HEAD only, through the gateway's read-only endpoints."),
 							},
 							required: ["kind"],
 							additionalProperties: false,

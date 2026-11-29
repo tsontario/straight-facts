@@ -11,8 +11,9 @@ export class FakeIssues implements IssueApi {
 	readonly #written = new Map<number, number>();
 	#nextIssue = 1;
 	#nextComment = 1_000;
-	/** Calls that read comments, so a test can count them. */
+	/** Calls that list comments, and that look one up, so a test can count them. */
 	reads = 0;
+	lookups = 0;
 
 	async open(title: string, body: string): Promise<number> {
 		const number = this.#nextIssue++;
@@ -26,6 +27,7 @@ export class FakeIssues implements IssueApi {
 	}
 
 	async comment(id: number): Promise<IssueComment | undefined> {
+		this.lookups += 1;
 		return [...this.issues.values()].flatMap(issue => issue.comments).find(comment => comment.id === id);
 	}
 

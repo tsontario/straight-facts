@@ -2,7 +2,7 @@ import type { JsonValue } from "../event-log/canonical-json";
 import type { EventLog } from "../event-log/event-log";
 import { FACTORY_BOT } from "../control-plane/identity";
 import { HaltState } from "../halt/halt";
-import { actionLine, channelState, rosterHandle, type RequestRecord } from "./channel";
+import { actionLine, channelState, rosterHandle, standingRefusals, type RequestRecord } from "./channel";
 import type { IssueApi } from "./issues";
 import { parseReply, unexpired } from "./replies";
 import { actionJson, describeAction, type ReservedAction } from "./requests";
@@ -19,9 +19,14 @@ import { actionJson, describeAction, type ReservedAction } from "./requests";
  * - it is on the request's issue, which the factory's App opened, and whose action line
  *   names the same request and the same action as the log.
  *
- * Then, unless the approval has expired or a halt covers the task, it carries the action
- * out once, records `reserved.taken` citing the approval, and tells the agent.
+ * Then, unless the approval has expired, a halt covers the task, a refusal of the same
+ * thing still stands, or its comment has already carried an action out, it carries the
+ * action out once, records `reserved.taken` citing the approval, and tells the agent. An
+ * approval GitHub doesn't bear out is looked at again later, less and less often.
  */
+
+const FIRST_DOUBT_MS = 15_000;
+const MAX_DOUBT_MS = 60 * 60_000;
 
 export interface ExecutorContext {
 	readonly log: EventLog;
@@ -39,6 +44,8 @@ export class ApprovalExecutor {
 	readonly #context: ExecutorContext;
 	/** Requests whose outcome the agent has been told, in this session. */
 	readonly #told = new Set<string>();
+	/** Approvals GitHub didn't bear out, and when to look again: each miss doubles the wait. */
+	readonly #doubted = new Map<string, { misses: number; next: number }>();
 	#running: Promise<void> = Promise.resolve();
 
 	constructor(context: ExecutorContext) {
@@ -58,7 +65,8 @@ export class ApprovalExecutor {
 		const record = (type: string, request: RequestRecord, payload: Readonly<Record<string, JsonValue>>): void => {
 			log.append({ type, actor: "control-plane", task: task.taskId, lane: task.laneId, payload: { request: request.request, ...payload } });
 		};
-		for (const request of channelState(log, approvers).requests.values()) {
+		const state = channelState(log, approvers);
+		for (const request of state.requests.values()) {
 			if (request.task !== task.taskId || this.#told.has(request.request)) continue;
 			const decision = request.decision;
 			if (request.outcome !== undefined) {
@@ -78,7 +86,17 @@ export class ApprovalExecutor {
 				continue;
 			}
 			if (new HaltState(log, approvers).refresh().covers({ lane: task.laneId, repo: task.repo })) continue;
-			if (!(await this.#confirmed(request, decision, now))) continue;
+			// An approval's comment carries out one action, once.
+			if (state.used.has(decision.comment)) continue;
+			// A refusal of the same thing still standing binds, whenever it came (L-0006 §4).
+			if (standingRefusals(state, request.key).some(other => other.request !== request.request)) continue;
+			const doubt = this.#doubted.get(request.request);
+			if (doubt && Date.now() < doubt.next) continue;
+			if (!(await this.#confirmed(request, decision, now))) {
+				const misses = (doubt?.misses ?? 0) + 1;
+				this.#doubted.set(request.request, { misses, next: Date.now() + Math.min(MAX_DOUBT_MS, FIRST_DOUBT_MS * 2 ** misses) });
+				continue;
+			}
 			try {
 				await this.#context.apply(request.action);
 			} catch {

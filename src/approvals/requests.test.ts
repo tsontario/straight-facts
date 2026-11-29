@@ -27,6 +27,12 @@ test("reads a request's action exactly, and refuses anything else the model send
 		{ ...base, action: { kind: "network_widen", hosts: [] } },
 		{ ...base, action: { kind: "network_widen", hosts: ["a b"] } },
 		{ ...base, action: { kind: "network_widen", hosts: Array.from({ length: 21 }, (_, index) => `h${index}.example.com`) } },
+		// Wildcards, and anything the gateway itself would refuse to load.
+		{ ...base, action: { kind: "network_widen", hosts: ["*"] } },
+		{ ...base, action: { kind: "network_widen", hosts: ["*.example.com"] } },
+		{ ...base, action: { kind: "network_widen", hosts: ["Registry.example.com"] } },
+		{ ...base, action: { kind: "network_widen", hosts: ["registry.example.com"], methods: ["TRACE"] } },
+		{ ...base, action: { kind: "network_widen", read_only: ["registry.example.com"] } },
 	];
 	for (const args of refused) expect(() => parseRequest(args)).toThrow(RequestError);
 	expect(parseRequest({ ...base, action: { kind: "budget_raise", money_usd: 1_000, tokens: 1_000_000_000 } }).action).toMatchObject({ moneyUsd: 1_000 });

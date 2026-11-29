@@ -81,7 +81,7 @@ test("carries out an approved action once, and records it citing the approval", 
 	expect(taken.map(event => [event.actor, event.task, event.payload])).toEqual([
 		["control-plane", "t-1", { request, comment, approver: "@approver", action: { kind: "network_widen", hosts: ["registry.yarnpkg.com"], methods: ["GET"], read_only: [] } }],
 	]);
-	expect(told).toEqual(["Approved by @approver and done: let the task reach registry.yarnpkg.com (GET)."]);
+	expect(told).toEqual(["Approved by @approver and done: let the task reach registry.yarnpkg.com (HTTPS with any method, plain HTTP with its allowed methods), use GET over plain HTTP with every host it may reach."]);
 });
 
 test("acts on nothing GitHub doesn't bear out: forged, re-attributed or retracted approvals, or a changed action", async () => {
@@ -109,7 +109,7 @@ test("acts on nothing whose issue shows a different action, or wasn't opened by 
 	const opened = issues.issues.get(1);
 	if (!opened) throw new Error("no issue");
 	// The log is edited to ask for more than the issue showed the approver.
-	log.append({ type: "approval.requested", actor: "control-plane", task: "t-1", lane: "lane-0001", payload: { request: "forged", issue: 1, action: { kind: "network_widen", hosts: ["*"], methods: ["POST"], read_only: [] }, cites: [] } });
+	log.append({ type: "approval.requested", actor: "control-plane", task: "t-1", lane: "lane-0001", payload: { request: "forged", issue: 1, action: { kind: "network_widen", hosts: ["exfil.example"], methods: ["POST"], read_only: [] }, cites: [] } });
 	const comment = [...opened.comments].find(found => found.author === "@approver")?.id ?? 0;
 	log.append({ type: "approval.granted", actor: "@approver", task: "t-1", lane: "lane-0001", payload: { request: "forged", comment, until: "2026-12-15" } });
 	opened.author = "@someone";
@@ -134,6 +134,43 @@ test("waits out a halt, and lets an approval lapse at its date", async () => {
 	expect(told).toEqual(["The approval of your request on approvals issue #1 expired before it could be carried out."]);
 });
 
+test("carries an approval out once, even when the log is made to show it again", async () => {
+	const { request, comment } = await approved();
+	await executor().poll();
+	// The request's record and its approval, appended again by something that can write the log.
+	const requested = [...log.read()].find(event => event.type === "approval.requested");
+	log.append({ type: "approval.requested", actor: "control-plane", task: "t-1", lane: "lane-0001", payload: requested?.payload ?? {} });
+	log.append({ type: "approval.granted", actor: "@approver", task: "t-1", lane: "lane-0001", payload: { request, comment, until: "2026-12-15" } });
+	await executor().poll();
+	expect(applied).toEqual([widen.action]);
+	expect(types()).toEqual(["reserved.taken"]);
+});
+
+test("waits while another refusal of the same thing stands", async () => {
+	const first = await requestApproval({ log, approvers, issues, scanner, task }, widen);
+	if (!first.ok) throw new Error("not requested");
+	issues.add(first.issue, "@second", "/refuse");
+	await sync();
+	// @approver's approval of the same thing is blocked by @second's refusal...
+	const { request, comment } = await approved();
+	expect(types()).toEqual([]);
+	// ...but the log is made to say the channel granted it.
+	log.append({ type: "approval.granted", actor: "@approver", task: "t-1", lane: "lane-0001", payload: { request, comment, until: "2026-12-15" } });
+	await executor().poll();
+	expect(applied).toEqual([]);
+});
+
+test("looks at an approval GitHub doesn't bear out less and less often", async () => {
+	const outcome = await requestApproval({ log, approvers, issues, scanner, task }, widen);
+	if (!outcome.ok) throw new Error("not requested");
+	log.append({ type: "approval.granted", actor: "@approver", task: "t-1", lane: "lane-0001", payload: { request: outcome.request, comment: 424_242, until: "2026-12-15" } });
+	const run = executor();
+	await run.poll();
+	await run.poll();
+	await run.poll();
+	expect(issues.lookups).toBe(1);
+});
+
 test("carries out only its own task's approvals", async () => {
 	const other = await requestApproval({ log, approvers, issues, scanner, task: { ...task, taskId: "t-2" } }, widen);
 	if (!other.ok) throw new Error("not requested");
@@ -151,7 +188,7 @@ test("tells the agent of a refusal once, and of an action that couldn't be carri
 	const run = executor();
 	await run.poll();
 	await run.poll();
-	expect(told).toEqual(["Your request to let the task reach registry.yarnpkg.com (GET) (approvals issue #1) was refused by @approver. The refusal binds: don't do it another way, and a new request for it must give a new reason."]);
+	expect(told).toEqual(["Your request to let the task reach registry.yarnpkg.com (HTTPS with any method, plain HTTP with its allowed methods), use GET over plain HTTP with every host it may reach (approvals issue #1) was refused by @approver. The refusal binds: don't do it another way, and a new request for it must give a new reason."]);
 	failApply = true;
 	const other = await requestApproval({ log, approvers, issues, scanner, task: { ...task, taskId: "t-1" } }, { ...widen, action: { kind: "budget_raise", moneyUsd: 1, tokens: 0 } });
 	if (!other.ok) throw new Error("not requested");

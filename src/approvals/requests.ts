@@ -1,4 +1,5 @@
 import type { JsonValue } from "../event-log/canonical-json";
+import { GatewayConfigError, parseGatewayConfig } from "../gateway/config";
 import { isRecord } from "../util/guards";
 
 /**
@@ -88,12 +89,21 @@ export function parseAction(value: unknown): ReservedAction {
 			const entries = value[field] ?? [];
 			if (!Array.isArray(entries) || entries.length > LIMITS.list) throw new RequestError(`${field} must list at most ${LIMITS.list} entries`);
 			return entries.map(entry => {
-				if (typeof entry !== "string" || !/^[A-Za-z0-9.*-]{1,253}$/.test(entry)) throw new RequestError(`${field} holds an entry that is not a host name or method`);
+				if (typeof entry === "string" && entry.includes("*")) throw new RequestError(`${field} holds a wildcard; name each host`);
+				if (typeof entry !== "string" || !/^[A-Za-z0-9.-]{1,253}$/.test(entry)) throw new RequestError(`${field} holds an entry that is not a host name or method`);
 				return entry;
 			});
 		};
 		const widen: NetworkWiden = { kind: "network_widen", hosts: list("hosts"), methods: list("methods"), readOnly: list("read_only") };
 		if (widen.hosts.length + widen.readOnly.length === 0) throw new RequestError("a network widening must name at least one host");
+		// What the gateway would refuse to load can't be approved.
+		const profile = { name: "request", hosts: widen.hosts, methods: widen.methods, readOnly: widen.readOnly };
+		try {
+			parseGatewayConfig(JSON.stringify({ task: "request", lane: "request", repo: "request/request", profile }));
+		} catch (error) {
+			if (error instanceof GatewayConfigError) throw new RequestError(error.message.replace(/^profile\./, ""));
+			throw error;
+		}
 		return widen;
 	}
 	throw new RequestError('action.kind must be "budget_raise" or "network_widen"');
@@ -111,12 +121,17 @@ export function equivalenceKey(task: string, action: ReservedAction): string {
 	return `${task}:${action.kind}`;
 }
 
-/** The action in plain words, for an issue's title and the agent's messages. */
+/**
+ * The action in plain words, for an issue's title and the agent's messages. Says what the
+ * gateway will do: a host is reachable over HTTPS with any method, and over plain HTTP with
+ * the methods the task allows, which hold for every host it may reach.
+ */
 export function describeAction(action: ReservedAction): string {
 	if (action.kind === "budget_raise") return `raise the task's budget by $${action.moneyUsd} and ${action.tokens} tokens`;
 	const parts = [
-		action.hosts.length > 0 ? `reach ${action.hosts.join(", ")}${action.methods.length > 0 ? ` (${action.methods.join(", ")})` : ""}` : undefined,
-		action.readOnly.length > 0 ? `read ${action.readOnly.join(", ")} through the gateway's read-only endpoints` : undefined,
+		action.hosts.length > 0 ? `reach ${action.hosts.join(", ")} (HTTPS with any method, plain HTTP with its allowed methods)` : undefined,
+		action.methods.length > 0 ? `use ${action.methods.join(", ")} over plain HTTP with every host it may reach` : undefined,
+		action.readOnly.length > 0 ? `read ${action.readOnly.join(", ")} through the gateway's read-only endpoints (GET and HEAD only)` : undefined,
 	].filter(part => part !== undefined);
-	return `let the task ${parts.join(" and ")}`;
+	return `let the task ${parts.join(", ")}`;
 }
