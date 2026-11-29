@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Runs one command as the factory's GitHub identity (L-0031).
 #
-# Mints a 1-hour installation token scoped to this repository, then runs the
-# command with that token in GH_TOKEN, a git credential helper that reads it
-# from the environment, and the factory bot as commit author. The token is
-# never printed.
+# Mints a 1-hour installation token scoped to one repository and to named
+# permissions, then runs the command with that token in GH_TOKEN, a git
+# credential helper that reads it from the environment, and the factory bot as
+# commit author. The token is never printed.
 #
 # Protected core (L-0001): this script issues credentials.
 #
@@ -13,11 +13,20 @@
 #
 # Usage: scripts/as-factory.sh <command> [args...]
 #   e.g. scripts/as-factory.sh gh pr create --fill
+#
+# The token's scope, by default this repository and what the factory's own pull
+# requests need (no issues):
+#   FACTORY_TOKEN_REPO         owner/name of the one repository the token reaches
+#   FACTORY_TOKEN_PERMISSIONS  a JSON object of permission: "read" | "write"
 set -euo pipefail
 
 CONF=${STRAIGHT_FACTS_CONFIG:-"$HOME/.config/straight-facts"}
 API=https://api.github.com
-REPO=$(git remote get-url origin | sed -E 's#^(git@github\.com:|https://github\.com/)##; s#\.git$##')
+REPO=${FACTORY_TOKEN_REPO:-$(git remote get-url origin | sed -E 's#^(git@github\.com:|https://github\.com/)##; s#\.git$##')}
+PERMISSIONS=${FACTORY_TOKEN_PERMISSIONS:-'{"contents":"write","pull_requests":"write","workflows":"write","actions":"read","checks":"read","metadata":"read"}'}
+[[ $REPO =~ ^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]] || { echo "as-factory: not a repository: $REPO" >&2; exit 2; }
+jq -e 'type == "object" and length > 0 and all(.[]; . == "read" or . == "write")' <<<"$PERMISSIONS" >/dev/null 2>&1 ||
+	{ echo "as-factory: FACTORY_TOKEN_PERMISSIONS must be a JSON object of \"read\" or \"write\"" >&2; exit 2; }
 
 json_field() { python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])' "$1" "$2"; }
 require() { [ -n "$2" ] && [ "$2" != null ] || { echo "as-factory: could not obtain $1" >&2; exit 1; }; }
@@ -35,7 +44,7 @@ JWT="$header.$payload.$signature"
 INSTALLATION_ID=$(curl -fsS -H "Authorization: Bearer $JWT" -H "Accept: application/vnd.github+json" \
 	"$API/repos/$REPO/installation" | jq -r .id)
 TOKEN=$(curl -fsS -X POST -H "Authorization: Bearer $JWT" -H "Accept: application/vnd.github+json" \
-	-d "{\"repositories\":[\"${REPO#*/}\"]}" \
+	-d "$(jq -cn --arg repo "${REPO#*/}" --argjson permissions "$PERMISSIONS" '{repositories: [$repo], permissions: $permissions}')" \
 	"$API/app/installations/$INSTALLATION_ID/access_tokens" | jq -r .token)
 BOT_ID=$(curl -fsS -H "Authorization: Bearer $TOKEN" "$API/users/$SLUG%5Bbot%5D" | jq -r .id)
 require "installation id" "$INSTALLATION_ID"
