@@ -1,6 +1,14 @@
+import { readdirSync } from "node:fs";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { ControlClone } from "../changes/clone";
+import type { Publisher } from "../changes/publish";
+import type { Scanner } from "../changes/scan";
+import { taskBranch } from "../changes/submit";
+import { submitWorkTool } from "../changes/tool";
 import type { JsonValue } from "../event-log/canonical-json";
 import type { EventLog } from "../event-log/event-log";
-import type { GatewayProfile } from "../gateway/config";
 import { scopeCovers } from "../gateway/halt";
 import { HaltState, writeHaltFile } from "../halt/halt";
 import type { ImageName } from "../images/images";
@@ -8,6 +16,7 @@ import type { Amount } from "../model-proxy/policy";
 import type { ModelProxy } from "../model-proxy/proxy";
 import { startTaskNetwork, type TaskNetwork } from "../sandbox/network";
 import { dockerClientEnv, startSandbox, validateTask } from "../sandbox/sandbox";
+import type { TaskKind } from "../tasks/taxonomy";
 import { OmpRpc, RpcError, type PromptOutcome } from "./rpc";
 import { assessImages, type ImageAssessment, type ScanSummary } from "./rescan";
 
@@ -18,12 +27,16 @@ import { assessImages, type ImageAssessment, type ScanSummary } from "./rescan";
  * 1. refuses it if a halt covers its lane or repository (§4);
  * 2. refuses it unless the latest rescan report clears both images it would run, and
  *    records a pin more than 31 days old (§6);
- * 3. checks the halt and the deadline again, since the rescan can take a while; then
- *    rewrites the halt file, registers a fresh task token with the model proxy, and
- *    starts the task's gateway and sandbox, where omp runs in RPC mode (§1, §2);
- * 4. once omp is up, checks the halt once more, so a halt raised while the sandbox was
- *    starting, which its kill may have missed, still stops it;
- * 5. records `sandbox.started` and `sandbox.stopped`, with the wall time sandbox spend is
+ * 3. checks the halt and the deadline again, since the rescan can take a while, and that
+ *    the task's base commit is on its repository's `main`; then rewrites the halt file,
+ *    registers a fresh task token with the model proxy, and starts the task's gateway;
+ * 4. fills the task's empty workspace with its branch at the base commit, from a sandbox
+ *    fed a bundle of the base, since the control plane never runs git in a workspace
+ *    (§5); then starts the session's sandbox, where omp runs in RPC mode (§1, §2);
+ * 5. once omp is up, checks the halt once more, so a halt raised while the sandbox was
+ *    starting, which its kill may have missed, still stops it; then gives the agent its
+ *    `submit_work` tool (§5);
+ * 6. records `sandbox.started` and `sandbox.stopped`, with the wall time sandbox spend is
  *    computed from (L-0027 §6), and kills the task at its deadline, retrying until it is
  *    gone.
  *
@@ -43,15 +56,24 @@ export interface ControlPlane {
 	readonly images: Readonly<Record<ImageName, string>>;
 	/** The latest rescan report, read before each task; undefined when there is none. */
 	readonly rescanReport: () => Promise<ScanSummary | undefined>;
+	/** The control plane's clone of a repository, which it fetches from the repository's fixed remote. */
+	readonly clone: (repo: string) => Promise<ControlClone>;
+	/** Where checked submissions are pushed and proposed. */
+	readonly publisher: Publisher;
+	/** The pinned secret and personal-data scanner. */
+	readonly scanner: Scanner;
 }
 
 export interface TaskSpec {
 	readonly taskId: string;
 	readonly laneId: string;
 	readonly repo: string;
-	/** The task's workspace on the host: the only host path the sandbox mounts. */
+	/** The task's kind (L-0009): its network profile, and the paths it may change. */
+	readonly kind: TaskKind;
+	/** The commit on the repository's `main` the task starts from. */
+	readonly base: string;
+	/** The task's workspace on the host: an empty directory, and the only host path the sandbox mounts. */
 	readonly workspace: string;
-	readonly profile: GatewayProfile;
 	/** A model in the price policy, which the model proxy enforces. */
 	readonly model: string;
 	readonly budget: Amount;
@@ -98,12 +120,17 @@ const KILL_RETRY_MS = 5_000;
 /** A timer can't wait longer than this (about 24.8 days); a longer deadline is refused. */
 const MAX_DEADLINE_MS = 2 ** 31 - 1;
 const STDERR_TAIL_CHARS = 4096;
+/** How long filling a workspace may take, at most. */
+const PROVISION_TIMEOUT_MS = 10 * 60_000;
+const SHA = /^[0-9a-f]{40}$/;
 
 export async function launchTask(plane: ControlPlane, spec: TaskSpec): Promise<Session> {
 	validateTask(spec);
 	if (!MODEL.test(spec.model)) throw new LaunchError(`not a model id: ${JSON.stringify(spec.model)}`);
 	if (spec.deadline.getTime() <= Date.now()) throw new LaunchError("the task's deadline has passed");
 	if (spec.deadline.getTime() - Date.now() > MAX_DEADLINE_MS) throw new LaunchError("a task's deadline must be within 24 days");
+	if (!SHA.test(spec.base)) throw new LaunchError(`not a commit: ${JSON.stringify(spec.base)}`);
+	if (!isEmptyDirectory(spec.workspace)) throw new LaunchError("the task's workspace must be an empty directory");
 	const target = { lane: spec.laneId, repo: spec.repo };
 	const record = (type: string, payload: JsonValue): void => {
 		plane.log.append({ type, actor: "control-plane", task: spec.taskId, lane: spec.laneId, payload });
@@ -129,6 +156,9 @@ export async function launchTask(plane: ControlPlane, spec: TaskSpec): Promise<S
 	const halted = await writeHaltFile({ log: plane.log, approvers: plane.approvers, haltDir: plane.haltDir });
 	if (halted.some(scope => scopeCovers(scope, target))) throw refuse("halted", {}, haltMessage);
 	if (spec.deadline.getTime() <= Date.now()) throw refuse("deadline", {}, "the task's deadline passed while it was being launched");
+	const clone = await plane.clone(spec.repo);
+	const main = await clone.fetchBranch("main", "refs/sf/main");
+	if (main === undefined || !(await clone.isAncestor(spec.base, main).catch(() => false))) throw new LaunchError(`${spec.base} is not on ${spec.repo}'s main`);
 
 	const token = randomToken();
 	plane.proxy.registerTask({ token, task: spec.taskId, lane: spec.laneId, repo: spec.repo, budget: spec.budget });
@@ -139,10 +169,11 @@ export async function launchTask(plane: ControlPlane, spec: TaskSpec): Promise<S
 			taskId: spec.taskId,
 			laneId: spec.laneId,
 			repo: spec.repo,
-			profile: spec.profile,
+			profile: spec.kind.network,
 			haltDir: plane.haltDir,
 			model: { proxy: plane.proxyUrl, token },
 		});
+		await provisionWorkspace(plane, spec, clone, network.name);
 		proc = startSandbox(plane.images.sandbox, {
 			taskId: spec.taskId,
 			laneId: spec.laneId,
@@ -208,12 +239,65 @@ export async function launchTask(plane: ControlPlane, spec: TaskSpec): Promise<S
 		await stop("halted");
 		throw refuse("halted", {}, haltMessage);
 	}
+	try {
+		const task = { taskId: spec.taskId, laneId: spec.laneId, repo: spec.repo, base: spec.base, kind: spec.kind };
+		await rpc.setHostTools([submitWorkTool({ log: plane.log, approvers: plane.approvers, task, clone, publisher: plane.publisher, scanner: plane.scanner })]);
+	} catch (error) {
+		await stop("stopped");
+		throw new LaunchError(`omp did not take the host tools: ${error instanceof Error ? error.message : String(error)}`);
+	}
 	return { rpc, prompt: message => rpc.prompt(message), stop: () => stop("stopped"), ended };
+}
+
+/**
+ * Fills the task's empty workspace with its branch at the base commit. A sandbox does it,
+ * under the same limits as the session's, from a bundle of the base it reads on stdin;
+ * the control plane runs no git in the workspace (decision 0002 §5).
+ */
+async function provisionWorkspace(plane: ControlPlane, spec: TaskSpec, clone: ControlClone, network: string): Promise<void> {
+	const branch = taskBranch(spec.taskId);
+	const dir = await mkdtemp(join(tmpdir(), "sf-base-"));
+	try {
+		const bundle = join(dir, "base.bundle");
+		await clone.run(["update-ref", `refs/heads/${branch}`, spec.base]);
+		await clone.bundle(`refs/heads/${branch}`, bundle);
+		await clone.run(["update-ref", "-d", `refs/heads/${branch}`]);
+		const proc = startSandbox(plane.images.sandbox, {
+			taskId: spec.taskId,
+			laneId: spec.laneId,
+			repo: spec.repo,
+			network,
+			workspace: spec.workspace,
+			command: ["sh", "-c", `cat > /tmp/base.bundle && git clone --quiet --branch '${branch}' /tmp/base.bundle /workspace && git -C /workspace remote remove origin`],
+		});
+		const stderr = new Response(proc.stderr).text();
+		void new Response(proc.stdout).text();
+		proc.stdin.write(await Bun.file(bundle).bytes());
+		await proc.stdin.end();
+		const timeout = Math.min(PROVISION_TIMEOUT_MS, Math.max(0, spec.deadline.getTime() - Date.now()));
+		const code = await withTimeout(proc.exited, timeout, "filling the workspace took too long").catch(async (error: unknown) => {
+			await killUntilExited(spec.taskId, proc.exited, () => {});
+			throw error;
+		});
+		if (code !== 0) throw new LaunchError(`could not fill the workspace: ${(await stderr).trim().slice(-STDERR_TAIL_CHARS)}`);
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+		// The filling sandbox ran with --rm under the session's name; make sure the name is free.
+		await Bun.spawn(["docker", "rm", "--force", `sf-sandbox-${spec.taskId}`], { stdout: "ignore", stderr: "ignore", env: dockerClientEnv() }).exited;
+	}
 }
 
 /** A fresh task token: 32 random bytes, base64url. */
 function randomToken(): string {
 	return Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64url");
+}
+
+function isEmptyDirectory(path: string): boolean {
+	try {
+		return readdirSync(path).length === 0;
+	} catch {
+		return false;
+	}
 }
 
 async function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
