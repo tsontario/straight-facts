@@ -108,6 +108,8 @@ interface Options {
 	readonly duringScan?: () => void;
 	/** Runs just after the push. */
 	readonly afterPush?: () => void;
+	/** Runs when the sandbox is asked for its work. */
+	readonly onExport?: () => void;
 }
 
 /** Submits the work repository's commits. */
@@ -127,6 +129,7 @@ async function submit(kind: TaskKind, options: Options = {}) {
 	};
 	// The sandbox's side, played by the work repository: its commits since the base, as a bundle.
 	const exportBundle = async (file: string): Promise<ExportResult> => {
+		options.onExport?.();
 		const result = Bun.spawnSync(["git", "-C", work, "bundle", "create", "--quiet", file, `${base}..HEAD`]);
 		if (options.movesOn) commit({ "src/meanwhile.ts": "1\n" }, "meanwhile");
 		if (result.exitCode === 0) return "ok";
@@ -347,11 +350,12 @@ const halt = (): void => {
 	log.append({ type: "halt.raised", actor: "@approver", payload: { scope: "lane:lane-0001", reason: "test" } });
 };
 
-test("a halt stops a submission before it starts", async () => {
+test("a halt stops a submission before it asks the sandbox for anything", async () => {
 	commit({ "a.ts": "1\n" });
 	halt();
-	expect(await submit(kindOf(KINDS, "feature"))).toMatchObject({ ok: false, code: "halted" });
-	expect(pushed).toEqual([]);
+	let exported = false;
+	expect(await submit(kindOf(KINDS, "feature"), { onExport: () => (exported = true) })).toMatchObject({ ok: false, code: "halted" });
+	expect([exported, pushed]).toEqual([false, []]);
 });
 
 test("a halt raised while a submission is checked stops it before the push", async () => {
