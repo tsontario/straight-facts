@@ -1,0 +1,341 @@
+import type { JsonValue } from "../event-log/canonical-json";
+import type { EventLog } from "../event-log/event-log";
+import { outsideReferences } from "../changes/checks";
+import type { Scanner } from "../changes/scan";
+import { HaltState, liftHalt, type HaltOptions } from "../halt/halt";
+import { isRecord } from "../util/guards";
+import type { IssueApi } from "./issues";
+import { parseReply, unexpired } from "./replies";
+import { actionJson, describeAction, equivalenceKey, parseAction, type ApprovalRequest, type ReservedAction } from "./requests";
+
+/**
+ * The approvals channel (decision 0002 §5). Requests, halts and other interruptions go to
+ * issues in a private repository; approvers reply there; the decisions are recorded in the
+ * event log, and every state here is replayed from it.
+ *
+ * - A request is decided only by a comment from a person on the roster (L-0004), as GitHub
+ *   reports its author. `/approve until <date>` approves exactly the issue's action.
+ * - A refusal binds (L-0006 §4): a later request for the same kind of action for the same
+ *   task cites it, and only the approver who refused can approve it, which withdraws the
+ *   refusal; or that approver replies `/withdraw` on the refused issue.
+ * - A halt in force gets an issue of its own; `/lift` there lifts it (L-0005 §6).
+ * - Pending interruptions are delivered once each (L-0032).
+ *
+ * Talking to approvers goes on during a halt: it is how a halt is reported and lifted
+ * (decision 0002 §4). Carrying out an approved action does not; see `executor.ts`.
+ */
+
+/** The line in a request issue that says, exactly, what is approved. The executor checks it. */
+export const ACTION_MARKER = "sf-action:";
+const MAX_OPEN_REQUESTS = 5;
+const TITLE_LIMIT = 200;
+
+export interface RequestRecord {
+	readonly request: string;
+	readonly issue: number;
+	readonly task: string;
+	readonly lane: string;
+	readonly key: string;
+	readonly action: ReservedAction;
+	/** Requests refused earlier for the same thing, which this one cites. */
+	readonly cites: readonly string[];
+	/** The latest decision: the approver, the comment and, for an approval, its last day. */
+	decision?: { readonly kind: "granted"; readonly approver: string; readonly comment: number; readonly until: string } | { readonly kind: "refused"; readonly approver: string; readonly comment: number };
+	withdrawn: boolean;
+	outcome?: "taken" | "failed";
+	closed: boolean;
+}
+
+export interface ChannelState {
+	readonly requests: ReadonlyMap<string, RequestRecord>;
+	readonly byIssue: ReadonlyMap<number, RequestRecord>;
+	/** Halt issues, by issue: the scope and the halt event they report. */
+	readonly haltIssues: ReadonlyMap<number, { readonly scope: string; readonly raised: number; closed: boolean }>;
+	/** The `halt.raised` events already reported. */
+	readonly reportedHalts: ReadonlySet<number>;
+	/** The `interruption.pending` events already delivered. */
+	readonly delivered: ReadonlySet<number>;
+	/** Comments already acted on. */
+	readonly handled: ReadonlySet<number>;
+}
+
+/** Replays the channel's state from the log. Decisions count only under an approver's name. */
+export function channelState(log: EventLog, approvers: ReadonlySet<string>): ChannelState {
+	const requests = new Map<string, RequestRecord>();
+	const byIssue = new Map<number, RequestRecord>();
+	const haltIssues = new Map<number, { scope: string; raised: number; closed: boolean }>();
+	const reportedHalts = new Set<number>();
+	const delivered = new Set<number>();
+	const handled = new Set<number>();
+	for (const event of log.read()) {
+		const payload = event.payload;
+		if (!isRecord(payload)) continue;
+		const record = typeof payload.request === "string" ? requests.get(payload.request) : undefined;
+		const comment = typeof payload.comment === "number" ? payload.comment : undefined;
+		if (event.type === "approval.requested" && event.actor === "control-plane" && typeof payload.request === "string" && typeof payload.issue === "number" && event.task && event.lane) {
+			let action: ReservedAction;
+			try {
+				action = parseAction(payload.action);
+			} catch {
+				continue;
+			}
+			const cites = Array.isArray(payload.cites) ? payload.cites.filter(cite => typeof cite === "string") : [];
+			const created: RequestRecord = { request: payload.request, issue: payload.issue, task: event.task, lane: event.lane, key: equivalenceKey(event.task, action), action, cites, withdrawn: false, closed: false };
+			requests.set(created.request, created);
+			byIssue.set(created.issue, created);
+		} else if (approvers.has(event.actor) && record && comment !== undefined) {
+			handled.add(comment);
+			if (event.type === "approval.granted" && typeof payload.until === "string") record.decision = { kind: "granted", approver: event.actor, comment, until: payload.until };
+			else if (event.type === "approval.refused") record.decision = { kind: "refused", approver: event.actor, comment };
+			else if (event.type === "approval.withdrawn") record.withdrawn = true;
+		} else if (event.actor === "control-plane" && record && (event.type === "reserved.taken" || event.type === "reserved.failed")) {
+			record.outcome = event.type === "reserved.taken" ? "taken" : "failed";
+		} else if (event.actor === "control-plane" && event.type === "approvals.closed" && typeof payload.issue === "number") {
+			const closed = byIssue.get(payload.issue) ?? haltIssues.get(payload.issue);
+			if (closed) closed.closed = true;
+		} else if (event.actor === "control-plane" && event.type === "halt.reported" && typeof payload.issue === "number" && typeof payload.scope === "string" && typeof payload.raised === "number") {
+			haltIssues.set(payload.issue, { scope: payload.scope, raised: payload.raised, closed: false });
+			reportedHalts.add(payload.raised);
+		} else if (event.actor === "control-plane" && event.type === "interruption.delivered" && typeof payload.interruption === "number") {
+			delivered.add(payload.interruption);
+		} else if (event.type === "halt.lifted" && approvers.has(event.actor) && comment !== undefined) {
+			handled.add(comment);
+		}
+	}
+	return { requests, byIssue, haltIssues, reportedHalts, delivered, handled };
+}
+
+/** The refusals still standing for `key`: refused, and not withdrawn. */
+export function standingRefusals(state: ChannelState, key: string): RequestRecord[] {
+	return [...state.requests.values()].filter(record => record.key === key && record.decision?.kind === "refused" && !record.withdrawn);
+}
+
+export interface RequestContext {
+	readonly log: EventLog;
+	readonly approvers: ReadonlySet<string>;
+	readonly issues: IssueApi;
+	readonly scanner: Scanner;
+	readonly task: { readonly taskId: string; readonly laneId: string; readonly repo: string };
+}
+
+export type RequestOutcome =
+	| { readonly ok: true; readonly request: string; readonly issue: number; readonly cites: readonly number[] }
+	| { readonly ok: false; readonly code: "halted" | "too_many" | "secret" | "references"; readonly detail: string };
+
+/**
+ * Asks the approvers for `request`'s action. The agent's text goes to the private issue
+ * only; the log records the action, the issue and any refusals the request cites.
+ */
+export async function requestApproval(context: RequestContext, request: ApprovalRequest): Promise<RequestOutcome> {
+	const { log, approvers, task } = context;
+	const refuse = (code: "halted" | "too_many" | "secret" | "references", detail: string): RequestOutcome => {
+		log.append({ type: "approval.request_refused", actor: "control-plane", task: task.taskId, lane: task.laneId, payload: { code } });
+		return { ok: false, code, detail };
+	};
+	if (new HaltState(log, approvers).refresh().covers({ lane: task.laneId, repo: task.repo })) return refuse("halted", "a halt covers this task");
+	const state = channelState(log, approvers);
+	const open = [...state.requests.values()].filter(record => record.task === task.taskId && !record.closed && record.outcome === undefined);
+	if (open.length >= MAX_OPEN_REQUESTS) return refuse("too_many", `a task may have at most ${MAX_OPEN_REQUESTS} approval requests open at once`);
+	const text = [request.decision, ...request.options, request.recommendation, request.evidence].join("\n");
+	const mentioned = outsideReferences(text, task.repo);
+	if (mentioned.length > 0) return refuse("references", `a request may not mention people or reference other repositories: ${mentioned.join(", ")}`);
+	if (!(await context.scanner.text(text))) return refuse("secret", "the scanner found a secret or personal data in the request");
+
+	const id = crypto.randomUUID();
+	const cited = standingRefusals(state, equivalenceKey(task.taskId, request.action));
+	const issue = await context.issues.open(requestTitle(task.taskId, request.action), requestBody(id, task, request, cited));
+	log.append({
+		type: "approval.requested",
+		actor: "control-plane",
+		task: task.taskId,
+		lane: task.laneId,
+		payload: { request: id, issue, action: actionJson(request.action), cites: cited.map(record => record.request) },
+	});
+	return { ok: true, request: id, issue, cites: cited.map(record => record.issue) };
+}
+
+/** The line a request's issue carries for its action, which the executor checks before acting. */
+export function actionLine(request: string, action: ReservedAction): string {
+	return `${ACTION_MARKER} ${request} ${JSON.stringify(actionJson(action))}`;
+}
+
+function requestTitle(task: string, action: ReservedAction): string {
+	const title = `Approval needed: ${describeAction(action)} (task ${task})`;
+	return title.length > TITLE_LIMIT ? `${title.slice(0, TITLE_LIMIT - 1)}…` : title;
+}
+
+function requestBody(id: string, task: RequestContext["task"], request: ApprovalRequest, cited: readonly RequestRecord[]): string {
+	const quote = (text: string): string => text.split("\n").map(line => `> ${line}`).join("\n");
+	return [
+		`Task \`${task.taskId}\` in \`${task.laneId}\` asks to **${describeAction(request.action)}**.`,
+		"",
+		...(cited.length > 0
+			? [`**Refused before:** ${cited.map(record => `#${record.issue}`).join(", ")}. Only the approver who refused can approve this, which withdraws that refusal.`, ""]
+			: []),
+		"Reply with `/approve until YYYY-MM-DD` to approve exactly this action until the end of that day (UTC), or `/refuse`.",
+		"",
+		"The rest is written by the agent:",
+		"",
+		"**Decision**",
+		quote(request.decision),
+		"",
+		"**Options**",
+		...request.options.map((option, index) => `${index + 1}. ${option.replaceAll("\n", " ")}`),
+		"",
+		"**Recommendation**",
+		quote(request.recommendation),
+		"",
+		"**Evidence**",
+		quote(request.evidence),
+		"",
+		"---",
+		`\`${actionLine(id, request.action)}\``,
+	].join("\n");
+}
+
+export interface ChannelContext {
+	readonly log: EventLog;
+	readonly approvers: ReadonlySet<string>;
+	readonly issues: IssueApi;
+	readonly halt: HaltOptions;
+	readonly now?: () => Date;
+}
+
+/** One pass over the channel: deliver what's pending, then read and act on approvers' replies. */
+export async function syncChannel(context: ChannelContext): Promise<void> {
+	const { log, approvers, issues } = context;
+	const now = context.now?.() ?? new Date();
+	await deliverInterruptions(context);
+	await reportHalts(context);
+	const state = channelState(log, approvers);
+	const closeIssue = async (issue: number): Promise<void> => {
+		await issues.close(issue);
+		log.append({ type: "approvals.closed", actor: "control-plane", payload: { issue } });
+	};
+
+	for (const record of state.requests.values()) {
+		if (record.closed) continue;
+		if (record.outcome !== undefined) {
+			await issues.reply(record.issue, record.outcome === "taken" ? "Carried out." : "Not carried out: the approval expired, or the action failed. The task can ask again.");
+			await closeIssue(record.issue);
+			continue;
+		}
+		if (record.decision?.kind === "granted" && !unexpired(record.decision.until, now)) {
+			// Granted, but its session never carried it out in time: it lapses.
+			log.append({ type: "reserved.failed", actor: "control-plane", task: record.task, lane: record.lane, payload: { request: record.request, code: "expired" } });
+			continue;
+		}
+		for (const comment of await issues.comments(record.issue)) {
+			const approver = rosterHandle(approvers, comment.author);
+			if (!comment.byUser || approver === undefined || state.handled.has(comment.id)) continue;
+			const reply = parseReply(comment.body, now);
+			const decided = record.decision;
+			if (reply?.command === "approve" && decided === undefined) {
+				const blocking = record.cites.map(cite => state.requests.get(cite)).filter(cited => cited !== undefined && cited.decision?.kind === "refused" && !cited.withdrawn);
+				const others = blocking.filter(cited => cited?.decision?.approver !== approver);
+				if (others.length > 0) {
+					await issues.reply(record.issue, `Not approved: ${others.map(cited => `${cited?.decision?.approver}'s refusal on #${cited?.issue}`).join(", ")} still stands. Only they can withdraw it.`);
+					continue;
+				}
+				for (const cited of blocking) log.append({ type: "approval.withdrawn", actor: approver, task: record.task, lane: record.lane, payload: { request: cited?.request ?? "", comment: comment.id } });
+				log.append({ type: "approval.granted", actor: approver, task: record.task, lane: record.lane, payload: { request: record.request, comment: comment.id, until: reply.until } });
+				await issues.reply(record.issue, `Approved by ${approver} until ${reply.until}. The control plane carries it out while the task's session runs.`);
+				record.decision = { kind: "granted", approver, comment: comment.id, until: reply.until };
+			} else if (reply?.command === "refuse" && decided?.kind !== "refused") {
+				log.append({ type: "approval.refused", actor: approver, task: record.task, lane: record.lane, payload: { request: record.request, comment: comment.id } });
+				await issues.reply(record.issue, `Refused by ${approver}. The refusal binds until ${approver} withdraws it with \`/withdraw\` here.`);
+				record.decision = { kind: "refused", approver, comment: comment.id };
+			} else if (reply?.command === "withdraw" && decided?.kind === "refused" && decided.approver === approver && !record.withdrawn) {
+				log.append({ type: "approval.withdrawn", actor: approver, task: record.task, lane: record.lane, payload: { request: record.request, comment: comment.id } });
+				await issues.reply(record.issue, `Refusal withdrawn by ${approver}. The task may ask again.`);
+				record.withdrawn = true;
+				await closeIssue(record.issue);
+			}
+		}
+	}
+
+	const active = new HaltState(log, approvers).refresh().scopes;
+	for (const [issue, halt] of state.haltIssues) {
+		if (halt.closed) continue;
+		if (!active.includes(halt.scope)) {
+			await issues.reply(issue, "The halt is no longer in force.");
+			await closeIssue(issue);
+			continue;
+		}
+		for (const comment of await issues.comments(issue)) {
+			const approver = rosterHandle(approvers, comment.author);
+			if (!comment.byUser || approver === undefined || state.handled.has(comment.id) || parseReply(comment.body, now)?.command !== "lift") continue;
+			await liftHalt(context.halt, halt.scope, approver, comment.id);
+			await issues.reply(issue, `Lifted by ${approver}.`);
+			await closeIssue(issue);
+			break;
+		}
+	}
+}
+
+/** The roster's own handle for a GitHub author, whose login's case may differ; undefined if not an approver. */
+export function rosterHandle(approvers: ReadonlySet<string>, author: string): string | undefined {
+	return [...approvers].find(handle => handle.toLowerCase() === author.toLowerCase());
+}
+
+async function deliverInterruptions(context: ChannelContext): Promise<void> {
+	const { log, issues } = context;
+	const delivered = channelState(log, context.approvers).delivered;
+	for (const event of log.read()) {
+		if (event.type !== "interruption.pending" || event.actor !== "control-plane" || delivered.has(event.seq) || !isRecord(event.payload)) continue;
+		const issue = await issues.open(interruptionTitle(event.payload), interruptionBody(event.payload));
+		log.append({ type: "interruption.delivered", actor: "control-plane", payload: { interruption: event.seq, issue } });
+	}
+}
+
+async function reportHalts(context: ChannelContext): Promise<void> {
+	const { log, approvers, issues } = context;
+	const reported = channelState(log, approvers).reportedHalts;
+	const active = new HaltState(log, approvers).refresh().scopes;
+	// The newest raise of each scope still in force.
+	const raises = new Map<string, { seq: number; actor: string; reason: string }>();
+	for (const event of log.read()) {
+		if (event.type !== "halt.raised" || !isRecord(event.payload) || typeof event.payload.scope !== "string") continue;
+		raises.set(event.payload.scope, { seq: event.seq, actor: event.actor, reason: typeof event.payload.reason === "string" ? event.payload.reason : "" });
+	}
+	for (const scope of active) {
+		const raise = raises.get(scope);
+		if (!raise || reported.has(raise.seq)) continue;
+		const body = [
+			`A halt is in force on \`${scope}\`, raised by ${raise.actor}.`,
+			"",
+			raise.reason ? `> ${raise.reason.split("\n").join("\n> ")}` : "No reason was given.",
+			"",
+			"Reply `/lift` to lift it. Only an approver can (L-0005 §6).",
+		].join("\n");
+		const issue = await issues.open(`Halt in force: ${scope}`, body);
+		log.append({ type: "halt.reported", actor: "control-plane", payload: { scope, raised: raise.seq, issue } });
+	}
+}
+
+function interruptionTitle(payload: Readonly<Record<string, JsonValue>>): string {
+	const category = typeof payload.category === "string" ? payload.category : "interruption";
+	const decision = typeof payload.decision === "string" ? payload.decision : "";
+	const title = `${category.replaceAll("_", " ")}: ${decision}`;
+	return title.length > TITLE_LIMIT ? `${title.slice(0, TITLE_LIMIT - 1)}…` : title;
+}
+
+function interruptionBody(payload: Readonly<Record<string, JsonValue>>): string {
+	const text = (value: JsonValue | undefined): string => (typeof value === "string" ? value : JSON.stringify(value ?? null, null, 2));
+	const options = Array.isArray(payload.options) ? payload.options.map((option, index) => `${index + 1}. ${text(option)}`) : [text(payload.options)];
+	return [
+		"**Decision**",
+		text(payload.decision),
+		"",
+		"**Options**",
+		...options,
+		"",
+		"**Recommendation**",
+		text(payload.recommendation),
+		"",
+		"**Evidence**",
+		"```json",
+		JSON.stringify(payload.evidence ?? null, null, 2),
+		"```",
+	].join("\n");
+}

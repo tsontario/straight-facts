@@ -2,6 +2,9 @@ import { readdirSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { ApprovalExecutor } from "../approvals/executor";
+import type { IssueApi } from "../approvals/issues";
+import { requestApprovalTool } from "../approvals/tool";
 import type { ControlClone } from "../changes/clone";
 import type { Publisher } from "../changes/publish";
 import type { Scanner } from "../changes/scan";
@@ -49,7 +52,7 @@ export interface ControlPlane {
 	readonly log: EventLog;
 	readonly approvers: ReadonlySet<string>;
 	readonly haltDir: string;
-	readonly proxy: Pick<ModelProxy, "registerTask" | "unregisterTask">;
+	readonly proxy: Pick<ModelProxy, "registerTask" | "unregisterTask" | "raiseTaskBudget">;
 	/** The model proxy as a task's gateway reaches it: `http://host:port`. */
 	readonly proxyUrl: string;
 	/** The image references every task runs; in production, the pinned digests. */
@@ -62,6 +65,8 @@ export interface ControlPlane {
 	readonly publisher: Publisher;
 	/** The pinned secret and personal-data scanner. */
 	readonly scanner: Scanner;
+	/** The approvals channel's issues (decision 0002 §5), where requests go and approvals come from. */
+	readonly approvals: IssueApi;
 }
 
 export interface TaskSpec {
@@ -90,6 +95,8 @@ export interface Session {
 	prompt(message: string): Promise<PromptOutcome>;
 	/** Ends the session, and with it the task's sandbox, gateway and networks. */
 	stop(): Promise<StopReason>;
+	/** Carries out what approvers have approved for this task since the last check; it also runs on a timer. */
+	checkApprovals(): Promise<void>;
 	/** Settles once the sandbox has exited and the task is cleaned up, with why it ended. */
 	readonly ended: Promise<StopReason>;
 }
@@ -123,6 +130,9 @@ const STDERR_TAIL_CHARS = 4096;
 /** How long filling a workspace may take, at most. */
 const PROVISION_TIMEOUT_MS = 10 * 60_000;
 const SHA = /^[0-9a-f]{40}$/;
+/** How often a session checks for approved reserved actions. */
+const APPROVAL_POLL_MS = 15_000;
+const NANO_PER_USD = 1_000_000_000;
 
 export async function launchTask(plane: ControlPlane, spec: TaskSpec): Promise<Session> {
 	validateTask(spec);
@@ -201,10 +211,12 @@ export async function launchTask(plane: ControlPlane, spec: TaskSpec): Promise<S
 		void killUntilExited(spec.taskId, sandbox.exited, () => record("sandbox.kill_failed", { reason: why }));
 	};
 	const deadline = setTimeout(() => kill("deadline"), Math.max(0, spec.deadline.getTime() - Date.now()));
+	let approvalPolls: ReturnType<typeof setInterval> | undefined;
 	const ended = sandbox.exited.then(async code => {
 		exited = true;
 		const why = reason;
 		clearTimeout(deadline);
+		clearInterval(approvalPolls);
 		plane.proxy.unregisterTask(token);
 		await taskNetwork.stop();
 		record("sandbox.stopped", { reason: why, exit_code: code, wall_ms: Math.round(performance.now() - started) });
@@ -239,14 +251,33 @@ export async function launchTask(plane: ControlPlane, spec: TaskSpec): Promise<S
 		await stop("halted");
 		throw refuse("halted", {}, haltMessage);
 	}
+	const task = { taskId: spec.taskId, laneId: spec.laneId, repo: spec.repo, base: spec.base, kind: spec.kind };
 	try {
-		const task = { taskId: spec.taskId, laneId: spec.laneId, repo: spec.repo, base: spec.base, kind: spec.kind };
-		await rpc.setHostTools([submitWorkTool({ log: plane.log, approvers: plane.approvers, task, clone, publisher: plane.publisher, scanner: plane.scanner })]);
+		await rpc.setHostTools([
+			submitWorkTool({ log: plane.log, approvers: plane.approvers, task, clone, publisher: plane.publisher, scanner: plane.scanner }),
+			requestApprovalTool({ log: plane.log, approvers: plane.approvers, issues: plane.approvals, scanner: plane.scanner, task }),
+		]);
 	} catch (error) {
 		await stop("stopped");
 		throw new LaunchError(`omp did not take the host tools: ${error instanceof Error ? error.message : String(error)}`);
 	}
-	return { rpc, prompt: message => rpc.prompt(message), stop: () => stop("stopped"), ended };
+	// Approved reserved actions are carried out here, where the task's budget and gateway are.
+	const executor = new ApprovalExecutor({
+		log: plane.log,
+		approvers: plane.approvers,
+		issues: plane.approvals,
+		task,
+		apply: async action => {
+			if (action.kind === "budget_raise") plane.proxy.raiseTaskBudget(spec.taskId, { nanoUsd: Math.round(action.moneyUsd * NANO_PER_USD), tokens: action.tokens });
+			else await taskNetwork.widen({ hosts: action.hosts, methods: action.methods, readOnly: action.readOnly });
+		},
+		notify: async message => {
+			await rpc.command("follow_up", { message });
+		},
+	});
+	// A failed poll, say GitHub being unreachable, is retried at the next one.
+	if (!exited) approvalPolls = setInterval(() => void executor.poll().catch(() => {}), APPROVAL_POLL_MS);
+	return { rpc, prompt: message => rpc.prompt(message), stop: () => stop("stopped"), checkApprovals: () => executor.poll(), ended };
 }
 
 /**
