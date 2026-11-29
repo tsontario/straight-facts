@@ -238,15 +238,7 @@ export async function submitWork(context: SubmitContext, submission: Submission)
 		// did; a root commit, from merging an unrelated history, has none, and shows all of them anew.
 		const finalChanges = head === incoming ? changes : [...changes, { sha: head, parent: incoming }];
 		const shown = new Set<string>();
-		for (const { sha, parent } of finalChanges) {
-			const listing = parent ? ["diff", "--name-only", "-z", "--no-renames", parent, sha] : ["ls-tree", "-r", "--name-only", "-z", sha];
-			for (const path of (await clone.run(listing, { maxBytes: MAX_LISTING_BYTES })).split("\0").filter(isMarkdownPath)) {
-				const after = await clone.show(sha, path);
-				if (after === undefined) continue;
-				const before = new Set(outsideImages((parent && (await clone.show(parent, path))) || ""));
-				for (const address of outsideImages(after)) if (!before.has(address)) shown.add(`${path}: ${address}`);
-			}
-		}
+		for (const { sha, parent } of finalChanges) for (const found of await newOutsideImages(clone, sha, parent)) shown.add(found);
 		if (shown.size > 0) return refuse("media", `Markdown files may not show images or other media from outside the repository, which GitHub would fetch: ${[...shown].join(", ")}`);
 
 		// git leaves out binary files and merges' changes unless asked; the scanner reads the
@@ -317,6 +309,22 @@ export function forbiddenPaths(kind: TaskKind, paths: readonly string[], isProte
 	if (workflows.length > 0) return { code: "workflows", paths: workflows };
 	const outside = paths.filter(path => !writesAllowed(kind, [path], isProtected));
 	return outside.length > 0 ? { code: "writes", paths: outside } : undefined;
+}
+
+/**
+ * The outside images, as `path: address`, that the Markdown files `commit` changes show and
+ * `parent` didn't; with no parent, a root commit's, all of them.
+ */
+export async function newOutsideImages(clone: ControlClone, commit: string, parent: string | undefined): Promise<string[]> {
+	const listing = parent ? ["diff", "--name-only", "-z", "--no-renames", parent, commit] : ["ls-tree", "-r", "--name-only", "-z", commit];
+	const shown: string[] = [];
+	for (const path of (await clone.run(listing, { maxBytes: MAX_LISTING_BYTES })).split("\0").filter(isMarkdownPath)) {
+		const after = await clone.show(commit, path);
+		if (after === undefined) continue;
+		const before = new Set(outsideImages((parent && (await clone.show(parent, path))) || ""));
+		for (const address of outsideImages(after)) if (!before.has(address)) shown.push(`${path}: ${address}`);
+	}
+	return shown;
 }
 
 /** The objects `revisions` reach, and the largest and total size of them, inflated. */

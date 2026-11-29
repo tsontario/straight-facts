@@ -10,7 +10,7 @@ import { isRecord } from "../util/guards";
 import type { ControlClone } from "./clone";
 import { GitError } from "./git";
 import type { Publisher } from "./publish";
-import { forbiddenPaths, handBack, protectedCoreAt, taskBranch, type HandBackResult, type SubmitContext, type SubmitTask } from "./submit";
+import { forbiddenPaths, handBack, newOutsideImages, protectedCoreAt, taskBranch, type HandBackResult, type SubmitContext, type SubmitTask } from "./submit";
 
 /**
  * A clean catch-up of a task's branch with `main`, by the control plane (decision 0003 §4).
@@ -51,17 +51,19 @@ export interface CatchUpContext {
 
 /**
  * Why a branch can't be caught up cleanly: the merge conflicts; its net change touches a
- * path the kind may not write, or a CI workflow or action; or the base's CODEOWNERS, which
- * says what the kind may write, can't be read exactly.
+ * path the kind may not write, or a CI workflow or action; the base's CODEOWNERS, which
+ * says what the kind may write, can't be read exactly; or the merge makes a Markdown file
+ * show an image from outside the repository that `main` didn't, as a clean merge of a
+ * task's reference definition with `main`'s use of it can.
  */
-export type ConflictReason = "conflict" | "writes" | "workflows" | "codeowners";
+export type ConflictReason = "conflict" | "writes" | "workflows" | "codeowners" | "media";
 
-/** `workspace`: how the merge reached the running session's sandbox, or `no_session`. */
+/** `workspace`: how the merge reached the running session's sandbox; `no_session`; or `halted`, if a halt raised after the push kept it from being handed back. */
 export type CatchUpOutcome =
 	| { readonly result: "halted" }
 	| { readonly result: "no_branch"; readonly main: string }
 	| { readonly result: "up_to_date"; readonly main: string; readonly branch: string }
-	| { readonly result: "synced"; readonly main: string; readonly commit: string; readonly workspace: "no_session" | HandBackResult }
+	| { readonly result: "synced"; readonly main: string; readonly commit: string; readonly workspace: "no_session" | "halted" | HandBackResult }
 	| { readonly result: "conflicted"; readonly main: string; readonly branch: string; readonly reason: ConflictReason };
 
 /** How much git output about the merge's net change the control plane reads. */
@@ -110,11 +112,15 @@ export async function catchUp(context: CatchUpContext): Promise<CatchUpOutcome> 
 	const paths = (await clone.run(["diff", "--name-only", "-z", "--no-renames", main, merge], { maxBytes: MAX_LISTING_BYTES })).split("\0").filter(Boolean);
 	const forbidden = forbiddenPaths(task.kind, paths, isProtected);
 	if (forbidden !== undefined) return conflicted(forbidden.code);
+	// As a submission's merge is: it may show only the outside images main already did.
+	if ((await newOutsideImages(clone, merge, main)).length > 0) return conflicted("media");
 
 	if (halted()) return { result: "halted" };
 	await context.publisher.push(clone, merge, name);
 	record("change.synced", { branch: name, commit: merge, main });
 	if (context.handBack === undefined) return { result: "synced", main, commit: merge, workspace: "no_session" };
+	// Pushed, but a halt raised since keeps the sandbox from being handed anything.
+	if (halted()) return { result: "synced", main, commit: merge, workspace: "halted" };
 	// The sandbox fast-forwards to the merge only if its HEAD is still the branch's old head.
 	const dir = await mkdtemp(join(tmpdir(), "sf-catch-up-"));
 	try {

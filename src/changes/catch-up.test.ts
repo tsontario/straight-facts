@@ -142,6 +142,8 @@ interface Options {
 	readonly session?: boolean;
 	/** Runs as the control plane commits the merge. */
 	readonly onCommit?: () => void;
+	/** Runs just after the push. */
+	readonly afterPush?: () => void;
 	readonly clone?: ControlClone;
 }
 
@@ -153,7 +155,14 @@ async function catchUpTask(options: Options = {}) {
 		return run(args, runOptions);
 	};
 	const task = { taskId: "t-1", laneId: "lane-0001", repo: "o/r", base, kind: options.kind ?? kindOf(KINDS, "feature") };
-	const context: CatchUpContext = { log, approvers: new Set(["@approver"]), task, clone, publisher, ...(options.session === false ? {} : { handBack }) };
+	const pushing: Publisher = {
+		...publisher,
+		async push(target, commit, branch) {
+			await publisher.push(target, commit, branch);
+			options.afterPush?.();
+		},
+	};
+	const context: CatchUpContext = { log, approvers: new Set(["@approver"]), task, clone, publisher: pushing, ...(options.session === false ? {} : { handBack }) };
 	return catchUp(context);
 }
 
@@ -262,6 +271,24 @@ test("a halt raised between the merge and the push stops the catch-up", async ()
 	moveMain(dir => writeFileSync(join(dir, "other.md"), "1\n"));
 	expect(await catchUpTask({ onCommit: halt })).toEqual({ result: "halted" });
 	expect([pushed, remoteBranch(), handedBack, recorded("change.synced"), recorded("change.conflicted")]).toEqual([[], head, 0, [], []]);
+});
+
+test("a halt raised after the push keeps the merge from being handed back", async () => {
+	commit({ "src/a.ts": "1\n" });
+	publish();
+	const theirs = moveMain(dir => writeFileSync(join(dir, "other.md"), "1\n"));
+	expect(await catchUpTask({ afterPush: halt })).toMatchObject({ result: "synced", main: theirs, workspace: "halted" });
+	expect(handedBack).toBe(0);
+});
+
+test("a clean merge that makes a Markdown file show an outside image main didn't is treated as conflicted", async () => {
+	// The task's README defines a reference no image uses; main then uses it. Merged, the file
+	// shows the outside image, as a submission of the same merge would be refused for.
+	const head = commit({ "README.md": "# project\n\nThe first line.\n\n[badge]: https://h.example/a\n" });
+	publish();
+	const theirs = moveMain(dir => writeFileSync(join(dir, "README.md"), "# project\n\n![badge]\n\nThe first line.\n"));
+	expect(await catchUpTask({ kind: kindOf(KINDS, "docs") })).toEqual({ result: "conflicted", main: theirs, branch: head, reason: "media" });
+	expect([pushed, remoteBranch()]).toEqual([[], head]);
 });
 
 test("a catch-up waits for a submission in progress, then merges main into what it pushed", async () => {
