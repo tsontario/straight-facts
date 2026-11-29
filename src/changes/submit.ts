@@ -210,24 +210,20 @@ export async function submitWork(context: SubmitContext, submission: Submission)
 		const referenced = commits.flatMap(commit => outsideReferences(commitMessage(commit.raw), task.repo));
 		if (referenced.length > 0) return refuse("references", `commit messages may not mention people or reference other repositories: ${referenced.join(", ")}`);
 
-		let isProtected: (path: string) => boolean = () => false;
-		const codeowners = await clone.show(task.base, ".github/CODEOWNERS");
-		if (codeowners !== undefined) {
-			try {
-				isProtected = protectedCore(codeowners);
-			} catch (error) {
-				if (error instanceof CodeownersError) return refuse("codeowners", "the base commit's CODEOWNERS can't be read exactly");
-				throw error;
-			}
+		let isProtected: (path: string) => boolean;
+		try {
+			isProtected = await protectedCoreAt(clone, task.base);
+		} catch (error) {
+			if (error instanceof CodeownersError) return refuse("codeowners", "the base commit's CODEOWNERS can't be read exactly");
+			throw error;
 		}
 		// The net change: from the newest main commit the work contains, which is what the
 		// squash will put on main once the branch is up to date.
 		const netBase = (await clone.run(["merge-base", main, incoming])).trim();
 		const paths = await changedPaths(clone, changes, netBase, incoming);
-		const workflows = paths.filter(isWorkflowPath);
-		if (workflows.length > 0) return refuse("workflows", `no task may change CI workflows or actions: ${workflows.join(", ")}`);
-		const outside = paths.filter(path => !writesAllowed(task.kind, [path], isProtected));
-		if (outside.length > 0) return refuse("writes", `a ${task.kind.name} task may not change: ${outside.join(", ")}`);
+		const forbidden = forbiddenPaths(task.kind, paths, isProtected);
+		if (forbidden?.code === "workflows") return refuse("workflows", `no task may change CI workflows or actions: ${forbidden.paths.join(", ")}`);
+		if (forbidden) return refuse("writes", `a ${task.kind.name} task may not change: ${forbidden.paths.join(", ")}`);
 
 		const changed = new Set(paths);
 		const head = await rewriteLockfiles(context, incoming, changed, dir);
@@ -300,6 +296,27 @@ export async function submitWork(context: SubmitContext, submission: Submission)
 	} finally {
 		await rm(dir, { recursive: true, force: true });
 	}
+}
+
+/**
+ * The protected core as `base`'s `.github/CODEOWNERS` describes it, or none if it has no
+ * such file. Read from the task's base, so a task can't widen it by editing that file.
+ * Throws `CodeownersError` if the file can't be read exactly.
+ */
+export async function protectedCoreAt(clone: ControlClone, base: string): Promise<(path: string) => boolean> {
+	const codeowners = await clone.show(base, ".github/CODEOWNERS");
+	return codeowners === undefined ? () => false : protectedCore(codeowners);
+}
+
+/**
+ * The paths of a change that a task of `kind` may not make: any CI workflow or action,
+ * which no task may change, else any outside the kind's `writes`; undefined if there are none.
+ */
+export function forbiddenPaths(kind: TaskKind, paths: readonly string[], isProtected: (path: string) => boolean): { readonly code: "workflows" | "writes"; readonly paths: string[] } | undefined {
+	const workflows = paths.filter(isWorkflowPath);
+	if (workflows.length > 0) return { code: "workflows", paths: workflows };
+	const outside = paths.filter(path => !writesAllowed(kind, [path], isProtected));
+	return outside.length > 0 ? { code: "writes", paths: outside } : undefined;
 }
 
 /** The objects `revisions` reach, and the largest and total size of them, inflated. */
@@ -433,7 +450,7 @@ async function rewriteLockfiles(context: SubmitContext, incoming: string, change
  * `incoming`, or the task branch's head once it has moved on. The sandbox fast-forwards to
  * it only if its HEAD is still `incoming` and `head` descends from it.
  */
-async function handBack(context: SubmitContext, incoming: string, head: string, dir: string): Promise<HandBackResult> {
+export async function handBack(context: Pick<SubmitContext, "clone" | "task" | "handBack">, incoming: string, head: string, dir: string): Promise<HandBackResult> {
 	const ref = `refs/sf/published/${context.task.taskId}`;
 	const file = join(dir, "published.bundle");
 	await context.clone.run(["update-ref", ref, head]);

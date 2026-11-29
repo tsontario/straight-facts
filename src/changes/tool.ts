@@ -73,9 +73,10 @@ echo delivered
 }
 
 /**
- * Runs a task's submissions and deliveries one at a time. Each fetches into the task's refs
- * and moves the sandbox's; once started, each runs to its end, cancelled or not: stopping a
- * submission midway could leave the branch pushed without its pull request.
+ * Runs a task's submissions, deliveries and catch-ups one at a time. Each fetches into the
+ * task's refs and moves the sandbox's or the task branch; once started, each runs to its
+ * end, cancelled or not: stopping a submission midway could leave the branch pushed
+ * without its pull request.
  */
 export type TaskQueue = <T>(work: () => Promise<T>) => Promise<T>;
 
