@@ -210,7 +210,7 @@ export async function submitWork(context: SubmitContext, submission: Submission)
 		// patches as text, each commit's and the net one from the base. Their headers name
 		// every file changed. Betterleaks' own git scan adds its rules that match on a path alone.
 		const finalRange = `${task.base}..${head}`;
-		const text = ["-U0", "--text", "--no-color", "--no-ext-diff", "--no-textconv"];
+		const text = ["-U0", "--text", "--no-renames", "--no-color", "--no-ext-diff", "--no-textconv"];
 		const patch = await clone.run(["log", "-p", ...text, "--diff-merges=first-parent", "--format=%H", finalRange], { maxBytes: MAX_PATCH_BYTES });
 		const net = await clone.run(["diff", ...text, task.base, head], { maxBytes: MAX_PATCH_BYTES });
 		if (!(await context.scanner.text(patch)) || !(await context.scanner.text(net)) || !(await context.scanner.commits(clone.dir, finalRange))) {
