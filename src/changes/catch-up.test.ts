@@ -221,6 +221,31 @@ test("a clean merge whose net change leaves the kind's writes is treated as conf
 	expect(await catchUpTask()).toMatchObject({ result: "synced", main: theirs });
 });
 
+test("judges only what the merge adds to main, so main's own changes outside the kind's writes don't count", async () => {
+	commit({ "docs/x.md": "doc\n" });
+	publish();
+	const theirs = moveMain(dir => {
+		mkdirSync(join(dir, "src"), { recursive: true });
+		writeFileSync(join(dir, "src/other.ts"), "1\n");
+	});
+	expect(await catchUpTask({ kind: kindOf(KINDS, "docs") })).toMatchObject({ result: "synced", main: theirs });
+});
+
+test("counts the path an approver's rename on the branch took away, as a submission would", async () => {
+	// main gains a file a docs task may not write; an approver merges it into the branch and
+	// renames it to one a docs task may. Measured with renames, only the new path would show.
+	const notes = Array.from({ length: 12 }, (_, line) => `Note ${line + 1} of the project.\n`).join("");
+	const first = moveMain(dir => writeFileSync(join(dir, "notes.txt"), notes));
+	commit({ "docs/x.md": "doc\n" });
+	sh(work, ["fetch", "--quiet", "origin"]);
+	sh(work, ["merge", "--quiet", "--no-edit", first], PERSON);
+	sh(work, ["mv", "notes.txt", "notes.md"]);
+	sh(work, ["commit", "--quiet", "-m", "rename the notes"], PERSON);
+	const head = publish();
+	const theirs = moveMain(dir => writeFileSync(join(dir, "other.md"), "1\n"));
+	expect(await catchUpTask({ kind: kindOf(KINDS, "docs") })).toEqual({ result: "conflicted", main: theirs, branch: head, reason: "writes" });
+});
+
 test("under a halt, a catch-up fetches, pushes and records nothing", async () => {
 	commit({ "src/a.ts": "1\n" });
 	const head = publish();
