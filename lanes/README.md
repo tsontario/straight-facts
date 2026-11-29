@@ -9,6 +9,7 @@ All lane budgets come out of the factory budget in [`factory-budget.yml`](factor
 | ID | Title | Priority | Budget (money · tokens · wall-clock) | Sponsor | Status |
 |---|---|---|---|---|---|
 | [lane-0001](0001-containment.md) | Containment | 1 | $750 · 75M · 6 weeks | @tsontario | open |
+| [lane-0002](0002-orchestration.md) | Task orchestration | 2 | $600 · 60M · 6 weeks | @tsontario | open |
 
 ## Charter format
 
