@@ -114,6 +114,8 @@ test("acts on nothing whose issue shows a different action, or wasn't opened by 
 	log.append({ type: "approval.granted", actor: "@approver", task: "t-1", lane: "lane-0001", payload: { request: "forged", comment, until: "2026-12-15" } });
 	opened.author = "@someone";
 	await executor().poll();
+	// An issue anyone but the factory opened shows nothing the executor can trust.
+	expect(applied).toEqual([]);
 	opened.author = "@straight-facts-factory[bot]";
 	await executor().poll();
 	expect(applied).toEqual([widen.action]);
