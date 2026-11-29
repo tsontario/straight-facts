@@ -48,7 +48,11 @@ Before every check, `submitWork` fetches `main` and the task's branch, `sf/<task
   Every check of 6a applies to the judged commits: size, author, headers, references and scans. Every judged commit must be the factory bot's, merges included. There is no exemption for any kind of merge: an agent can make a merge that looks clean under any identity it likes.
 - **Each judged commit's change:**
   - A commit that isn't a merge: its diff against its parent.
-  - A merge: one diff against each of its parents that is on `main` or on the task branch, or else against its first parent. Each diff is computed separately; `git log --diff-merges` can't express this.
+  - A merge: its diff against its parent on `main` if it has one. Otherwise, its diff against its parent on the task branch. Otherwise, its diff against its first parent.
+
+    That diff is what the merge adds to what was already accepted, including any conflict resolution. Example: an agent that has submitted before merges the new `main` in. Its first parent is on the task branch, and the diff against it would be everything `main` brought in. So the merge is judged against its `main` parent, which shows only the task's own changes and its resolution.
+
+    Each merge's diff is computed on its own, since `git log --diff-merges` can't pick the parent this way.
 - **The net change:** the diff from `git merge-base <main> <incoming>` to `<incoming>`.
   - Because `main` is a straight line, that merge base is the newest `main` commit the work contains. Once the branch is up to date, this diff is exactly what the squash will put on `main`.
   - Every path in it must pass the kind's `writes` and the workflow rule, and its patch is scanned.
