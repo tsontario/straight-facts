@@ -55,7 +55,7 @@ export interface ChannelState {
 	readonly reportedHalts: ReadonlySet<number>;
 	/** The `interruption.pending` events already delivered. */
 	readonly delivered: ReadonlySet<number>;
-	/** Comments already acted on. */
+	/** Comments already acted on: decisions, lifts, and approvals a standing refusal blocked. */
 	readonly handled: ReadonlySet<number>;
 }
 
@@ -98,6 +98,8 @@ export function channelState(log: EventLog, approvers: ReadonlySet<string>): Cha
 			reportedHalts.add(payload.raised);
 		} else if (event.actor === "control-plane" && event.type === "interruption.delivered" && typeof payload.interruption === "number") {
 			delivered.add(payload.interruption);
+		} else if (event.actor === "control-plane" && event.type === "approval.blocked" && comment !== undefined) {
+			handled.add(comment);
 		} else if (event.type === "halt.lifted" && approvers.has(event.actor) && comment !== undefined) {
 			handled.add(comment);
 		}
@@ -234,6 +236,8 @@ export async function syncChannel(context: ChannelContext): Promise<void> {
 				const blocking = record.cites.map(cite => state.requests.get(cite)).filter(cited => cited !== undefined && cited.decision?.kind === "refused" && !cited.withdrawn);
 				const others = blocking.filter(cited => cited?.decision?.approver !== approver);
 				if (others.length > 0) {
+					// Recorded, so the approver gets this answer once, not at every pass.
+					log.append({ type: "approval.blocked", actor: "control-plane", task: record.task, lane: record.lane, payload: { request: record.request, comment: comment.id } });
 					await issues.reply(record.issue, `Not approved: ${others.map(cited => `${cited?.decision?.approver}'s refusal on #${cited?.issue}`).join(", ")} still stands. Only they can withdraw it.`);
 					continue;
 				}

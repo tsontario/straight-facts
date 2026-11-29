@@ -134,6 +134,15 @@ test("waits out a halt, and lets an approval lapse at its date", async () => {
 	expect(told).toEqual(["The approval of your request on approvals issue #1 expired before it could be carried out."]);
 });
 
+test("carries out only its own task's approvals", async () => {
+	const other = await requestApproval({ log, approvers, issues, scanner, task: { ...task, taskId: "t-2" } }, widen);
+	if (!other.ok) throw new Error("not requested");
+	issues.add(other.issue, "@approver", "/approve until 2026-12-15");
+	await sync();
+	await executor().poll();
+	expect([applied, types(), told]).toEqual([[], [], []]);
+});
+
 test("tells the agent of a refusal once, and of an action that couldn't be carried out", async () => {
 	const outcome = await requestApproval({ log, approvers, issues, scanner, task }, widen);
 	if (!outcome.ok) throw new Error("not requested");

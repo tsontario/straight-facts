@@ -84,6 +84,7 @@ test("a refusal binds: a later request for the same thing cites it, and only the
 	issues.add(2, "@second", "/approve until 2026-12-15");
 	await sync();
 	expect(events("approval.granted")).toEqual([]);
+	await sync();
 	expect(issues.replies(2)).toEqual(["Not approved: @approver's refusal on #1 still stands. Only they can withdraw it."]);
 	issues.add(2, "@approver", "/approve until 2026-12-15");
 	await sync();
