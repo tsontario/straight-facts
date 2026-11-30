@@ -23,6 +23,7 @@ Success criteria are fixed by humans because a factory allowed to redefine "done
 ## Enforcement
 
 - **In force:** none (advisory).
+- **Built, not yet in force at runtime:** the command an approver runs a task with by hand (`src/launcher/run.ts`) refuses a task whose lane has no charter in `lanes/` with `status: open` (clause 3). Nothing yet requires that tasks start through it.
 - **Planned:**
   - The runtime refuses to schedule tasks for a lane without an approved charter.
   - Charter changes are validated against the roster ([L-0004](L-0004-approver-roster.md)).

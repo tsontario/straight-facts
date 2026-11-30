@@ -21,6 +21,7 @@ An agent that writes its own acceptance criteria after the fact will always pass
 ## Enforcement
 
 - **In force:** none (advisory).
+- **Built, not yet in force at runtime:** the command an approver runs a task with by hand (`src/launcher/run.ts`) refuses a task without acceptance criteria. It records the criteria, under the approver's handle, before the task's session starts, and refuses a task id that was recorded before, so a task's criteria can't change once work on it begins (clauses 1 and 4). Nothing yet requires that tasks start through it.
 - **Planned:**
   - The runtime refuses to start a task without recorded criteria.
   - The doer's credentials cannot write to the criteria record.
