@@ -44,8 +44,8 @@ flowchart LR
     G[Gateway<br/>one per task]
   end
   CP[Control plane] -- "stdin/stdout: omp RPC + host tools" --> S
-  S -- "model calls, CONNECT :443" --> G
-  G -- "task token injected" --> MP[Model proxy<br/>control plane]
+  S -- "model calls, tool calls (MCP runtimes only), CONNECT :443" --> G
+  G -- "task token injected: model calls, tool calls (MCP runtimes only)" --> MP[Model proxy<br/>control plane]
   MP -- "key from Keychain" --> A[(api.anthropic.com)]
   G -- "curated hosts only, public addresses only" --> X[(Internet)]
   MP --> LOG[(Event log)]
@@ -79,12 +79,19 @@ flowchart LR
 
 - **Network.** Each task gets its own Docker network, created as `--internal`, so it has no route out. The sandbox is attached to that network only.
 - **One gateway per task.** It is a control-plane image, published to `ghcr.io/tsontario/straight-facts-gateway` and pinned as §6 describes, the same as the sandbox image. It is attached to the task network and to an egress network.
-  - On the task network it listens only on its proxy port, its model route's port, and the ports of the profile's read-only endpoints.
+  - On the task network it listens only on its proxy port, its model route's port, its tool route's port for a runtime that takes its tools over MCP, and the ports of the profile's read-only endpoints.
   - It receives the task's network profile and the halt state through a read-only mount.
 - **Model route.**
   - The gateway forwards only `POST /v1/messages` to the control plane's model proxy.
   - It forwards the sandbox's own `POST /v1/messages/count_tokens` calls at most once per second per task, so one task can't exhaust the endpoint every reservation depends on.
   - It adds the task token itself. The sandbox sends only the placeholder key.
+  - Every other path and method is refused.
+- **Tool route** ([decision 0006](0006-agent-runtimes.md) §2). Built, not yet in force at runtime: a task's gateway serves it only for a runtime that takes its tools over MCP, and no runtime does yet. omp takes its tools over RPC, so an omp task's gateway has no tool route, and the endpoint serves no tools for its token.
+  - The gateway forwards only `POST /tools`, of at most 1 MiB, on its own port, to the control plane's MCP endpoint. The model proxy's server serves that endpoint, at the same path.
+  - It adds the task token itself, and forwards none of the sandbox's credentials: no `Authorization`, cookie or token header of the sandbox's.
+  - A tool call holds its connection until its tool ends, which can take minutes, so at most two are in flight per task; the gateway refuses the rest at once with `429`. A request it can't tell from a call counts as one. Other requests are answered at once and keep the usual idle timeouts. A call's slot is freed when its answer is back or the sandbox closes it. Closing it aborts the tool's signal, so a submission, delivery or approval request still waiting its turn never starts; one already started runs to its end.
+  - The endpoint finds the task by the same token check as model calls, and serves only the tools the launcher registered with that token: the session's own. A request without a registered token gets nothing, and a task's tools go when its token is unregistered at the session's end.
+  - The tools check the halt and record their own events, as they do when omp calls them; the endpoint records nothing of its own.
   - Every other path and method is refused.
 - **Read-only endpoints.** Some hosts accept writes from anyone who holds a token: `github.com` and `registry.npmjs.org`. These are never reachable over HTTPS.
   - The gateway serves them as plain-HTTP reverse proxies inside the task network, and accepts only `GET` and `HEAD`.

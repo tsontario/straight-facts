@@ -12,8 +12,16 @@ export const GATEWAY_HOST = "gateway";
 export const PROXY_PORT = 3128;
 /** The model route: the sandbox's `ANTHROPIC_BASE_URL`, forwarded to the control plane's model proxy. */
 export const MODEL_PORT = 4080;
-/** The header the gateway adds to model calls; the sandbox never sees the token it carries. */
+/** The header the gateway adds to model calls and tool calls; the sandbox never sees the token it carries. */
 export const TASK_TOKEN_HEADER = "x-straight-facts-task-token";
+/**
+ * The tool route (decision 0006 §2): the control plane's tools as one HTTP MCP server, at
+ * `http://gateway:4081/tools`, forwarded to the control plane's MCP endpoint at the same path.
+ */
+export const TOOLS_PORT = 4081;
+export const TOOLS_PATH = "/tools";
+/** The largest MCP request the tool route forwards and the MCP endpoint reads: omp's RPC frame limit. */
+export const MAX_TOOL_REQUEST_BYTES = 1 << 20;
 
 export interface ReadOnlyEndpoint {
 	readonly host: string;

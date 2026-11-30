@@ -9,6 +9,7 @@ import { OmpRpc } from "./rpc";
  */
 export const omp: AgentRuntime<OmpRpc> = {
 	name: "omp",
+	tools: "rpc",
 	command: model => ["sf-session", "--model", `anthropic/${model}`],
 	start: sandbox => new OmpRpc(sandbox.stdin, sandbox.stdout),
 };

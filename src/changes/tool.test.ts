@@ -75,6 +75,61 @@ test("runs a task's submissions and deliveries one at a time, the next even if a
 	expect(order).toEqual(["submit started", "submit ended", "update started"]);
 });
 
+test("skips queued work whose caller went before its turn came, and runs started work to its end", async () => {
+	const queue = taskQueue();
+	const order: string[] = [];
+	const gate = Promise.withResolvers<void>();
+	const started = Promise.withResolvers<void>();
+	const running = new AbortController();
+	const first = queue(async () => {
+		order.push("first started");
+		started.resolve();
+		await gate.promise;
+		order.push("first ended");
+		return "first";
+	}, running.signal);
+	const gone = new AbortController();
+	const skipped = queue(async () => {
+		order.push("skipped ran");
+		return "skipped";
+	}, gone.signal).catch((error: unknown) => error);
+	const kept = queue(async () => {
+		order.push("kept ran");
+		return "kept";
+	}, new AbortController().signal);
+	await started.promise;
+	// Both callers go: the started work runs on, the waiting one never starts.
+	running.abort();
+	gone.abort();
+	gate.resolve();
+	expect(await first).toBe("first");
+	const error = await skipped;
+	expect(error).toBeInstanceOf(HostToolError);
+	expect((error as Error).message).toBe("Cancelled before it started: nothing was done.");
+	expect(await kept).toBe("kept");
+	expect(order).toEqual(["first started", "first ended", "kept ran"]);
+});
+
+test("submit_work and update_from_main skip a call whose caller went while it waited in the task's queue", async () => {
+	const kind: TaskKind = { name: "feature", produces: "code-change", gates: [], network: { name: "none", hosts: [], methods: [], readOnly: [] }, writes: ["**"] };
+	const clone = await ControlClone.open(join(root, "clone.git"), join(root, "remote.git"));
+	const task = { taskId: "t-1", laneId: "lane-0001", repo: "o/r", base: "a".repeat(40), kind };
+	const queue = taskQueue();
+	const gate = Promise.withResolvers<void>();
+	const holding = queue(() => gate.promise);
+	const submit = submitWorkTool({ log, approvers: new Set(), task, clone, publisher: { push: unused, pullRequest: unused }, scanner: { commits: unused, text: unused } }, queue);
+	const update = updateFromMainTool({ log, approvers: new Set(), task, clone }, queue);
+	const calls = [submit.run({ title: "t", body: "b" }, AbortSignal.abort()), update.run({}, AbortSignal.abort())].map(call => call.catch((error: unknown) => error));
+	gate.resolve();
+	await holding;
+	for (const error of await Promise.all(calls)) {
+		expect(error).toBeInstanceOf(HostToolError);
+		expect((error as Error).message).toBe("Cancelled before it started: nothing was done.");
+	}
+	// Neither looked at the work or the clone: nothing was recorded.
+	expect([...log.read()]).toEqual([]);
+});
+
 test("reads a sandbox's output only up to its cap, and stops the process past it", async () => {
 	const stream = (...chunks: string[]) =>
 		new ReadableStream<Uint8Array>({

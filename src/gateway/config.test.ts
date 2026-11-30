@@ -8,9 +8,11 @@ function withProfile(profile: Record<string, unknown>): string {
 	return JSON.stringify({ ...valid, profile: { ...valid.profile, ...profile } });
 }
 
-test("accepts a valid config, with or without a model route", () => {
-	expect(parseGatewayConfig(JSON.stringify(valid))).toEqual({ ...valid, model: undefined });
-	expect(parseGatewayConfig(JSON.stringify({ ...valid, model }))).toEqual({ ...valid, model });
+test("accepts a valid config, with or without a model route, and a tool route only with one", () => {
+	expect(parseGatewayConfig(JSON.stringify(valid))).toEqual({ ...valid, model: undefined, tools: false });
+	expect(parseGatewayConfig(JSON.stringify({ ...valid, model }))).toEqual({ ...valid, model, tools: false });
+	expect(parseGatewayConfig(JSON.stringify({ ...valid, model, tools: false }))).toEqual({ ...valid, model, tools: false });
+	expect(parseGatewayConfig(JSON.stringify({ ...valid, model, tools: true }))).toEqual({ ...valid, model, tools: true });
 });
 
 test("refuses a config that would widen what the gateway forwards", () => {
@@ -31,6 +33,10 @@ test("refuses a config that would widen what the gateway forwards", () => {
 		JSON.stringify({ ...valid, model: { ...model, proxy: "https://host.docker.internal:7777" } }),
 		JSON.stringify({ ...valid, model: { ...model, token: "short" } }),
 		JSON.stringify({ ...valid, model: { ...model, token: `${"a".repeat(40)}\r\nX: y` } }),
+		// A tool route without the model proxy it forwards to, or a flag that isn't one.
+		JSON.stringify({ ...valid, tools: true }),
+		JSON.stringify({ ...valid, model, tools: "true" }),
+		JSON.stringify({ ...valid, model, tools: 1 }),
 	];
 	const accepted = invalid.filter(text => {
 		try {

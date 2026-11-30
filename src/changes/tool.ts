@@ -76,14 +76,18 @@ echo delivered
  * Runs a task's submissions, deliveries and catch-ups one at a time. Each fetches into the
  * task's refs and moves the sandbox's or the task branch; once started, each runs to its
  * end, cancelled or not: stopping a submission midway could leave the branch pushed
- * without its pull request.
+ * without its pull request. Work whose `signal` was aborted before its turn came, its
+ * caller gone, is skipped: it rejects with a `HostToolError` and does nothing.
  */
-export type TaskQueue = <T>(work: () => Promise<T>) => Promise<T>;
+export type TaskQueue = <T>(work: () => Promise<T>, signal?: AbortSignal) => Promise<T>;
 
 export function taskQueue(): TaskQueue {
 	let previous: Promise<unknown> = Promise.resolve();
-	return work => {
-		const run = previous.then(work);
+	return (work, signal) => {
+		const run = previous.then(() => {
+			if (signal?.aborted) throw new HostToolError("Cancelled before it started: nothing was done.");
+			return work();
+		});
 		previous = run.catch(() => {});
 		return run;
 	};
@@ -109,10 +113,10 @@ export function submitWorkTool(context: Omit<SubmitContext, "exportBundle" | "ha
 			required: ["title", "body"],
 			additionalProperties: false,
 		},
-		async run(args) {
+		async run(args, signal) {
 			if (!isRecord(args) || typeof args.title !== "string" || typeof args.body !== "string") throw new HostToolError("submit_work takes a title and a body, both strings");
 			const submission = { title: args.title, body: args.body };
-			const outcome = await queue(() => submitWork({ ...context, ...sandbox }, submission));
+			const outcome = await queue(() => submitWork({ ...context, ...sandbox }, submission), signal);
 			if (!outcome.ok) throw new HostToolError(`Not submitted (${outcome.code}): ${outcome.detail}`);
 			const added = `The control plane added ${outcome.commit} on top of your work, pointing the lockfile at the public npm registry`;
 			const workspace = {
@@ -138,9 +142,9 @@ export function updateFromMainTool(context: Omit<UpdateContext, "deliver">, queu
 		description:
 			"Get the latest main into your workspace, at refs/sf/main, and this task's branch as last submitted, at refs/sf/published. Nothing is checked out: merge them yourself, commit, and submit again. Takes no arguments.",
 		parameters: { type: "object", properties: {}, additionalProperties: false },
-		async run(args) {
+		async run(args, signal) {
 			if (args !== undefined && !(isRecord(args) && Object.keys(args).length === 0)) throw new HostToolError("update_from_main takes no arguments");
-			const outcome = await queue(() => updateFromMain({ ...context, deliver }));
+			const outcome = await queue(() => updateFromMain({ ...context, deliver }), signal);
 			if (!outcome.ok) throw new HostToolError(`Not updated (${outcome.code}): ${outcome.detail}`);
 			const where = `main is at ${outcome.main}, now at refs/sf/main in your workspace`;
 			const branch = outcome.branch === undefined ? "; this task's branch hasn't been pushed yet" : `; ${taskBranch(taskId)} is at ${outcome.branch}, now at refs/sf/published`;
