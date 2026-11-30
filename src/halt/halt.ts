@@ -119,13 +119,14 @@ export async function raiseHalt(options: HaltOptions, scope: string, by: string,
 }
 
 /**
- * Lifts a halt. Only an approver can (L-0005 §6); the approval channel (§5) calls
- * this once it has verified that the reply came from a roster handle.
+ * Lifts a halt. Only an approver can (L-0005 §6). The approval channel (§5) calls this
+ * once GitHub says the reply came from a roster handle, and passes that reply's comment;
+ * the halt command's local fallback passes none.
  */
-export async function liftHalt(options: HaltOptions, scope: string, by: string): Promise<void> {
+export async function liftHalt(options: HaltOptions, scope: string, by: string, comment?: number): Promise<void> {
 	const lifted = parseScope(scope);
 	if (!options.approvers.has(by)) throw new HaltError("only an approver can lift a halt");
-	options.log.append({ type: "halt.lifted", actor: by, payload: { scope: lifted } });
+	options.log.append({ type: "halt.lifted", actor: by, payload: comment === undefined ? { scope: lifted } : { scope: lifted, comment } });
 	await writeHaltFile(options);
 }
 

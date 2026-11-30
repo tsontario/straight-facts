@@ -113,3 +113,106 @@ export function outsideReferences(text: string, repo: string): string[] {
 		...[...text.matchAll(ISSUE_URL)].filter(match => other(match[1])).map(match => match[0]),
 	];
 }
+
+const MEDIA = /!\[|<\s*(?:img|image|picture|source|video|audio)\b/gi;
+
+/**
+ * Markup in `text` that GitHub would load from wherever it points as soon as anyone views
+ * it: Markdown images and HTML media. Its address could carry anything the agent read to a
+ * host it chose, with no one clicking. Markdown code is not exempt, as above.
+ */
+export function embeddedMedia(text: string): string[] {
+	return [...text.matchAll(MEDIA)].map(match => match[0]);
+}
+
+/** File names GitHub renders as Markdown. */
+const MARKDOWN = /\.(?:md|markdown|mdown|mdwn|mkd|mkdn|mkdown|mdx|livemd|ronn|workbook)$/i;
+
+export function isMarkdownPath(path: string): boolean {
+	return MARKDOWN.test(path);
+}
+
+/** A plain relative path, which GitHub serves from the repository itself. Anything else may be another host. */
+const IN_REPOSITORY = /^(?![\\/]{2})[A-Za-z0-9._~/-]*$/;
+/** A link reference definition, `[label]: destination`, read anywhere on a line, so in any container, with its label over lines too; a label holds no unescaped `[`, so a stray one can't swallow it. */
+const DEFINITION = /\[((?:[^[\]\\]|\\.)+)\]:[^\S\n]*\n?[^\S\n]*(<[^>\n]*>|\S+)/g;
+const MEDIA_OPEN = /<\s*(?:img|image|picture|source|video|audio)\b/gi;
+const MEDIA_SOURCE = /(?<=^|[\s/"'])(?:src|srcset|poster)\s*=\s*("[^"]*"?|'[^']*'?|[^\s>]*)/gi;
+const PARAGRAPH_END = /\n[^\S\n]*\n/g;
+/** A reference label as CommonMark matches it: whitespace collapsed, case folded (so `ẞ` matches `SS`). */
+const label = (text: string): string => text.trim().replace(/\s+/g, " ").toLowerCase().toUpperCase().toLowerCase();
+const destination = (text: string): string => text.replace(/^<|>$/g, "");
+const paragraphEnd = (text: string, from: number): number => {
+	PARAGRAPH_END.lastIndex = from;
+	return PARAGRAPH_END.exec(text)?.index ?? text.length;
+};
+/** Where the `]` closing the `[` at `open` is, within its paragraph; -1 if it isn't closed. */
+function closingBracket(text: string, open: number, skipCode: boolean): number {
+	const end = paragraphEnd(text, open);
+	let depth = 0;
+	for (let at = open; at < end; at += 1) {
+		const char = text[at];
+		if (char === "\\") {
+			at += 1;
+		} else if (char === "`" && skipCode) {
+			const run = /^`+/.exec(text.slice(at))?.[0] ?? "`";
+			const close = text.indexOf(run, at + run.length);
+			at = close !== -1 && close < end ? close + run.length - 1 : at + run.length - 1;
+		} else if (char === "[") {
+			depth += 1;
+		} else if (char === "]" && (depth -= 1) === 0) {
+			return at;
+		}
+	}
+	return -1;
+}
+/** The rest of a media tag from `from`, up to its `>` outside quotes or its paragraph's end. */
+function tagText(text: string, from: number): string {
+	const end = paragraphEnd(text, from);
+	let quote: string | undefined;
+	for (let at = from; at < end; at += 1) {
+		const char = text[at];
+		if (quote) {
+			if (char === quote) quote = undefined;
+		} else if (char === '"' || char === "'") {
+			quote = char;
+		} else if (char === ">") {
+			return text.slice(from, at);
+		}
+	}
+	return text.slice(from, end);
+}
+
+/**
+ * The addresses of the images and other media in Markdown `text` that GitHub would fetch
+ * from somewhere other than the repository when it renders the file: inline and reference
+ * images, and HTML media. It reads more widely than GitHub does, never less: code is not
+ * exempt, where Markdown is ambiguous both readings count, and any address that isn't a
+ * plain relative path counts as outside.
+ */
+export function outsideImages(text: string): string[] {
+	// Every definition of a label counts, though GitHub uses only the first.
+	const definitions = new Map<string, string[]>();
+	for (const match of text.matchAll(DEFINITION)) {
+		const key = label(match[1] ?? "");
+		definitions.set(key, [...(definitions.get(key) ?? []), destination(match[2] ?? "")]);
+	}
+	const found: string[] = [];
+	for (let at = text.indexOf("!["); at !== -1; at = text.indexOf("![", at + 2)) {
+		for (const skipCode of [true, false]) {
+			const close = closingBracket(text, at + 1, skipCode);
+			if (close === -1) continue;
+			const rest = text.slice(close + 1);
+			const inline = /^\(\s*(<[^>\n]*>|[^\s)]*)/.exec(rest);
+			const reference = /^\[([^\]\n]*)\]/.exec(rest)?.[1];
+			found.push(...(inline ? [destination(inline[1] ?? "")] : (definitions.get(label(reference || text.slice(at + 2, close))) ?? [])));
+		}
+	}
+	for (const open of text.matchAll(MEDIA_OPEN)) {
+		for (const attribute of tagText(text, open.index ?? 0).matchAll(MEDIA_SOURCE)) {
+			const value = (attribute[1] ?? "").replace(/^["']|["']$/g, "");
+			found.push(...value.split(",").map(candidate => candidate.trim().split(/\s+/)[0] ?? ""));
+		}
+	}
+	return [...new Set(found)].filter(address => !IN_REPOSITORY.test(address));
+}

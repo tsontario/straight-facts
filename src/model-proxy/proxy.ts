@@ -118,6 +118,25 @@ export class ModelProxy {
 		this.#tasks.delete(token);
 	}
 
+	/**
+	 * Adds `add` to task `task`'s budget, after an approver approved the raise, and
+	 * returns the new budget. Lane and factory budgets still cap every call. Calls
+	 * already past their budget check keep the budget they were checked against.
+	 */
+	raiseTaskBudget(task: string, add: Amount): Amount {
+		const { nanoUsd, tokens } = add;
+		if (!Number.isSafeInteger(nanoUsd) || nanoUsd < 0 || !Number.isSafeInteger(tokens) || tokens < 0 || nanoUsd + tokens === 0) {
+			throw new Error("a budget raise needs non-negative whole nanoUsd and tokens, not both zero");
+		}
+		const registrations = [...this.#tasks.values()].filter(registered => registered.task === task);
+		const current = registrations[0];
+		if (!current) throw new Error(`no registered task ${JSON.stringify(task)}`);
+		const budget: Amount = { nanoUsd: current.budget.nanoUsd + nanoUsd, tokens: current.budget.tokens + tokens };
+		// Every registration of the task shares the raised budget, whatever each one held before.
+		for (const registered of registrations) this.#tasks.set(registered.token, { ...registered, budget });
+		return budget;
+	}
+
 	/** Spend so far in a scope, settled plus reserved. */
 	spent(scope: Scope): Amount {
 		return this.#ledger.spent(scope);

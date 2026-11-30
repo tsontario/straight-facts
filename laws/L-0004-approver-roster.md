@@ -22,6 +22,6 @@ Keeping the names out of the Constitution means adding a collaborator is a gover
 ## Enforcement
 
 - **In force:** none (advisory).
+- **Built, not yet in force at runtime:** the approvals channel (`src/approvals/`) accepts a decision only from a handle in `APPROVERS.md`, which it reads on every pass, as GitHub reports who wrote the reply. It records each decision under that handle, citing the comment it came from (clauses 1 and 2). No orchestrator starts sessions through the launcher yet.
 - **Planned:**
-  - The roster is the single source the runtime uses to validate approvals.
   - Platform review requirements (e.g. code owners) are generated from the roster.

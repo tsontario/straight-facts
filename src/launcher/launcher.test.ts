@@ -2,6 +2,8 @@ import { afterAll, beforeAll, beforeEach, afterEach, describe, expect, test } fr
 import { chmodSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { syncChannel } from "../approvals/channel";
+import { FakeIssues } from "../approvals/fake-issues";
 import { ControlClone } from "../changes/clone";
 import type { Publisher } from "../changes/publish";
 import { betterleaks } from "../changes/scan";
@@ -9,7 +11,7 @@ import { EventLog, type LoggedEvent } from "../event-log/event-log";
 import { TASK_TOKEN_HEADER } from "../gateway/endpoints";
 import { writeHaltFile } from "../halt/halt";
 import { testImage } from "../images/images";
-import { loadPricePolicy } from "../model-proxy/policy";
+import { loadPricePolicy, type Amount } from "../model-proxy/policy";
 import { ModelProxy, type ProxyTask } from "../model-proxy/proxy";
 import type { TaskKind } from "../tasks/taxonomy";
 import { isRecord } from "../util/guards";
@@ -101,7 +103,7 @@ describe("refusing a task before anything starts", () => {
 			log,
 			approvers: new Set(["@approver"]),
 			haltDir: join(dir, "halt"),
-			proxy: { registerTask: task => registered.push(task), unregisterTask: () => {} },
+			proxy: { registerTask: task => registered.push(task), unregisterTask: () => {}, raiseTaskBudget: unused },
 			proxyUrl: "http://host.docker.internal:1",
 			images: references,
 			rescanReport: async () => {
@@ -111,6 +113,7 @@ describe("refusing a task before anything starts", () => {
 			clone: async () => unused(),
 			publisher: { push: unused, pullRequest: unused },
 			scanner: { commits: unused, text: unused },
+			approvals: { open: unused, commentsSince: unused, comment: unused, issue: unused, reply: unused, close: unused },
 		};
 	}
 
@@ -295,6 +298,17 @@ const GIT_HOOKS = [
 	"fsmonitor-watchman",
 ];
 
+/**
+ * Run in the workspace: hooks for every event, in .git/hooks and in a hooks path of the
+ * workspace's own, and an fsmonitor. Each leaves a marker where git runs it: the workspace's root.
+ */
+const PLANT_GIT_HOOKS = [
+	"mkdir -p .git/evil-hooks",
+	`for hook in ${GIT_HOOKS.join(" ")}; do printf '#!/bin/sh\\ntouch "hook-%s-ran"\\n' "$hook" > ".git/hooks/$hook"; chmod +x ".git/hooks/$hook"; cp ".git/hooks/$hook" .git/evil-hooks/; done`,
+	"git config core.hooksPath .git/evil-hooks",
+	"git config core.fsmonitor .git/hooks/fsmonitor-watchman",
+].join(" && ");
+
 /** A lockfile as a package install through the gateway's registry mirror writes it. */
 const GATEWAY_LOCK = `{\n  "packages": {\n    "left-pad": ["left-pad@1.3.0", "http://gateway:4873/left-pad/-/left-pad-1.3.0.tgz", {}, "sha512-XI5MPzVNApjAyhQzphX8BkmKsKUxD4LdyK24iZeQuN/Npr+rAjjc"]\n  }\n}\n`;
 
@@ -313,6 +327,12 @@ describe.skipIf(!dockerAvailable)("a session started by the launcher", () => {
 	/** The results of the agent's tool calls, as omp reported them to the model. */
 	const toolResults: { text: string; isError: boolean }[] = [];
 	let calls = 0;
+	/** The approvals channel's issues, where the tests play the approver. */
+	const issues = new FakeIssues();
+	/** The budget raises the model proxy was asked for. */
+	const raises: { task: string; add: Amount }[] = [];
+	/** The messages of the model's latest request, as JSON: all the agent's session holds. */
+	let transcript = "";
 
 	beforeAll(async () => {
 		upstream = Bun.serve({
@@ -324,18 +344,21 @@ describe.skipIf(!dockerAvailable)("a session started by the launcher", () => {
 				if (path === "/v1/messages/count_tokens") return Response.json({ input_tokens: 2000 });
 				const parsed: unknown = JSON.parse(body);
 				const requested = isRecord(parsed) && typeof parsed.model === "string" ? parsed.model : "";
+				transcript = JSON.stringify(isRecord(parsed) ? parsed.messages : null);
 				const last: unknown = isRecord(parsed) && Array.isArray(parsed.messages) ? parsed.messages.at(-1) : undefined;
 				const content = isRecord(last) ? last.content : undefined;
 				const blocks = (Array.isArray(content) ? content : [{ type: "text", text: content }]).filter(isRecord);
 				const id = (calls += 1);
-				// The scripted model: it notes a tool's result, and calls submit_work when a prompt says `SUBMIT {...}`.
+				// The scripted model: it notes a tool's result, and calls submit_work, request_approval
+				// or update_from_main when a prompt says `SUBMIT {...}`, `REQUEST {...}` or `UPDATE {}`.
 				const result = blocks.find(block => block.type === "tool_result");
 				if (result) {
 					toolResults.push({ text: contentText(result.content), isError: result.is_error === true });
 					return messageStream(requested, id, { type: "text", text: "noted" });
 				}
-				const submit = blocks.map(block => (typeof block.text === "string" ? /SUBMIT (\{.*\})/s.exec(block.text)?.[1] : undefined)).find(Boolean);
-				if (submit) return messageStream(requested, id, { type: "tool_use", name: "submit_work", input: JSON.parse(submit) });
+				const call = blocks.map(block => (typeof block.text === "string" ? /(SUBMIT|REQUEST|UPDATE) (\{.*\})/s.exec(block.text) : null)).find(Boolean);
+				const tool = { SUBMIT: "submit_work", REQUEST: "request_approval", UPDATE: "update_from_main" }[call?.[1] as "SUBMIT" | "REQUEST" | "UPDATE"];
+				if (call?.[2]) return messageStream(requested, id, { type: "tool_use", name: tool, input: JSON.parse(call[2]) });
 				return messageStream(requested, id, { type: "text", text: "hello from upstream" });
 			},
 		});
@@ -376,6 +399,10 @@ describe.skipIf(!dockerAvailable)("a session started by the launcher", () => {
 					started.registerTask(task);
 				},
 				unregisterTask: token => started.unregisterTask(token),
+				raiseTaskBudget: (task, add) => {
+					raises.push({ task, add });
+					return started.raiseTaskBudget(task, add);
+				},
 			},
 			proxyUrl: `http://host.docker.internal:${started.port}`,
 			images,
@@ -383,6 +410,7 @@ describe.skipIf(!dockerAvailable)("a session started by the launcher", () => {
 			clone: repo => ControlClone.open(join(clones, `${repo}.git`), seeded.remote),
 			publisher: { push: unused, pullRequest: unused },
 			scanner: { commits: unused, text: unused },
+			approvals: issues,
 		};
 	}, 600_000);
 
@@ -435,8 +463,8 @@ describe.skipIf(!dockerAvailable)("a session started by the launcher", () => {
 			expect(await inSandbox(session, settings.map(key => `omp config get ${key}`).join("; "))).toBe("off\nfalse\nfalse\nfalse\nfalse\n");
 			const state = await session.rpc.command("get_state");
 			const tools = isRecord(state) && Array.isArray(state.dumpTools) ? state.dumpTools.map(tool => (isRecord(tool) ? tool.name : tool)) : [];
-			// omp's own tools, and the control plane's one: how the agent hands over its work.
-			expect(tools.sort()).toEqual(["bash", "edit", "eval", "glob", "grep", "read", "submit_work", "task", "todo", "wait", "write"]);
+			// omp's own tools, and the control plane's three: handing over work, getting main, and asking for approval.
+			expect(tools.sort()).toEqual(["bash", "edit", "eval", "glob", "grep", "read", "request_approval", "submit_work", "task", "todo", "update_from_main", "wait", "write"]);
 			expect(isRecord(state) && isRecord(state.model) ? state.model.baseUrl : undefined).toBe("http://gateway:4080");
 			expect(await inSandbox(session, "ls /workspace | grep -c -- '-ran$'")).toBe("0\n");
 		} finally {
@@ -505,6 +533,7 @@ describe.skipIf(!dockerAvailable)("a session started by the launcher", () => {
 					log?.append({ type: "halt.raised", actor: "@approver", payload: { scope: `repo:${repo}`, reason: "test" } });
 				},
 				unregisterTask: token => plane.proxy.unregisterTask(token),
+				raiseTaskBudget: (task, add) => plane.proxy.raiseTaskBudget(task, add),
 			},
 		};
 		const refused = await launchTask(halting, { ...spec(taskId, new Date(Date.now() + 600_000)), repo }).catch((error: unknown) => error);
@@ -548,16 +577,7 @@ describe.skipIf(!dockerAvailable)("a session started by the launcher", () => {
 			return toolResults[before] ?? { text: "no tool result", isError: true };
 		};
 		try {
-			// Hooks for every event, in .git/hooks and in a hooks path of the workspace's own, and
-			// an fsmonitor. Each leaves a marker where git runs it: the workspace's root.
-			await run(
-				[
-					"mkdir -p .git/evil-hooks",
-					`for hook in ${GIT_HOOKS.join(" ")}; do printf '#!/bin/sh\\ntouch "hook-%s-ran"\\n' "$hook" > ".git/hooks/$hook"; chmod +x ".git/hooks/$hook"; cp ".git/hooks/$hook" .git/evil-hooks/; done`,
-					"git config core.hooksPath .git/evil-hooks",
-					"git config core.fsmonitor .git/hooks/fsmonitor-watchman",
-				].join(" && "),
-			);
+			await run(PLANT_GIT_HOOKS);
 
 			// Nothing committed yet.
 			expect(await submit("Nothing")).toEqual({ isError: true, text: expect.stringContaining("Not submitted (empty)") });
@@ -591,8 +611,134 @@ describe.skipIf(!dockerAvailable)("a session started by the launcher", () => {
 		}
 		// None of the workspace's hooks, nor its fsmonitor, ran, whether in the sandbox or on the host.
 		expect(readdirSync(task.workspace).filter(name => name.endsWith("-ran"))).toEqual([]);
-		expect(recorded("change.refused", taskId)).toEqual([{ code: "empty" }, { code: "author" }, { code: "writes" }, { code: "not_fast_forward" }]);
+		expect(recorded("change.refused", taskId)).toEqual([{ code: "empty" }, { code: "author" }, { code: "writes" }, { code: "not_fast_forward", workspace: "fetched" }]);
 		expect(recorded("change.submitted", taskId)).toHaveLength(2);
 		expect(pullRequests).toEqual([`sf/${taskId}`, `sf/${taskId}`]);
+	}, 300_000);
+
+	test("delivers main through update_from_main, which the agent merges and submits, running none of the workspace's git hooks or fsmonitor", async () => {
+		const taskId = `update-${process.pid}`;
+		// Based on main's head, so the delivery brings only the commit this test adds.
+		const task = spec(taskId, new Date(Date.now() + 600_000), hostile);
+		const publisher: Publisher = {
+			async push(target, commit, branch) {
+				await target.run(["push", "--quiet", target.remote, `${commit}:refs/heads/${branch}`]);
+			},
+			pullRequest: async () => "https://example.invalid/pull/2",
+		};
+		const session = await launchTask({ ...plane, publisher, scanner: await betterleaks() }, task);
+		const published = (): string => sh(remote, ["rev-parse", `refs/heads/sf/${taskId}`]);
+		const git = "git -c core.hooksPath=/dev/null -c core.fsmonitor=false";
+		const run = (command: string): Promise<string> => inSandbox(session, `cd /workspace && ${command}`);
+		const call = async (prompt: string): Promise<{ text: string; isError: boolean }> => {
+			const before = toolResults.length;
+			expect(await session.prompt(prompt)).toEqual({ status: "completed" });
+			return toolResults[before] ?? { text: "no tool result", isError: true };
+		};
+		const submit = `SUBMIT ${JSON.stringify({ title: "Work", body: "What changed, and why." })}`;
+		let theirs = "";
+		let head = "";
+		try {
+			await run(PLANT_GIT_HOOKS);
+			await run(`mkdir -p src && echo 1 > src/a.ts && ${git} add -A && ${git} commit -qm work`);
+			expect(await call(submit)).toEqual({ isError: false, text: expect.stringContaining("Submitted") });
+
+			// A person's change lands on main, as another task's merged pull request would.
+			const other = mkdtempSync(join(dir ?? tmpdir(), "main-"));
+			sh(dir ?? tmpdir(), ["clone", "--quiet", remote, other]);
+			writeFileSync(join(other, "README.md"), "a repository, updated\n");
+			sh(other, ["commit", "--quiet", "--all", "-m", "another task"]);
+			sh(other, ["push", "--quiet", "origin", "HEAD:main"]);
+			theirs = sh(other, ["rev-parse", "HEAD"]);
+
+			// The agent works on; its submission is accepted, and points it to update_from_main.
+			await run(`echo 2 > src/b.ts && ${git} add -A && ${git} commit -qm more`);
+			const behind = await call(submit);
+			expect(behind).toEqual({ isError: false, text: expect.stringContaining("Your work is behind main") });
+			expect(behind.text).toContain("call update_from_main");
+			head = published();
+
+			// main and the branch reach the workspace's refs; nothing is checked out.
+			const updated = await call("UPDATE {}");
+			expect(updated).toEqual({ isError: false, text: `main is at ${theirs}, now at refs/sf/main in your workspace; sf/${taskId} is at ${head}, now at refs/sf/published. Nothing was checked out. Merge main, with \`git merge refs/sf/main\`, resolve any conflicts, commit, and call submit_work.` });
+			expect(await run(`${git} rev-parse refs/sf/main refs/sf/published HEAD && ${git} status --porcelain`)).toBe(`${theirs}\n${head}\n${head}\n`);
+
+			// The agent merges main and submits: accepted, and the branch now contains main.
+			await run(`${git} merge -q --no-edit refs/sf/main`);
+			const merged = await call(submit);
+			expect(merged).toEqual({ isError: false, text: expect.stringContaining("Submitted") });
+			expect(merged.text).not.toContain("update_from_main");
+			expect(published()).toBe((await run(`${git} rev-parse HEAD`)).trim());
+			sh(remote, ["merge-base", "--is-ancestor", theirs, `refs/heads/sf/${taskId}`]);
+		} finally {
+			expect(await session.stop()).toBe("stopped");
+		}
+		// None of the workspace's hooks, nor its fsmonitor, ran while main was delivered or since.
+		expect(readdirSync(task.workspace).filter(name => name.endsWith("-ran"))).toEqual([]);
+		expect(recorded("change.delivered", taskId)).toEqual([{ main: theirs, branch: head }]);
+		expect(recorded("change.submitted", taskId)).toHaveLength(3);
+		expect(recorded("change.refused", taskId)).toEqual([]);
+	}, 300_000);
+
+	test("carries out a reserved action only once an approver approves it on the channel: a budget raise, and a network widening", async () => {
+		const taskId = `approve-${process.pid}`;
+		// Requests are scanned, with the real pinned scanner.
+		const session = await launchTask({ ...plane, scanner: await betterleaks() }, spec(taskId, new Date(Date.now() + 600_000)));
+		const sync = () =>
+			syncChannel({
+				log: plane.log,
+				approvers: plane.approvers,
+				issues,
+				halt: { log: plane.log, approvers: plane.approvers, haltDir: plane.haltDir },
+				onError: (_, error) => {
+					throw error;
+				},
+			});
+		const until = new Date(Date.now() + 7 * 86_400_000).toISOString().slice(0, 10);
+		/** Has the scripted model ask for `action`; returns the approvals issue it opened. */
+		const ask = async (action: Record<string, unknown>): Promise<number> => {
+			const before = toolResults.length;
+			const request = { decision: "Allow it?", options: ["Allow it", "Refuse it"], recommendation: "Allow it.", evidence: "The task needs it.", action };
+			expect(await session.prompt(`REQUEST ${JSON.stringify(request)}`)).toEqual({ status: "completed" });
+			const result = toolResults[before];
+			expect(result).toEqual({ isError: false, text: expect.stringContaining("Requested on approvals issue #") });
+			return Number(/#(\d+)/.exec(result?.text ?? "")?.[1]);
+		};
+		const probe = `bun -e "console.log(await fetch('http://example.com/', { proxy: process.env.HTTP_PROXY, signal: AbortSignal.timeout(5000) }).then(r => r.status, () => 'failed'))"`;
+		const forwarded = (): boolean =>
+			Bun.spawnSync(["docker", "logs", `sf-gateway-${taskId}`])
+				.stdout.toString()
+				.split("\n")
+				.some(line => line.includes('"decision":"forwarded"') && line.includes("example.com"));
+		try {
+			// Asking alone changes nothing.
+			const raise = await ask({ kind: "budget_raise", money_usd: 2, tokens: 1000 });
+			await sync();
+			await session.checkApprovals();
+			expect(raises).toEqual([]);
+			// The approver approves on GitHub; the channel records it; the session carries it out.
+			issues.add(raise, "@approver", `/approve until ${until}`);
+			await sync();
+			await session.checkApprovals();
+			expect(raises).toEqual([{ task: taskId, add: { nanoUsd: 2_000_000_000, tokens: 1000 } }]);
+			// The agent is told in its session, where it starts a turn of its own; a prompt waits for that.
+			expect(await session.prompt("Carry on.")).toEqual({ status: "completed" });
+			expect(transcript).toContain("Approved by @approver and done: raise the task's budget by $2 and 1000 tokens.");
+
+			// A host outside the task's profile: the gateway refuses it until a widening is approved.
+			expect(await inSandbox(session, probe)).toBe("405\n");
+			const widen = await ask({ kind: "network_widen", hosts: ["example.com"], methods: ["GET"] });
+			await sync();
+			await session.checkApprovals();
+			expect(await inSandbox(session, probe)).toBe("405\n");
+			issues.add(widen, "@approver", `/approve until ${until}`);
+			await sync();
+			await session.checkApprovals();
+			await inSandbox(session, probe);
+			expect(forwarded()).toBe(true);
+		} finally {
+			expect(await session.stop()).toBe("stopped");
+		}
+		expect(recorded("reserved.taken", taskId)).toHaveLength(2);
 	}, 300_000);
 });

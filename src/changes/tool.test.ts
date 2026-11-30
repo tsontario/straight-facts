@@ -7,7 +7,7 @@ import { HostToolError } from "../launcher/rpc";
 import type { TaskKind } from "../tasks/taxonomy";
 import { ControlClone } from "./clone";
 import { readCapped } from "./stream";
-import { submitWorkTool } from "./tool";
+import { submitWorkTool, taskQueue, updateFromMainTool } from "./tool";
 
 let root: string;
 let log: EventLog;
@@ -30,13 +30,49 @@ test("refuses arguments that aren't a title and a body, both strings, before the
 	const kind: TaskKind = { name: "feature", produces: "code-change", gates: [], network: { name: "none", hosts: [], methods: [], readOnly: [] }, writes: ["**"] };
 	const clone = await ControlClone.open(join(root, "clone.git"), join(root, "remote.git"));
 	const task = { taskId: "t-1", laneId: "lane-0001", repo: "o/r", base: "a".repeat(40), kind };
-	const tool = submitWorkTool({ log, approvers: new Set(), task, clone, publisher: { push: unused, pullRequest: unused }, scanner: { commits: unused, text: unused } });
+	const tool = submitWorkTool({ log, approvers: new Set(), task, clone, publisher: { push: unused, pullRequest: unused }, scanner: { commits: unused, text: unused } }, taskQueue());
 	for (const args of [undefined, null, "a title", { title: "t" }, { title: 1, body: "b" }, { title: "t", body: ["b"] }]) {
 		const error = await tool.run(args, new AbortController().signal).catch((caught: unknown) => caught);
 		expect(error).toBeInstanceOf(HostToolError);
 		expect((error as Error).message).toBe("submit_work takes a title and a body, both strings");
 	}
 	expect([...log.read()]).toEqual([]);
+});
+
+test("update_from_main refuses any argument, before anything is fetched", async () => {
+	const clone = await ControlClone.open(join(root, "clone.git"), join(root, "remote.git"));
+	const task = { taskId: "t-1", laneId: "lane-0001", repo: "o/r", base: "a".repeat(40) };
+	const tool = updateFromMainTool({ log, approvers: new Set(), task, clone }, taskQueue());
+	for (const args of [null, "main", [], { branch: "main" }]) {
+		const error = await tool.run(args, new AbortController().signal).catch((caught: unknown) => caught);
+		expect(error).toBeInstanceOf(HostToolError);
+		expect((error as Error).message).toBe("update_from_main takes no arguments");
+	}
+	expect([...log.read()]).toEqual([]);
+});
+
+test("runs a task's submissions and deliveries one at a time, the next even if an earlier one failed", async () => {
+	const queue = taskQueue();
+	const order: string[] = [];
+	const started = Promise.withResolvers<void>();
+	const gate = Promise.withResolvers<void>();
+	const submitting = queue(async () => {
+		order.push("submit started");
+		started.resolve();
+		await gate.promise;
+		order.push("submit ended");
+		throw new Error("submit");
+	}).catch((error: Error) => error.message);
+	const updating = queue(async () => {
+		order.push("update started");
+		return "update";
+	});
+	// The delivery waits while the submission is held.
+	await started.promise;
+	expect(order).toEqual(["submit started"]);
+	gate.resolve();
+	expect([await submitting, await updating]).toEqual(["submit", "update"]);
+	expect(order).toEqual(["submit started", "submit ended", "update started"]);
 });
 
 test("reads a sandbox's output only up to its cap, and stops the process past it", async () => {
