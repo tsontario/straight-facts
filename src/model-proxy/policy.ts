@@ -115,7 +115,12 @@ export function ratesFor(model: ModelPrice, promptTokens: number): Rates {
 	return tier.rates;
 }
 
-/** What a call cost, from its usage. Every billed token counts toward the token budget. */
+/**
+ * What a call cost, from its usage (decision 0002 §3). Every billed token counts
+ * in dollars. Token budgets count input, cache writes and output, not cache reads:
+ * cache reads are most of a session's prompt tokens, re-sent on every call, and
+ * billed at a tenth of the input rate.
+ */
 export function priceUsage(model: ModelPrice, usage: Usage): Amount {
 	const prompt = usage.input + usage.cacheWrite5m + usage.cacheWrite1h + usage.cacheRead;
 	const rates = ratesFor(model, prompt);
@@ -126,7 +131,7 @@ export function priceUsage(model: ModelPrice, usage: Usage): Amount {
 			usage.cacheWrite1h * rates.cacheWrite1h +
 			usage.cacheRead * rates.cacheRead +
 			usage.output * rates.output,
-		tokens: prompt + usage.output,
+		tokens: usage.input + usage.cacheWrite5m + usage.cacheWrite1h + usage.output,
 	};
 }
 
@@ -137,7 +142,9 @@ const MARGIN_DENOMINATOR = 10;
 /**
  * An upper bound on what a call can cost (decision 0002 §3): the counted input plus
  * a 10% margin at the highest input-side rate for that prompt length, cache writes
- * included, plus `max_tokens` at that tier's output rate.
+ * included, plus `max_tokens` at that tier's output rate. In tokens it counts the
+ * whole input too, though cache reads settle at no tokens: which part of the input
+ * the cache will serve isn't known before the call, so the bound assumes none.
  */
 export function reserve(model: ModelPrice, countedInput: number, maxTokens: number): Amount {
 	const input = Math.ceil((countedInput * MARGIN_NUMERATOR) / MARGIN_DENOMINATOR);
