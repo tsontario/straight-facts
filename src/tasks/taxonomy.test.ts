@@ -87,8 +87,11 @@ describe("the shipped taxonomy", () => {
 		expect(writesAllowed(kindOf(taxonomy, "docs"), ["src/main.ts"], isProtected)).toBe(false);
 		expect(writesAllowed(kindOf(taxonomy, "tests"), ["src/model-proxy/ledger.test.ts"], isProtected)).toBe(true);
 		expect(writesAllowed(kindOf(taxonomy, "tests"), ["src/model-proxy/ledger.ts"], isProtected)).toBe(false);
-		// The strict typecheck covers only src/, so a test file elsewhere would skip half the checks gate.
-		expect(writesAllowed(kindOf(taxonomy, "tests"), ["ledger.test.ts"], isProtected)).toBe(false);
+		// The strict typecheck covers only src/, and skips dot-named files there, which bun test
+		// still runs; a test file either way would skip half the checks gate.
+		for (const path of ["ledger.test.ts", "src/.ledger.test.ts", "src/model-proxy/.ledger.test.ts"]) {
+			expect(writesAllowed(kindOf(taxonomy, "tests"), [path], isProtected)).toBe(false);
+		}
 	});
 
 	test("every gate cites a law that exists", async () => {
