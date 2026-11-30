@@ -1,5 +1,5 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { syncChannel } from "../approvals/channel";
@@ -24,7 +24,7 @@ import {
 	TaskRefused,
 	checkTask,
 	keyCheckFailure,
-	lockTaskRun,
+	lockRuns,
 	parseTaskFile,
 	runTask,
 	summary,
@@ -288,23 +288,33 @@ describe("checking a task before anything runs", () => {
 		expect(launches).toBe(0);
 	});
 
-	test("lets one run of a task hold its lock at a time, and frees it on release", () => {
+	test("lets one run hold the machine-wide lock at a time, whatever its task, and frees it on release", () => {
 		const locks = join(dir, "runs");
-		const release = lockTaskRun(locks, "t-docs-0001");
-		const held = (() => {
-			try {
-				lockTaskRun(locks, "t-docs-0001");
-			} catch (caught) {
-				return caught;
-			}
-		})();
-		expect(held).toBeInstanceOf(RunError);
-		expect((held as RunError).message).toBe(`another run of task t-docs-0001 holds ${join(locks, "t-docs-0001.lock")}; if no run of it is going, remove that file`);
-		// Another task's run isn't held up.
-		lockTaskRun(locks, "t-other")();
+		const path = join(locks, "active.lock");
+		const release = lockRuns(locks, "t-docs-0001");
+		for (const other of ["t-docs-0001", "t-other"]) {
+			const held = (() => {
+				try {
+					lockRuns(locks, other);
+				} catch (caught) {
+					return caught;
+				}
+			})();
+			expect(held).toBeInstanceOf(RunError);
+			expect((held as RunError).message).toBe(`another run, of task t-docs-0001, holds ${path}; if no run is going, remove that file`);
+		}
+		// The refused attempts left the first lock as it was, and made no per-task lock.
+		expect(readdirSync(locks)).toEqual(["active.lock"]);
 		release();
-		lockTaskRun(locks, "t-docs-0001")();
+		lockRuns(locks, "t-other")();
 		expect(readdirSync(locks)).toEqual([]);
+	});
+
+	test("writes the process id and the task id to the lock file", () => {
+		const locks = join(dir, "runs");
+		const release = lockRuns(locks, "t-docs-0001");
+		expect(readFileSync(join(locks, "active.lock"), "utf8")).toBe(`${process.pid}\nt-docs-0001\n`);
+		release();
 	});
 
 	test("records nothing for an operator who is not on the roster", async () => {

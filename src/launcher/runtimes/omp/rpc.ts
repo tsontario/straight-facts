@@ -1,4 +1,6 @@
-import { isRecord } from "../util/guards";
+import { isRecord } from "../../../util/guards";
+import { HostToolError, type HostTool } from "../../host-tool";
+import { RuntimeError, type AgentSession, type PromptOutcome, type SandboxStdin } from "../runtime";
 
 /**
  * The control plane's side of omp's RPC mode (omp v19.2.1, `docs/rpc.md`): one JSON object
@@ -12,21 +14,8 @@ const MAX_FRAME_CHARS = 1 << 20;
 
 export type RpcFrame = Readonly<Record<string, unknown>>;
 
-export interface PromptOutcome {
-	readonly status: "completed" | "aborted" | "error";
-	/** omp's error, when the prompt failed after it was accepted. */
-	readonly error?: unknown;
-}
-
-export class RpcError extends Error {
+export class RpcError extends RuntimeError {
 	override readonly name = "RpcError";
-}
-
-/** The sandbox's stdin: a Bun subprocess's pipe. */
-export interface RpcWriter {
-	write(data: string): unknown;
-	flush?(): unknown;
-	end(): unknown;
 }
 
 interface PendingPrompt {
@@ -35,26 +24,8 @@ interface PendingPrompt {
 	outcome?: PromptOutcome;
 }
 
-/**
- * A tool the agent calls and the control plane runs (omp's host tools). Its arguments come
- * from the model, so `run` treats them as untrusted. It returns the text the agent sees.
- */
-export interface HostTool {
-	readonly name: string;
-	readonly label: string;
-	readonly description: string;
-	/** The arguments' JSON Schema. */
-	readonly parameters: Readonly<Record<string, unknown>>;
-	run(args: unknown, signal: AbortSignal): Promise<string>;
-}
-
-/** A host tool's failure the agent should see as a failed call, with this message. */
-export class HostToolError extends Error {
-	override readonly name = "HostToolError";
-}
-
-export class OmpRpc {
-	readonly #stdin: RpcWriter;
+export class OmpRpc implements AgentSession {
+	readonly #stdin: SandboxStdin;
 	readonly #onEvent: (frame: RpcFrame) => void;
 	readonly #ready = Promise.withResolvers<RpcFrame>();
 	readonly #responses = new Map<string, PromiseWithResolvers<RpcFrame>>();
@@ -76,7 +47,7 @@ export class OmpRpc {
 	#changed = Promise.withResolvers<void>();
 
 	/** `onEvent` receives every frame that answers no request: session events, notices. */
-	constructor(stdin: RpcWriter, stdout: ReadableStream<Uint8Array>, onEvent: (frame: RpcFrame) => void = () => {}) {
+	constructor(stdin: SandboxStdin, stdout: ReadableStream<Uint8Array>, onEvent: (frame: RpcFrame) => void = () => {}) {
 		this.#stdin = stdin;
 		this.#onEvent = onEvent;
 		// Nobody may be waiting for `ready` when omp exits early; the failure is kept, not thrown.

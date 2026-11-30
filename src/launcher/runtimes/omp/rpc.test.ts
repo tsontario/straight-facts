@@ -1,6 +1,8 @@
 import { expect, test } from "bun:test";
-import { HostToolError, OmpRpc, RpcError, type HostTool, type RpcFrame, type RpcWriter } from "./rpc";
-import { isRecord } from "../util/guards";
+import { HostToolError, type HostTool } from "../../host-tool";
+import type { SandboxStdin as RpcWriter } from "../runtime";
+import { OmpRpc, RpcError, type RpcFrame } from "./rpc";
+import { isRecord } from "../../../util/guards";
 
 /** An omp stand-in: what the client sends is recorded, and `emit` writes omp's frames. */
 function fakeOmp() {

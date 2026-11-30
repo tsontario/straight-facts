@@ -1,4 +1,4 @@
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { mkdtemp } from "node:fs/promises";
 import { join } from "node:path";
 import { channelState, type RequestRecord } from "../approvals/channel";
@@ -94,9 +94,11 @@ import { fetchRescanReport } from "./rescan";
  * summary, and exits 130 or 143. A launch under way finishes first; a second signal exits
  * at once.
  *
- * The command holds `runs/<task id>.lock` in the state directory from before the checks
- * until it exits, so one run of a task goes at a time. A lock left behind by a run that
- * no longer goes can be removed.
+ * The command holds the machine-wide lock `runs/active.lock` in the state directory, with
+ * its process id and task id, from before the checks until it exits, so one run at a time
+ * goes on a machine, whatever its task: each run's model proxy reads spend from the event
+ * log once, when it starts (L-0027). A lock left behind by a run that no longer goes can
+ * be removed.
  *
  * Only fixed fields and codes are recorded; nothing the agent wrote reaches the log.
  */
@@ -477,18 +479,29 @@ export function keyCheckFailure(status: number | "unreachable", model: string): 
 }
 
 /**
- * Takes the lock that lets one run of a task go at a time: `<dir>/<task id>.lock`, made
- * only if it isn't there already. Returns what releases it. Throws `RunError` if the lock
- * is held.
+ * Takes the machine-wide run lock: `<dir>/active.lock`, made only if it isn't there
+ * already, holding the process id and the task id of the run. Returns what releases it.
+ * Throws `RunError`, naming the task of the run that holds it, if the lock is held.
+ *
+ * One run at a time on a machine, whatever its task: each run's model proxy reads spend
+ * from the event log once, when it starts, so two runs at once check a lane's and the
+ * factory's budgets without seeing each other's spend, and together could exceed them
+ * (L-0027). The lock stays until the orchestrator runs every task under one proxy.
  */
-export function lockTaskRun(dir: string, taskId: string): () => void {
+export function lockRuns(dir: string, taskId: string): () => void {
 	mkdirSync(dir, { recursive: true, mode: 0o700 });
-	const path = join(dir, `${taskId}.lock`);
+	const path = join(dir, "active.lock");
 	try {
-		writeFileSync(path, `${process.pid}\n`, { flag: "wx" });
+		writeFileSync(path, `${process.pid}\n${taskId}\n`, { flag: "wx" });
 	} catch (error) {
 		if (error instanceof Error && "code" in error && error.code === "EEXIST") {
-			throw new RunError(`another run of task ${taskId} holds ${path}; if no run of it is going, remove that file`);
+			let holder = "unknown task";
+			try {
+				holder = `task ${readFileSync(path, "utf8").split("\n")[1] || "unknown"}`;
+			} catch {
+				// The holder released it, or the file can't be read; the error still names the file.
+			}
+			throw new RunError(`another run, of ${holder}, holds ${path}; if no run is going, remove that file`);
 		}
 		throw error;
 	}
@@ -528,8 +541,8 @@ if (import.meta.main) {
 	let proxy: ModelProxy | undefined;
 	try {
 		const task = parseTaskFile(await Bun.file(file).text());
-		// Held until the process ends, so two runs of one task can't both pass the checks.
-		release = lockTaskRun(join(STATE_DIR, "runs"), task.id);
+		// Held until the process ends, before any check or record, so no second run goes (see lockRuns).
+		release = lockRuns(join(STATE_DIR, "runs"), task.id);
 		const [approvers, taxonomy, lanes, policy, images, scanner] = await Promise.all([loadApprovers(), loadTaxonomy(), loadLaneCharters(), loadPricePolicy(), loadImages(), betterleaks()]);
 		const clone = (repo: string): Promise<ControlClone> => ControlClone.open(join(STATE_DIR, "clones", `${repo}.git`), `https://github.com/${repo}.git`);
 		// Every check comes before the model proxy asks for the keychain's password, so a

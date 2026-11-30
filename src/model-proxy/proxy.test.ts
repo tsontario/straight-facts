@@ -128,8 +128,8 @@ const LARGE: Amount = { nanoUsd: 1_000_000_000_000, tokens: 1_000_000_000 };
 const REQUEST = { model: "test-model", max_tokens: 1000, stream: true, messages: [{ role: "user", content: "hi" }] };
 /** What REQUEST reserves: 1,100 input tokens at the 1-hour cache-write rate (2), and 1,000 output tokens at 5. */
 const RESERVED: Amount = { nanoUsd: 1100 * 2000 + 1000 * 5000, tokens: 2100 };
-/** What USAGE costs: 900 input at 1, 100 cache reads at 0.1, 50 output at 5. */
-const COST: Amount = { nanoUsd: 900 * 1000 + 100 * 100 + 50 * 5000, tokens: 1050 };
+/** What USAGE costs: 900 input at 1, 100 cache reads at 0.1, 50 output at 5. Cache reads count in dollars, not tokens. */
+const COST: Amount = { nanoUsd: 900 * 1000 + 100 * 100 + 50 * 5000, tokens: 950 };
 
 let dir: string;
 let log: EventLog;
@@ -424,8 +424,8 @@ describe("the model proxy", () => {
 		behaviour = "cache-split";
 		start();
 		await (await call()).text();
-		// 30 at the 5-minute rate (1.25) and the other 70 at the 1-hour rate (2), on top of COST.
-		expect(payload(events("model.call")[1])).toMatchObject({ usage: { cache_write_5m: 30, cache_write_1h: 70 }, cost_nano_usd: COST.nanoUsd + 30 * 1250 + 70 * 2000 });
+		// 30 at the 5-minute rate (1.25) and the other 70 at the 1-hour rate (2), on top of COST; cache writes count as tokens.
+		expect(payload(events("model.call")[1])).toMatchObject({ usage: { cache_write_5m: 30, cache_write_1h: 70 }, cost_nano_usd: COST.nanoUsd + 30 * 1250 + 70 * 2000, tokens: COST.tokens + 100 });
 	});
 
 	test("settles at the full reservation an answer that reports priority capacity, which the policy doesn't price", async () => {
