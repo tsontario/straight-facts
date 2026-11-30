@@ -229,6 +229,31 @@ These events are appended by the model proxy, [`src/model-proxy/proxy.ts`](../sr
 | `main` | always | The `main` commit delivered. |
 | `branch` | always | The task's branch head delivered, or `null` if the task's branch does not exist on the remote. |
 
+### `change.synced`
+
+- **Appended by:** [`src/changes/catch-up.ts`](../src/changes/catch-up.ts), in `catchUp`.
+- **When:** The control plane has merged `main` into the task's branch cleanly and pushed the merge to the branch. The merge is judged first, as a submission's net change is, and a halt is checked again before the push. It is appended before the merge is handed to a running session's sandbox.
+- **Actor, lane, task:** `control-plane`; the task's lane and task.
+
+| Payload field | Present | Holds |
+| --- | --- | --- |
+| `branch` | always | The task's branch name, `sf/<task id>`. |
+| `commit` | always | The merge commit pushed as the branch's new head. |
+| `main` | always | The `main` commit that was merged in. |
+
+### `change.conflicted`
+
+- **Appended by:** [`src/changes/catch-up.ts`](../src/changes/catch-up.ts), in `catchUp`.
+- **When:** The control plane cannot catch the task's branch up with `main` cleanly, and leaves the branch alone. It is appended once for each `main` commit and branch head: if the log already holds one for the task with the same `main` and `head`, no further event is appended.
+- **Actor, lane, task:** `control-plane`; the task's lane and task.
+
+| Payload field | Present | Holds |
+| --- | --- | --- |
+| `branch` | always | The task's branch name, `sf/<task id>`. |
+| `head` | always | The branch's head commit at the time. |
+| `main` | always | The `main` commit the branch was to be caught up with. |
+| `reason` | always | `conflict` (the merge is not clean), `writes` (the merge's net change touches a path the task kind may not write), `workflows` (it touches a CI workflow or action), `codeowners` (the base commit's CODEOWNERS can't be read exactly) or `media` (the merge shows an image or other media from outside the repository that `main` did not). |
+
 ## Approvals
 
 The approvals channel is [`src/approvals/channel.ts`](../src/approvals/channel.ts); the executor that carries out approved actions is [`src/approvals/executor.ts`](../src/approvals/executor.ts). An approval request's `request` field is a random UUID set when the request is made; `comment` is a GitHub comment id and `issue` a GitHub issue number.
