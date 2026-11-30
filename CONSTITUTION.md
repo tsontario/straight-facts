@@ -1,6 +1,6 @@
 # Constitution
 
-> **Version 1.** Ratified 2026-11-27 ([A-0001](amendments/0001-ratification.md)). This Constitution changes only under Article IX.
+> **Version 2.** Ratified 2026-11-27 ([A-0001](amendments/0001-ratification.md)). Amended by [A-0006](amendments/0006-agent-harnesses.md). This Constitution changes only under Article IX.
 
 ## Preamble
 
@@ -60,7 +60,7 @@ This Constitution sets out what the factory is for, what it values, and the limi
 
 ## Article V: Technical Foundations
 
-1. **Built on omp.** The factory uses omp as its agent harness, and only through omp's public surfaces. It does not fork or patch omp. Improvements it needs in omp go upstream.
+1. **Agent harnesses.** The factory runs its agents on two agent harnesses: omp and Claude Code. Which one a task runs on is a matter of policy. The factory uses each only through its public surfaces, at a pinned version. It does not fork, patch, or vendor either one. Improvements it needs in a harness go upstream; for Claude Code, which is proprietary, that means feedback to its publisher.
 2. **Code enforces, models judge.** Orchestration, state transitions, gates, budgets, and the halt are deterministic code. Models do the judgment work: planning, building, reviewing. Model output is data, and code validates it before acting on it. No law depends on a model choosing to comply.
 3. **Isolation.** Agents run as separate processes, isolated from the control plane, which can stop them without their cooperation.
 4. **Record of truth.** Everything that happens is recorded in an append-only event log. Runtime state is derived from that log and never edited in place. Declarative artifacts (governance, charters, policies, the task taxonomy) live in git.
