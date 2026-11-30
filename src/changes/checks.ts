@@ -1,5 +1,5 @@
 import { FACTORY_BOT } from "../control-plane/identity";
-import { GATEWAY_HOST, READ_ONLY_ENDPOINTS, endpointUrl } from "../gateway/endpoints";
+import { GATEWAY_HOST, NPM_ENDPOINT, endpointUrl } from "../gateway/endpoints";
 
 /**
  * The checks a submission's commits pass before the control plane pushes them (decision
@@ -63,8 +63,6 @@ export function isWorkflowPath(path: string): boolean {
 	return path.startsWith(".github/workflows/") || path.startsWith(".github/actions/");
 }
 
-const NPM = READ_ONLY_ENDPOINTS.find(endpoint => endpoint.host === "registry.npmjs.org");
-
 /** Lockfiles that record each package's registry URL, which the control plane rewrites. */
 export function isLockfile(path: string): boolean {
 	return path === "bun.lock" || path.endsWith("/bun.lock");
@@ -82,16 +80,28 @@ export function namesGateway(text: string): boolean {
 	return text.includes(`http://${GATEWAY_HOST}:`);
 }
 
+/** A JSON string's contents, on one line: any character but a quote or a backslash, or an escape. */
+const STRING_BODY = String.raw`(?:[^"\\\n]|\\.)*`;
 /**
- * A lockfile written in a sandbox records packages at the gateway's npm endpoint, which
- * exists only there. This points them back at the public registry the endpoint reads
- * from; the lockfile's integrity hashes still pin each package. Undefined if nothing in
- * `text` names the gateway.
+ * A package entry in `bun.lock`, `["name@version", "<tarball URL>", ...`, whose tarball URL
+ * is on the gateway's npm endpoint. The first group is the entry up to the URL.
+ */
+const GATEWAY_REGISTRY = `${endpointUrl(NPM_ENDPOINT)}/`.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const GATEWAY_TARBALL = new RegExp(String.raw`(\["${STRING_BODY}", )"${GATEWAY_REGISTRY}${STRING_BODY}"`, "g");
+
+/**
+ * A lockfile written in a sandbox records each package it installed through the gateway's
+ * npm endpoint by its tarball URL there, which exists only in the sandbox. Bun records a
+ * package from the public registry with an empty URL instead, and fetches such a package
+ * from whichever registry it is configured with: the public one outside a sandbox, the
+ * endpoint inside one. This empties each such URL, so the lockfile reads as host bun
+ * writes it; the integrity hashes still pin each package. Nothing else changes, so
+ * anything else that names the gateway stays for the submission to refuse. Undefined if
+ * no entry names the endpoint.
  */
 export function rewriteLockfile(text: string): string | undefined {
-	if (!NPM) throw new Error("no npm endpoint is defined");
-	const gateway = `${endpointUrl(NPM)}/`;
-	return text.includes(gateway) ? text.replaceAll(gateway, `${NPM.upstream}/`) : undefined;
+	const rewritten = text.replace(GATEWAY_TARBALL, '$1""');
+	return rewritten === text ? undefined : rewritten;
 }
 
 /** GitHub's mention: an `@` and a handle, not preceded by a word character (so not an email address). */

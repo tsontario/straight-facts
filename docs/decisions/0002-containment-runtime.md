@@ -95,9 +95,11 @@ flowchart LR
   - Every other path and method is refused.
 - **Read-only endpoints.** Some hosts accept writes from anyone who holds a token: `github.com` and `registry.npmjs.org`. These are never reachable over HTTPS.
   - The gateway serves them as plain-HTTP reverse proxies inside the task network, and accepts only `GET` and `HEAD`.
-  - The sandbox is configured to use these endpoints, for example `bun install --registry`.
+  - When the task's profile lists `registry.npmjs.org` in `read_only`, the sandbox's environment points bun and npm at the npm endpoint: the launcher sets `BUN_CONFIG_REGISTRY`, `NPM_CONFIG_REGISTRY` and `npm_config_registry` to `http://gateway:4873/`. These outrank `.npmrc` and `bunfig.toml`, so `bun install` needs no `--registry`. Under any other profile all three are unset, whatever the image or the docker client's configuration sets.
+  - Limit: a sandbox keeps the environment it started with. A widening that adds the npm endpoint while a task runs restarts the gateway only. The notice the agent gets that the widening was done gives the endpoint's URL, and tells it to pass `--registry` or set `BUN_CONFIG_REGISTRY` for the rest of the session.
   - Package metadata lists tarball URLs on `https://registry.npmjs.org`. The npm endpoint rewrites each `dist.tarball` URL to point at itself.
-  - When changes are submitted (§5), every tarball URL in `bun.lock` that names the gateway is rewritten back to `https://registry.npmjs.org/`. A lockfile that still names the gateway is refused.
+  - When changes are submitted (§5), each package in `bun.lock` whose tarball URL is on the npm endpoint gets an empty tarball URL instead. That is how bun records a package from the default registry: outside a sandbox it fetches the package from `https://registry.npmjs.org`, inside one from the npm endpoint. The integrity hashes are unchanged and still pin each package. A package file that still names the gateway is refused.
+  - Limit: only `bun.lock` is rewritten. Any other package file that names the gateway, such as a `package-lock.json` written in the sandbox, is refused.
   - Git's HTTP protocol needs `POST` even to read, so the GitHub endpoint cannot serve `git clone`. Agents read repositories as tarballs from `codeload.github.com`.
   - `tasks/taxonomy.toml` gains a `read_only` host list for each profile. It is added with this step, together with its tests.
 - **Egress.**
@@ -260,7 +262,7 @@ Each step carries the CI tests that prove its mechanism. Each is one pull reques
      - the `none` profile reaches nothing;
      - private and Docker addresses, `*.docker.internal`, CONNECT to any port but 443, and SNI mismatches are all refused;
      - each read-only endpoint refuses every method except `GET` and `HEAD`;
-     - `bun install` succeeds through the npm endpoint while HTTPS to registry.npmjs.org is refused;
+     - in a sandbox whose profile lists the npm registry, `bun install --frozen-lockfile` succeeds with no `--registry` while HTTPS to registry.npmjs.org is refused, and a lockfile written there, once submitted, is the one bun writes outside a sandbox and installs again in the next sandbox;
      - the new `read_only` field in the taxonomy is validated.
 3. **Model proxy.**
    - Tests, against a fake upstream:

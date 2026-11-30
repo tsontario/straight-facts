@@ -44,8 +44,9 @@ import type { Scanner } from "./scan";
  *    `CODEOWNERS`. A merge's change is measured from its parent on `main`, else its parent
  *    on the task's branch, else its first parent. No task may change CI workflows or
  *    actions, which run on its pull request before anyone reviews it;
- * 4. points any lockfile that names the gateway back at the public registry, in a commit
- *    of its own, and refuses a package file that still names the gateway;
+ * 4. empties every lockfile tarball URL on the gateway's npm endpoint, as bun records a
+ *    package from the default registry, in a commit of its own, and refuses a package file
+ *    that still names the gateway;
  * 5. refuses a commit that makes a Markdown file show an image or other media from
  *    outside the repository, which GitHub would fetch whenever anyone views the file;
  * 6. scans, with the pinned scanner, the judged commits' changes and the net change
@@ -142,7 +143,7 @@ const MAX_COMMITS = 500;
  */
 const MAX_LISTING_BYTES = 16 * 1024 * 1024;
 const MAX_PATCH_BYTES = 96 * 1024 * 1024;
-const LOCKFILE_MESSAGE = "Point the lockfile at the public npm registry\n\nThe sandbox installed packages through its gateway; the integrity hashes are unchanged.\n";
+const LOCKFILE_MESSAGE = "Drop the gateway's tarball URLs from the lockfile\n\nThe sandbox installed packages through its gateway, which exists only there. Each is now recorded as bun records a package from the default registry, without a tarball URL; the integrity hashes are unchanged.\n";
 
 /** The branch a task's work is pushed to. */
 export function taskBranch(taskId: string): string {

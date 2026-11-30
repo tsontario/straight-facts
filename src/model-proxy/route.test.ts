@@ -47,6 +47,7 @@ describe.skipIf(!dockerAvailable)("a model call from omp in a sandbox", () => {
 			network: network.name,
 			workspace: dir,
 			command: ["sh", "-c", script],
+			readOnly: [],
 		});
 		proc.stdin.end();
 		const [stdout, stderr, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);

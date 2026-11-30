@@ -81,6 +81,7 @@ describe.skipIf(!dockerAvailable)("a tool call from a sandbox", () => {
 			network: network.name,
 			workspace: dir,
 			command: ["bun", "/workspace/probe.mjs"],
+			readOnly: [],
 		});
 		proc.stdin.end();
 		const [stdout, stderr, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);

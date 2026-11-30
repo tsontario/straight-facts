@@ -214,7 +214,7 @@ test("refuses work that doesn't build on the base, or doesn't fast-forward the t
 	expect(sh(remote, ["rev-parse", "refs/heads/sf/t-1"])).toBe(first);
 });
 
-test("points a lockfile written through the gateway back at the public registry, in a commit of its own", async () => {
+test("drops a lockfile's gateway tarball URLs, as bun records a package from the default registry, in a commit of its own", async () => {
 	const work1 = commit({ "bun.lock": GATEWAY_LOCK, "pkg/bun.lock": GATEWAY_LOCK.replace("left-pad", "left-pad") });
 	const outcome = await submit(kindOf(KINDS, "feature"));
 	expect(outcome).toMatchObject({ ok: true, lockfileRewritten: true, workspace: "fast_forwarded" });
@@ -222,11 +222,9 @@ test("points a lockfile written through the gateway back at the public registry,
 	expect(head).not.toBe(work1);
 	expect(sh(remote, ["rev-parse", `${head}^`])).toBe(work1);
 	for (const path of ["bun.lock", "pkg/bun.lock"]) {
-		const pushedLock = sh(remote, ["show", `${head}:${path}`]);
-		expect(pushedLock).not.toContain("http://gateway:4873/");
-		expect(pushedLock).toContain("https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz");
-		expect(pushedLock).toContain("sha512-XI5MPzVNApjAyhQzphX8BkmKsKUxD4LdyK24iZeQuN/Npr+rAjjc");
+		expect(sh(remote, ["show", `${head}:${path}`])).toBe(GATEWAY_LOCK.replace('"http://gateway:4873/left-pad/-/left-pad-1.3.0.tgz"', '""').trimEnd());
 	}
+	expect(sh(remote, ["log", "-1", "--format=%s", head])).toBe("Drop the gateway's tarball URLs from the lockfile");
 	expect(sh(remote, ["log", "-1", "--format=%an <%ae>|%cn <%ce>", head])).toBe(`${FACTORY_BOT.name} <${FACTORY_BOT.email}>|${FACTORY_BOT.name} <${FACTORY_BOT.email}>`);
 });
 
@@ -367,8 +365,10 @@ test("scans the net change too, so a merge can't bring back content no commit's 
 });
 
 test("refuses a package file that still names the gateway, which the rewrite doesn't cover", async () => {
-	commit({ "package.json": `{ "dependencies": { "left-pad": "http://gateway:4873/left-pad/-/left-pad-1.3.0.tgz" } }\n`, ".npmrc": "registry=http://gateway:4873/\n", "bun.lock": GATEWAY_LOCK });
-	expect(await submit(kindOf(KINDS, "feature"))).toMatchObject({ ok: false, code: "lockfile", detail: "these files name the sandbox's gateway, which exists only in the sandbox: .npmrc, package.json" });
+	// A dependency on a tarball URL is recorded in the lockfile as its own specifier, not as a registry package's tarball URL.
+	const tarballLock = `{\n  "packages": {\n    "left-pad": ["left-pad@http://gateway:4873/left-pad/-/left-pad-1.3.0.tgz", {}, "sha512-XI5MPzVNApjAyhQzphX8BkmKsKUxD4LdyK24iZeQGinBN9yTQT3bFlCBy/aVx2HrNcqQGsdot8ghrjyrvMCoEA=="],\n  }\n}\n`;
+	commit({ "package.json": `{ "dependencies": { "left-pad": "http://gateway:4873/left-pad/-/left-pad-1.3.0.tgz" } }\n`, ".npmrc": "registry=http://gateway:4873/\n", "bun.lock": GATEWAY_LOCK, "pkg/bun.lock": tarballLock });
+	expect(await submit(kindOf(KINDS, "feature"))).toMatchObject({ ok: false, code: "lockfile", detail: "these files name the sandbox's gateway, which exists only in the sandbox: .npmrc, package.json, pkg/bun.lock" });
 });
 
 test("refuses mentions of people and references to other repositories in the pull request and the commit messages", async () => {
