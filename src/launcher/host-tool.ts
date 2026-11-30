@@ -4,8 +4,8 @@
  */
 
 /**
- * A tool the agent calls and the control plane runs (omp's host tools). Its arguments come
- * from the model, so `run` treats them as untrusted. It returns the text the agent sees.
+ * A tool the agent calls and the control plane runs. Its arguments come from the model, so
+ * `run` treats them as untrusted. It returns the text the agent sees.
  */
 export interface HostTool {
 	readonly name: string;
