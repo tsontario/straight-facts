@@ -139,11 +139,11 @@ Steps 3 and 4 also need Constitution amendments, which take effect only once at 
    - the model proxy forwarding a plan task's own credential;
    - token budgets;
    - the scanner rule.
-5. **Memory and messaging.** Decision 0001's memory adapter and its five tools, for both runtimes.
+5. **Memory and messaging.** Decision 0001's memory adapter and its five tools, for both runtimes. A required CI test shows that an agent on either runtime reaches memory and messages only through those tools, with the runtime's own memory off.
 
 ## Open questions
 
-- **Which lane owns this:** lane-0002, whose scope covers the session lifecycle, with a charter change; or a lane of its own.
+- **Which lane owns this:** settled. Lane-0002 builds it, under its criterion 6 (#44).
 - **A dollar cap:** whether Claude Code's command line has a dollar cap flag. Only an `error_max_budget_usd` result is documented [SDK-TS]. The model proxy's token budget doesn't depend on it.
 - **Token refresh:** whether a `setup-token` token needs `platform.claude.com` at runtime. If it does, plan mode can't refresh through the model route, and the build must say how it gets a new token.
 - **The input format:** the raw `stream-json` input format outside the SDK's types isn't documented. The build pins the version and tests it.
