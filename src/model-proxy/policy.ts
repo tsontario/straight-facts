@@ -119,7 +119,7 @@ export function ratesFor(model: ModelPrice, promptTokens: number): Rates {
  * What a call cost, from its usage (decision 0002 §3). Every billed token counts
  * in dollars. Token budgets count input, cache writes and output, not cache reads:
  * cache reads are most of a session's prompt tokens, re-sent on every call, and
- * billed at a tenth of the input rate.
+ * billed at a tenth of the input rate or less.
  */
 export function priceUsage(model: ModelPrice, usage: Usage): Amount {
 	const prompt = usage.input + usage.cacheWrite5m + usage.cacheWrite1h + usage.cacheRead;

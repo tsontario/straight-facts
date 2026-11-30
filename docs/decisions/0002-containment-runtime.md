@@ -128,7 +128,7 @@ flowchart LR
      - input: the counted input plus a 10% margin, because `count_tokens` is an estimate, at the highest input-side rate for that prompt size, including cache writes;
      - output: `max_tokens` at the output rate for that tier.
 
-     Token budgets count input, cache writes and output. Cache reads cost money and count toward dollar budgets, not token budgets: they are most of a session's prompt tokens, about 90% in real runs, re-sent on every call and billed at a tenth of the input rate, so counting them would make token budgets bind long before money. The reservation still counts the whole input in tokens, because it can't know before the call which part the cache will serve.
+     Token budgets count input, cache writes and output. Cache reads cost money and count toward dollar budgets, not token budgets: they are most of a session's prompt tokens, about 90% in real runs, re-sent on every call and billed at a tenth of the input rate or less, so counting them would make token budgets bind long before money. The reservation still counts the whole input in tokens, because it can't know before the call which part the cache will serve.
   4. If any budget can't cover the reservation, the call is refused.
   5. The reservation is appended to the event log before the call is forwarded.
 - **Settlement, after the call.**
