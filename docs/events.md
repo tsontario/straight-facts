@@ -1,0 +1,511 @@
+# The event log
+
+The factory's record of truth ([L-0016](../laws/L-0016-event-log.md)): an append-only, hash-chained log of events in SQLite, written through `EventLog.append` in [`src/event-log/event-log.ts`](../src/event-log/event-log.ts). This page is for someone reading the log or building on it. It lists every event type that code under `src/` (outside test files) appends, when each is appended, and the payload it writes.
+
+## What every event carries
+
+Besides its payload, every event carries these fields (`LoggedEvent` in [`src/event-log/event-log.ts`](../src/event-log/event-log.ts)). The caller supplies `type`, `actor`, `lane` and `task`; the log sets the rest.
+
+| Field | Holds |
+| --- | --- |
+| `seq` | Position in the log: the newest event's `seq` plus one, starting at 1. |
+| `id` | A unique event id; by default `crypto.randomUUID()`. |
+| `ts` | The time of the append, as an ISO 8601 string (`Date.toISOString()`), from the log's clock. |
+| `type` | Dotted lowercase name. It must match `^[a-z][a-z0-9_-]*(?:\.[a-z][a-z0-9_-]*)*$`. |
+| `actor` | Who caused the event: a non-empty, well-formed string. Every event below is appended with `control-plane` or an approver's roster handle as its actor; each entry says which. |
+| `lane` | The lane id, or `null` if the caller gave none. When given, it is a non-empty string. |
+| `task` | The task id, or `null` if the caller gave none. When given, it is a non-empty string. |
+| `payload` | A JSON value, stored in canonical form (object keys sorted). Every payload below is an object. |
+| `prevHash` | The previous event's `hash`; for the first event, 64 zeros. Stored as `prev_hash`. |
+| `hash` | SHA-256, in hex, of the canonical JSON of the event's other fields (`seq`, `id`, `ts`, `type`, `actor`, `lane`, `task`, `payload`, `prevHash`). |
+
+Storage refuses `UPDATE` and `DELETE`, and any `INSERT` that is not the next `seq`, chained to the newest event's hash. `EventLog.verify()` recomputes the chain. [L-0016](../laws/L-0016-event-log.md) states the law, and the comment at the top of [`src/event-log/event-log.ts`](../src/event-log/event-log.ts) states what the storage can and cannot detect.
+
+In the entries below, "Actor" gives the value the code passes as `actor`, and "Lane and task" says whether `lane` and `task` are set; when they are not, they are `null`. A field marked "always" is written by every append of that type. Payload fields the code never writes are not listed.
+
+The types are grouped by the part of the factory that appends them:
+
+- [Tasks](#tasks)
+- [Launching and sandboxes](#launching-and-sandboxes)
+- [Model calls](#model-calls)
+- [Changes](#changes)
+- [Approvals](#approvals)
+- [Halts](#halts)
+
+## Tasks
+
+### `task.refused`
+
+Source: [`src/launcher/run.ts`](../src/launcher/run.ts) (`refuseTask`, called by `checkTask` and `refuseIfUsed`).
+
+Appended when a task is refused before it is recorded; the refusal is thrown after the append. `checkTask` checks, in this order: no acceptance criteria, a kind not in the taxonomy, a lane with no open charter, an id already used, a model not in the price policy, a halt covering the task's lane or repository, a secret or personal data found in the task file by the scanner, and a base commit that is not on `main`. `runTask` repeats the id check before it records the task. Nothing else is written to the payload.
+
+Actor: `control-plane`. Lane and task: both set, from the task file.
+
+| Field | Present | Holds |
+| --- | --- | --- |
+| `code` | always | One of `no_criteria`, `undeclared_kind`, `no_lane`, `reused_id`, `unknown_model`, `halted`, `secret`, `base_not_on_main`. `reused_id` is given when the log already holds any event with this task id other than a `task.refused`. |
+
+### `task.recorded`
+
+Source: [`src/launcher/run.ts`](../src/launcher/run.ts) (`runTask`).
+
+Appended once `runTask` has checked the task id again and found that the run was not aborted, before the workspace is created and before the task is launched.
+
+Actor: the operator's approver roster handle (`checked.by`). Lane and task: both set, from the task file.
+
+| Field | Present | Holds |
+| --- | --- | --- |
+| `repo` | always | The repository the task works on. |
+| `kind` | always | The task kind's name. |
+| `base` | always | The base commit, with `main` resolved to the commit it was at when the task was checked. |
+| `model` | always | The model id from the task file. |
+| `budget` | always | An object: `money_usd` (number of US dollars) and `tokens` (number), from the task file. |
+| `deadline` | always | ISO 8601 string: the time of this append plus the task's `deadline_minutes`. |
+| `acceptance` | always | The task file's acceptance criteria, as an array of strings. |
+| `instructions` | always | The task file's instructions text. |
+
+### `task.run_ended`
+
+Source: [`src/launcher/run.ts`](../src/launcher/run.ts) (`finish`, called by `runTask`).
+
+Appended once at the end of `runTask`: after a launch that threw (the task's recording is already in the log), or after the session has been stopped and its end awaited.
+
+Actor: `control-plane`. Lane and task: both set, from the task file.
+
+| Field | Present | Holds |
+| --- | --- | --- |
+| `reason` | always | Why the run ended; see below. |
+| `pull_request` | always | The `pull_request` value of the latest `change.submitted` event for this task whose actor is `control-plane` and whose `pull_request` is a string; `null` if there is none. |
+| `follow_ups` | always | The number of follow-up prompts the run sent after a turn ended without a submission: 0 or 1. It is 0 when the launch threw. |
+
+`reason` is one of `submitted`, `no_submission`, `deadline`, `halted`, `failed`, `interrupted`, chosen by these branches:
+
+- The launch threw: `interrupted` if the run's abort signal was aborted; otherwise `halted` or `deadline` if the launcher refused with that code; otherwise `failed` (any other error, including a launcher refusal coded `image_flagged`).
+- The launch succeeded:
+  - `submitted` if the agent's turn handling found a `change.submitted` event for the task by `control-plane`, whether or not the run was aborted afterwards;
+  - otherwise `interrupted` if the abort signal was aborted;
+  - otherwise `no_submission` if the agent's turn ended without a submission after one follow-up and no approval request of the task was still open (not closed, without an outcome, and not refused);
+  - otherwise, when the session ended first or the turn handling failed: `deadline` if the session stopped with reason `deadline`; `halted` if it stopped with reason `halted` or a halt in the log covers the task's lane or repository; else `failed`.
+
+## Launching and sandboxes
+
+### `launch.refused`
+
+Source: [`src/launcher/launcher.ts`](../src/launcher/launcher.ts) (`refuse` in `launchTask`).
+
+Appended when `launchTask` refuses a task, immediately before it throws. The sites are:
+
+- `halted`: a halt in the log covers the task's lane or repository, checked at the start; again after the rescan report is assessed, from the scopes of the halt file that `writeHaltFile` rewrites from the log; and a third time once omp in the sandbox has signalled it is ready. The third refusal comes after `sandbox.started` has been appended, and the sandbox is stopped before it is thrown.
+- `image_flagged`: after the image assessment, at least one of the two images the task would run (`sandbox`, `gateway`) is flagged.
+- `deadline`: after the rescan and the halt-file rewrite, the task's deadline has already passed.
+
+Actor: `control-plane`. Lane and task: both set.
+
+| Field | Present | Holds |
+| --- | --- | --- |
+| `code` | always | `halted`, `image_flagged` or `deadline`. |
+| `images` | only when `code` is `image_flagged` | An array with one object for each flagged image, with `image` (`sandbox` or `gateway`), `reference` (the image reference), `flag` and `critical`. `flag` is `missing` if there is no usable rescan report or the report has no entry for that image and reference; `old` if the report's `scannedAt` is more than 8 days before now; `critical` if the report entry lists critical findings. They are checked in that order. `critical` is an array of strings, the entry's critical finding ids when `flag` is `critical`, and empty otherwise. |
+
+### `image.pin_stale`
+
+Source: [`src/launcher/launcher.ts`](../src/launcher/launcher.ts) (`launchTask`).
+
+Appended during a launch, after the first halt check and before the flagged-image check, once for each image that the latest rescan report lists, for the same reference, with a pin more than 31 days old. It is not deduplicated: every launch that reaches the assessment appends it again, and does so even if the launch is then refused for another reason. A task still starts on account of a stale pin alone.
+
+Actor: `control-plane`. Lane and task: both set.
+
+| Field | Present | Holds |
+| --- | --- | --- |
+| `image` | always | `sandbox` or `gateway`. |
+| `reference` | always | The image reference the task would run. |
+| `age_days` | always | Whole days (rounded down) from the report entry's `pinnedAt` to the time of the launch. |
+
+### `interruption.pending`
+
+Source: [`src/launcher/launcher.ts`](../src/launcher/launcher.ts) (`interruptOnce`, called by `launchTask`).
+
+Appended for an image the rescan assessment flags or finds stale, unless the log already holds an `interruption.pending` event whose payload has the same `category`, `reference` and `flag` (for a stale pin, `flag` is absent on both). It is called for each stale image, and for each flagged image before the launch is refused. The approvals channel later delivers it as an issue.
+
+Actor: `control-plane`. Lane and task: neither is set.
+
+The payload is the interruption's own fields with any undefined value left out. There are two shapes.
+
+| Field | Present | Holds |
+| --- | --- | --- |
+| `category` | always | `image_flagged` or `image_pin_stale`. |
+| `reference` | always | The image reference. |
+| `flag` | only when `category` is `image_flagged` | `missing`, `old` or `critical`, as in `launch.refused`. |
+| `image` | always | `sandbox` or `gateway`. |
+| `decision` | always | Text stating the decision for the approver. |
+| `options` | always | An array of two strings. |
+| `recommendation` | always | Text. |
+| `evidence` | always | An object. For `image_flagged`: `flag`, `critical` (an array of strings, as above) and `report_scanned_at` (the report's `scannedAt`, or `null` if there is no report). For `image_pin_stale`: `age_days`, the same number as in `image.pin_stale`. |
+
+### `sandbox.started`
+
+Source: [`src/launcher/launcher.ts`](../src/launcher/launcher.ts) (`launchTask`).
+
+Appended once the session's sandbox process has been started (after the task's gateway is up and the workspace is filled), before the launcher waits for omp to signal that it is ready. It is not appended if the launch fails before that point.
+
+Actor: `control-plane`. Lane and task: both set.
+
+| Field | Present | Holds |
+| --- | --- | --- |
+| `model` | always | The task's model id. |
+| `sandbox` | always | The sandbox image reference. |
+| `gateway` | always | The gateway image reference. |
+| `deadline` | always | The task's deadline, as an ISO 8601 string. |
+
+### `sandbox.stopped`
+
+Source: [`src/launcher/launcher.ts`](../src/launcher/launcher.ts) (`launchTask`).
+
+Appended once the session's sandbox process has exited, after the task token is unregistered from the model proxy and the task's network has been stopped.
+
+Actor: `control-plane`. Lane and task: both set.
+
+| Field | Present | Holds |
+| --- | --- | --- |
+| `reason` | always | The reason the launcher set first, while the sandbox was still running; `exited` if it set none. `stopped`: the launcher stopped the session (`Session.stop`, or giving up on omp starting or taking its host tools). `deadline`: the task's deadline timer killed it. `halted`: the launcher stopped it on seeing a halt once omp was ready. `exited`: the sandbox exited with no reason set, which is what happens when it exits on its own or is killed from outside the launcher, as a halt's `docker kill` does. |
+| `exit_code` | always | The sandbox process's exit code. |
+| `wall_ms` | always | Milliseconds, rounded, from the moment the session's sandbox process had been started (the clock is read after `startSandbox` returns, before `sandbox.started` is appended) to the moment the process had exited, the task token was unregistered, and the task's network stop had finished. It does not include the launcher's earlier steps (the rescan, the gateway start, filling the workspace), and it includes the network stop. |
+
+### `sandbox.kill_failed`
+
+Source: [`src/launcher/launcher.ts`](../src/launcher/launcher.ts) (`killUntilExited`, called from `kill` in `launchTask`).
+
+Appended when the launcher kills the session's sandbox (`docker kill`) and it has still not exited after the third kill, each followed by a 5-second wait. Each kill loop appends it at most once; the loop goes on killing afterwards until the sandbox exits. A kill loop is started by the deadline timer or by a stop of the session.
+
+Actor: `control-plane`. Lane and task: both set.
+
+| Field | Present | Holds |
+| --- | --- | --- |
+| `reason` | always | The reason given to the kill that started this loop: `deadline`, `stopped` or `halted`. It can differ from `reason` in `sandbox.stopped`, where the first reason set stays. |
+
+## Model calls
+
+All three are appended by `ModelProxy` in [`src/model-proxy/proxy.ts`](../src/model-proxy/proxy.ts), for requests that reach the proxy from a task's gateway, with `control-plane` as the actor, and with the task and lane the proxy has registered for the request's token.
+
+### `model.reserved`
+
+Source: [`src/model-proxy/proxy.ts`](../src/model-proxy/proxy.ts) (`#handle`).
+
+Appended for a `POST /v1/messages` call that has passed the halt check, the request checks, the budget check on the cheapest outcome, the `count_tokens` rate limit, the `count_tokens` call, and the budget check on the full reservation; just before the request is forwarded to the model API.
+
+| Field | Present | Holds |
+| --- | --- | --- |
+| `reservation` | always | A random UUID that the call's `model.call` repeats. |
+| `model` | always | The id of the model in the price policy that the request named. |
+| `counted_input` | always | The input token count that `count_tokens` returned. |
+| `max_tokens` | always | The request's `max_tokens`. |
+| `reserved_nano_usd` | always | The upper bound on the call's cost, in nano-USD, from `reserve` in `src/model-proxy/policy.ts`. |
+| `reserved_tokens` | always | The upper bound on the call's tokens: `counted_input` plus a 10% margin, rounded up, plus `max_tokens`. |
+
+### `model.call`
+
+Source: [`src/model-proxy/proxy.ts`](../src/model-proxy/proxy.ts) (`#settle`, called by `#handle`, `#settleFrom` and `#relay`).
+
+Appended once for each reserved call, when it is settled, which is the first of: the model API could not be reached; it answered with a non-2xx status; a non-streamed answer was read in full, or its body could not be read; a streamed answer ended, failed, or was cancelled by the client.
+
+| Field | Present | Holds |
+| --- | --- | --- |
+| `reservation` | always | The `reservation` of the call's `model.reserved`. |
+| `provider` | always | The string `anthropic`. |
+| `model` | always | The `model` the response reported, if it reported one; otherwise the request's model id (which is also what is written when the API could not be reached, answered non-2xx, or its body could not be read). |
+| `status` | always | The HTTP status of the model API's response; `0` if the API could not be reached. |
+| `settled` | always | How the cost was settled; see below. |
+| `usage` | always | An object with `input`, `output`, `cache_write_5m`, `cache_write_1h` and `cache_read` (token counts) when `settled` is `usage`; `null` otherwise. |
+| `cost_nano_usd` | always | The cost in nano-USD that the ledger is settled at: 0 when `settled` is `zero`; the usage priced at the model's rates when it is `usage`; the reservation's `reserved_nano_usd` when it is `reservation`. |
+| `tokens` | always | The token count settled in the same way: 0, the usage's input, cache and output tokens added together, or the reservation's `reserved_tokens`. |
+| `latency_ms` | always | Milliseconds, rounded, from the first line of the proxy's request handler (before the halt check, the body parse and the `count_tokens` call) to the point where the call is settled, as listed above: for a streamed answer that is when the stream ends, fails or is cancelled, so it includes the whole stream. |
+| `request_sha256` | always | SHA-256, in hex, of the JSON body forwarded to the model API (the checked request with standard routing added). |
+| `response_sha256` | always | SHA-256, in hex, of the response text: the error text for a non-2xx answer (of the empty string if it could not be read), the whole answer for a non-streamed call, the bytes relayed so far for a stream; of the empty string if the API could not be reached or a non-streamed body could not be read. |
+
+`settled` is:
+
+- `zero`: the model API answered with a non-2xx status.
+- `usage`: the answer was complete (a non-streamed answer with a model and usage, or a stream that reached `message_stop`), its usage reports standard routing (`service_tier` is absent or `standard`, and `inference_geo` is absent, `global` or `not_available`), and the model it reported is in the price policy.
+- `reservation`: every other case: the API could not be reached; a body could not be read; the answer or stream was incomplete or had no usage; the reported routing was not standard; or the reported model is not in the price policy.
+
+### `model.refused`
+
+Source: [`src/model-proxy/proxy.ts`](../src/model-proxy/proxy.ts) (`#recordRefusals`, called by `#refuse` and `#flushRefusals`).
+
+Appended when the proxy refuses a `POST /v1/messages` or `POST /v1/messages/count_tokens` request that has a registered task token. Requests for another path or method, with an unknown token, or whose body is not JSON are answered with an error and not recorded; a request from a task under a halt is refused, and recorded, before its body is read. Records are rate-limited to one a second for each task:
+
+- The first refusal for a task, when it has no refusal window open from the last second, is appended at once with `count` 1, and opens a window.
+- Refusals within 1 second of the window's start are held back. Their number, with the code of the latest, is appended as one event when that second ends; when the task's next refusal arrives after the window; when the task is unregistered; or when the proxy is stopped. A window with nothing held back appends nothing.
+
+| Field | Present | Holds |
+| --- | --- | --- |
+| `code` | always | The code of the refusal, or of the latest held-back refusal when `count` is more than 1. One of: the request checks' codes (`not_json_object`, `field_not_allowed`, `model_not_in_policy`, `beta_not_listed`, `tools_malformed`, `server_tool`, `server_block`, `source_not_inline`, `file_reference`, `max_tokens_invalid`, `stream_invalid`, `number_out_of_range`); `halted` (a halt covers the task's lane or repository); `over_budget` (the task's, its lane's or the factory's budget cannot cover the call, either at the cheapest outcome or at the full reservation, or the lane has no budget); `count_failed` (`count_tokens` failed or returned no valid count); `count_rate_limited` (the task has used its `count_tokens` allowance: a burst of 5, refilled at one a second, shared by `count_tokens` requests and the `count_tokens` call each `/v1/messages` request makes). |
+| `count` | always | How many refusals the event stands for: 1 for an immediate record, otherwise the number held back. |
+
+## Changes
+
+The six change events are appended by the control plane for a task's branch, from [`src/changes/`](../src/changes). Their payloads hold only fixed codes, commit ids, counts and names; nothing the agent wrote.
+
+### `change.refused`
+
+Source: [`src/changes/submit.ts`](../src/changes/submit.ts) (`refuse` in `submitWork`).
+
+Appended each time `submitWork` refuses a submission, whatever the reason; a refusal can come after `change.pushed` (the `halted` refusals after the push). An error other than the output limit being hit is thrown without a record. Actor: `control-plane`. Lane and task: both set.
+
+| Field | Present | Holds |
+| --- | --- | --- |
+| `code` | always | The refusal code, below. |
+| `workspace` | only when `code` is `not_fast_forward` | How the task branch's head reached the sandbox: `fast_forwarded`, `fetched` or `failed`. |
+
+`code` is one of:
+
+- `invalid`: the title is empty, longer than 200 characters or has a control character; or the body is longer than 20,000 characters or has a control character other than tab, line feed and carriage return.
+- `references`: the title, the body or a judged commit's message mentions a person or references another repository.
+- `media`: the title or body embeds an image or other media; or a judged commit makes a Markdown file show an outside image that the commit its change is measured from did not.
+- `halted`: a halt covers the task's lane or repository: at the start, before the push, after the push, or after the control plane's own commit has been handed back (the last two leave the work on the branch with no pull request opened or updated); and also before handing back the branch's head on a `not_fast_forward`.
+- `empty`: the sandbox has no commits since the task's base.
+- `too_large`: the sandbox's export reported `too_large`; or the new objects exceed 500 commits, 64 MiB in total or 16 MiB for one object; or git output being read passed its size limit.
+- `bundle`: the sandbox's commits could not be bundled, or the bundle could not be read.
+- `not_on_base`: the work does not build on the task's base commit.
+- `author`: a judged commit is not authored and committed as the factory bot.
+- `headers`: a judged commit has a header other than tree, parent, author and committer.
+- `codeowners`: the base commit's `CODEOWNERS` can't be read exactly.
+- `workflows`: a judged commit or the net change touches a CI workflow or action.
+- `writes`: a judged commit or the net change touches a path outside what the task's kind may write.
+- `lockfile`: a changed package file still names the sandbox's gateway.
+- `secret`: the scanner found a secret or personal data in the commits' changes or file names, in their messages, identities or headers, or in the pull request's title or body.
+- `not_fast_forward`: the task's branch exists and is not an ancestor of the commit to push.
+
+### `change.pushed`
+
+Source: [`src/changes/submit.ts`](../src/changes/submit.ts) (`submitWork`).
+
+Appended right after the control plane has pushed the checked work to the task's branch, before any commit of its own is handed back to the sandbox and before the pull request is opened or updated. Actor: `control-plane`. Lane and task: both set.
+
+| Field | Present | Holds |
+| --- | --- | --- |
+| `branch` | always | The task's branch, `sf/<task id>`. |
+| `commit` | always | The commit pushed: the head of the work, which is the commit with the lockfile rewrite if there was one. |
+
+### `change.submitted`
+
+Source: [`src/changes/submit.ts`](../src/changes/submit.ts) (`submitWork`).
+
+Appended once the pull request has been opened or updated, as the last step of a successful submission. Actor: `control-plane`. Lane and task: both set.
+
+| Field | Present | Holds |
+| --- | --- | --- |
+| `branch` | always | The task's branch, `sf/<task id>`. |
+| `commit` | always | The commit pushed (the head). |
+| `commits` | always | The number of commits judged: those the work adds beyond `main` and the task's branch. |
+| `paths` | always | The number of distinct paths changed, counting each judged commit's own change and the net change from the newest `main` commit the work contains. |
+| `lockfile_rewritten` | always | `true` if the control plane added a commit that points a lockfile back at the public registry; otherwise `false`. |
+| `workspace` | always | `unchanged` if no commit was added; otherwise how that commit reached the sandbox: `fast_forwarded`, `fetched` or `failed`. |
+| `pull_request` | always | The pull request's URL. |
+
+### `change.delivered`
+
+Source: [`src/changes/update.ts`](../src/changes/update.ts) (`updateFromMain`).
+
+Appended when the `update_from_main` tool has fetched `main` and the task's branch and the sandbox has taken the delivery (its result is `delivered` or `branch_moved`). It is not appended when a halt stops the delivery, or when the sandbox's result is `lacking` (after the retry with only the base, when there is one) or `failed`. Later deliveries bundle only what is new beyond the commits this event records. Actor: `control-plane`. Lane and task: both set.
+
+| Field | Present | Holds |
+| --- | --- | --- |
+| `main` | always | The commit of `main` that was delivered. |
+| `branch` | always | The commit of the task's branch that was delivered, or `null` if the branch does not exist on the remote. |
+
+### `change.synced`
+
+Source: [`src/changes/catch-up.ts`](../src/changes/catch-up.ts) (`catchUp`).
+
+Appended after a clean catch-up has pushed a merge of `main` into the task's branch: the merge is clean, its net change passes the kind's `writes`, the workflow rule and the media check, and no halt covers the task. It comes before the merge is handed back to a running sandbox. Actor: `control-plane`. Lane and task: both set.
+
+| Field | Present | Holds |
+| --- | --- | --- |
+| `branch` | always | The task's branch, `sf/<task id>`. |
+| `commit` | always | The merge commit pushed. |
+| `main` | always | The commit of `main` merged in. |
+
+### `change.conflicted`
+
+Source: [`src/changes/catch-up.ts`](../src/changes/catch-up.ts) (`catchUp`).
+
+Appended when a catch-up finds the branch can't be brought up to date cleanly, and the branch is left alone, unless the log already has a `change.conflicted` event by `control-plane` for the same task with the same `main` and `head`. Actor: `control-plane`. Lane and task: both set.
+
+| Field | Present | Holds |
+| --- | --- | --- |
+| `branch` | always | The task's branch, `sf/<task id>`. |
+| `head` | always | The commit the branch was at. |
+| `main` | always | The commit of `main` it was tried against. |
+| `reason` | always | `conflict` (the merge is not clean); `codeowners` (the base commit's `CODEOWNERS` can't be read exactly); `workflows` (the merge's net change from `main` touches a CI workflow or action); `writes` (it touches a path outside what the task's kind may write); `media` (it makes a Markdown file show an outside image that `main` did not). |
+
+## Approvals
+
+The approvals channel in [`src/approvals/channel.ts`](../src/approvals/channel.ts) and the executor in [`src/approvals/executor.ts`](../src/approvals/executor.ts) append these. State is replayed from them; see `channelState`.
+
+In the `approval.*` payloads, `request` is the request's id (a UUID the control plane makes when it opens the request's issue), `issue` is the GitHub issue number, and `comment` is the GitHub id of the approver's comment.
+
+### `approval.request_refused`
+
+Source: [`src/approvals/channel.ts`](../src/approvals/channel.ts) (`requestApproval`).
+
+Appended when the control plane refuses an agent's approval request, before an issue is opened. It checks in this order: a halt covers the task's lane or repository; the task already has 5 requests open (not closed and without an outcome); the request's decision, options, recommendation or evidence mention a person or reference another repository; the scanner found a secret or personal data in that text. Actor: `control-plane`. Lane and task: both set.
+
+| Field | Present | Holds |
+| --- | --- | --- |
+| `code` | always | `halted`, `too_many`, `references` or `secret`. |
+
+### `approval.requested`
+
+Source: [`src/approvals/channel.ts`](../src/approvals/channel.ts) (`requestApproval`).
+
+Appended after the request's issue has been opened. Actor: `control-plane`. Lane and task: both set. The agent's own text is not in the payload.
+
+| Field | Present | Holds |
+| --- | --- | --- |
+| `request` | always | The new request's id. |
+| `issue` | always | The issue number. |
+| `action` | always | The action asked for, as `actionJson` writes it: an object with `kind` `budget_raise`, and `money_usd` and `tokens`; or with `kind` `network_widen`, and `hosts`, `methods` and `read_only` (arrays of strings). |
+| `cites` | always | An array of the ids of requests for the same task and action kind that were refused and not withdrawn; empty if there are none. |
+
+### `approval.granted`
+
+Source: [`src/approvals/channel.ts`](../src/approvals/channel.ts) (`decide`).
+
+Appended when a person whose GitHub login matches an approver on the roster replies `/approve until YYYY-MM-DD` on an open request's issue (not closed, with no outcome), the date is a real date, not past and within 366 days, the request has no decision recorded yet, and no other approver's refusal of the same task's same action kind stands (refused and not withdrawn). The approver's own standing refusals do not prevent it: each is withdrawn first (`approval.withdrawn`). Actor: the approver's roster handle. Lane and task: both set, from the request.
+
+| Field | Present | Holds |
+| --- | --- | --- |
+| `request` | always | The request approved. |
+| `comment` | always | The approving comment's id. |
+| `until` | always | The last day of the approval, `YYYY-MM-DD`, UTC. |
+
+### `approval.refused`
+
+Source: [`src/approvals/channel.ts`](../src/approvals/channel.ts) (`decide`).
+
+Appended when an approver on the roster replies `/refuse` on an open request's issue, unless the request's latest decision is already a refusal. It can follow an approval. Actor: the approver's roster handle. Lane and task: both set, from the request.
+
+| Field | Present | Holds |
+| --- | --- | --- |
+| `request` | always | The request refused. |
+| `comment` | always | The refusing comment's id. |
+
+### `approval.withdrawn`
+
+Source: [`src/approvals/channel.ts`](../src/approvals/channel.ts) (`decide`).
+
+Appended at either of two sites, with the actor the approver who wrote the comment:
+
+- An approver's `/approve` that is not blocked: once for each of that approver's own standing refusals of the same task and action kind on other requests, before `approval.granted`. `request` is the refused request.
+- A `/withdraw` reply, on a request's issue, by the approver whose refusal is the request's latest decision, if it is not already withdrawn. `request` is that request. The issue is then closed.
+
+Lane and task: both set, from the request in the comment's issue (for the first site too, so not necessarily those of the withdrawn request).
+
+| Field | Present | Holds |
+| --- | --- | --- |
+| `request` | always | The request whose refusal is withdrawn. |
+| `comment` | always | The id of the comment that caused it. |
+
+### `approval.blocked`
+
+Source: [`src/approvals/channel.ts`](../src/approvals/channel.ts) (`decide`).
+
+Appended when an approver's valid `/approve` on a request with no decision is stopped because another approver's refusal of the same task's same action kind still stands. The control plane then replies on the issue, and the record means it does so once. Actor: `control-plane`. Lane and task: both set, from the request.
+
+| Field | Present | Holds |
+| --- | --- | --- |
+| `request` | always | The request the approval was written on. |
+| `comment` | always | The id of the blocked comment. |
+
+### `reserved.taken`
+
+Source: [`src/approvals/executor.ts`](../src/approvals/executor.ts) (`ApprovalExecutor.#poll`).
+
+Appended, from the process that runs the task's session, after an approved action has been carried out: the request's decision is a grant not past its `until`, no halt covers the task, no other standing refusal of the same thing exists, GitHub bears out the approving comment, and the action was applied without error. Actor: `control-plane`. Lane and task: both set.
+
+| Field | Present | Holds |
+| --- | --- | --- |
+| `request` | always | The request carried out. |
+| `comment` | always | The approving comment's id. |
+| `approver` | always | The approver's roster handle. |
+| `action` | always | The action, in the form written by `approval.requested`. |
+
+### `reserved.failed`
+
+Sources: [`src/approvals/executor.ts`](../src/approvals/executor.ts) (`ApprovalExecutor.#poll`) and [`src/approvals/channel.ts`](../src/approvals/channel.ts) (`syncChannel`).
+
+Appended when an approved action will not be carried out: 
+
+- `expired`, by the executor, when it polls a task's granted request whose `until` day has passed and which has no outcome; or by `syncChannel`, for an open granted request with no outcome whose `until` has passed.
+- `failed`, by the executor, when applying the action threw.
+
+Actor: `control-plane`. Lane and task: both set, from the request.
+
+| Field | Present | Holds |
+| --- | --- | --- |
+| `request` | always | The request. |
+| `code` | always | `expired` or `failed`. |
+
+### `approvals.closed`
+
+Source: [`src/approvals/channel.ts`](../src/approvals/channel.ts) (`syncChannel`).
+
+Appended for an issue the channel has finished with. Actor: `control-plane`. Lane and task: neither is set. It is appended:
+
+- after the issue was closed on GitHub, for a request whose outcome is recorded, for a halt issue whose halt is no longer in force, for a halt issue after its halt was lifted, and for a request issue after a `/withdraw`; or
+- with `gone` set, when GitHub says the issue no longer exists, on replying to it or closing it, in the first three cases above.
+
+| Field | Present | Holds |
+| --- | --- | --- |
+| `issue` | always | The issue number. |
+| `gone` | only when GitHub no longer has the issue | `true`. |
+
+### `interruption.delivered`
+
+Source: [`src/approvals/channel.ts`](../src/approvals/channel.ts) (`deliverInterruptions`).
+
+Appended after the channel has opened an issue for an `interruption.pending` event by `control-plane` that has no delivery recorded. Actor: `control-plane`. Lane and task: neither is set.
+
+| Field | Present | Holds |
+| --- | --- | --- |
+| `interruption` | always | The `seq` of the `interruption.pending` event. |
+| `issue` | always | The number of the issue opened for it. |
+
+### `halt.reported`
+
+Source: [`src/approvals/channel.ts`](../src/approvals/channel.ts) (`reportHalts`).
+
+Appended after the channel has opened an issue for a halt in force. For each scope in force it takes the newest `halt.raised` event for that scope, and reports it unless a `halt.reported` already names its `seq`. Actor: `control-plane`. Lane and task: neither is set.
+
+| Field | Present | Holds |
+| --- | --- | --- |
+| `scope` | always | The halt's scope. |
+| `raised` | always | The `seq` of the `halt.raised` event reported. |
+| `issue` | always | The number of the issue opened. |
+
+## Halts
+
+Both are appended in [`src/halt/halt.ts`](../src/halt/halt.ts). The halt in force is replayed from them: a scope is halted from a `halt.raised` until a `halt.lifted` whose actor is on the approver roster.
+
+### `halt.raised`
+
+Source: [`src/halt/halt.ts`](../src/halt/halt.ts) (`raiseHalt`).
+
+Appended when a halt is raised, after the scope is validated and the actor is checked to be `control-plane` or an approver, before the halt file is rewritten and the containers are killed. In `src/`, the only caller is the halt command, [`src/halt/cli.ts`](../src/halt/cli.ts), which refuses `control-plane` as the actor. Actor: the `by` handle. Lane and task: neither is set.
+
+| Field | Present | Holds |
+| --- | --- | --- |
+| `scope` | always | The validated scope: `factory`, `lane:<id>` or `repo:<owner>/<name>` (the `repo:` form in lowercase). |
+| `reason` | always | The reason given, cut to its first 500 UTF-16 code units; the halt command passes the empty string when no `--reason` is given. |
+
+### `halt.lifted`
+
+Source: [`src/halt/halt.ts`](../src/halt/halt.ts) (`liftHalt`).
+
+Appended when a halt is lifted, after the scope is validated and the actor is checked to be an approver, before the halt file is rewritten. It has two callers: the approvals channel, on an approver's `/lift` reply on a halt's issue (the halt must still be in force), which passes the reply's comment id; and the halt command's `lift`, which passes none. Actor: the approver's handle. Lane and task: neither is set.
+
+| Field | Present | Holds |
+| --- | --- | --- |
+| `scope` | always | The validated scope lifted. |
+| `comment` | only when the channel lifted it | The id of the `/lift` comment. |
