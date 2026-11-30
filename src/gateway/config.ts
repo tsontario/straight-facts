@@ -28,6 +28,11 @@ export interface GatewayConfig {
 	 * the task token they add. Absent: neither route.
 	 */
 	readonly model: { readonly proxy: string; readonly token: string } | undefined;
+	/**
+	 * Whether the tool route is served (decision 0006 §2): only for a runtime that takes its
+	 * tools over MCP. It needs `model`. Absent in the file: false.
+	 */
+	readonly tools: boolean;
 }
 
 export const CONFIG_PATH = "/etc/straight-facts/gateway.json";
@@ -55,7 +60,11 @@ export function parseGatewayConfig(text: string): GatewayConfig {
 	if (badMethod !== undefined) throw new GatewayConfigError(`profile.methods: unknown method ${JSON.stringify(badMethod)}`);
 	const badEndpoint = readOnly.find(host => !READ_ONLY_ENDPOINT_HOSTS.includes(host));
 	if (badEndpoint !== undefined) throw new GatewayConfigError(`profile.readOnly: no endpoint for ${JSON.stringify(badEndpoint)}`);
-	return { task: root.task, lane: root.lane, repo: root.repo, profile: { name: profile.name, hosts, methods, readOnly }, model: modelRoute(root.model) };
+	const model = modelRoute(root.model);
+	const tools = root.tools ?? false;
+	if (typeof tools !== "boolean") throw new GatewayConfigError("tools must be true or false");
+	if (tools && model === undefined) throw new GatewayConfigError("the tool route needs model");
+	return { task: root.task, lane: root.lane, repo: root.repo, profile: { name: profile.name, hosts, methods, readOnly }, model, tools };
 }
 
 function modelRoute(value: unknown): GatewayConfig["model"] {

@@ -52,7 +52,7 @@ export interface ProxyTask {
 	/** The task's repository, `owner/name`, which a halt can be scoped to. */
 	readonly repo: string;
 	readonly budget: Amount;
-	/** The session's tools, the same ones its runtime is given, served at `/tools` while the task is registered. */
+	/** The session's tools, for a runtime that takes them over MCP, served at `/tools` while the task is registered. */
 	readonly tools?: readonly HostTool[];
 }
 

@@ -13,6 +13,13 @@ export interface AgentRuntime<S extends AgentSession = AgentSession> {
 	/** The runtime's name, as the launcher's messages give it. */
 	readonly name: string;
 	/**
+	 * How the control plane's tools reach the agent (decision 0006 §2). `rpc`: the session's
+	 * `setHostTools` gives them to it. `mcp`: the agent takes them from the control plane's MCP
+	 * endpoint, through its gateway's tool route, which the launcher enables only for such a
+	 * runtime; its session's `setHostTools` does nothing.
+	 */
+	readonly tools: "rpc" | "mcp";
+	/**
 	 * The command the task's sandbox runs, for a model in the price policy. The runtime's
 	 * environment comes with the sandbox image: the sandbox sets no variable of a runtime's.
 	 */

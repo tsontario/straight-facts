@@ -273,3 +273,37 @@ test("lifts the idle timeout for a tool call only, before the tool runs, and pas
 	expect(order).toEqual(["hold", "run"]);
 	expect(runs.at(-1)?.signal).toBe(call.signal);
 });
+
+test("aborts the tool's signal when its caller closes the request", async () => {
+	const started = Promise.withResolvers<void>();
+	const aborted = Promise.withResolvers<void>();
+	const waiter: HostTool = {
+		name: "waiter",
+		label: "Waiter",
+		description: "Waits until its call is cancelled.",
+		parameters: { type: "object" },
+		async run(_args, signal) {
+			signal.addEventListener("abort", () => aborted.resolve());
+			started.resolve();
+			await aborted.promise;
+			return "cancelled";
+		},
+	};
+	const token = "d".repeat(40);
+	proxy.registerTask({ token, task: "task-3", lane: "lane-0001", repo: "tsontario/third", budget: LARGE, tools: [waiter] });
+	const controller = new AbortController();
+	const call = fetch(`http://127.0.0.1:${proxy.port}${TOOLS_PATH}`, {
+		method: "POST",
+		headers: { "content-type": "application/json", [TASK_TOKEN_HEADER]: token },
+		body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "waiter", arguments: {} } }),
+		signal: controller.signal,
+	}).then(
+		() => "answered",
+		() => "closed",
+	);
+	await started.promise;
+	controller.abort();
+	expect(await call).toBe("closed");
+	// Resolves only if the abort reached the tool.
+	await aborted.promise;
+});

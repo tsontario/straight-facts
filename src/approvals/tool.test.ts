@@ -38,3 +38,22 @@ test("tells the agent why a request wasn't made, and opens nothing for a malform
 	expect((halted as Error).message).toBe("Not requested (halted): a halt covers this task");
 	expect(issues.issues.size).toBe(0);
 });
+
+test("makes no request whose caller went before its turn came", async () => {
+	const issues = new FakeIssues();
+	const tool = requestApprovalTool({
+		log,
+		approvers: new Set(["@approver"]),
+		issues,
+		scanner: { commits: async () => true, text: async () => true },
+		task: { taskId: "t-1", laneId: "lane-0001", repo: "tsontario/straight-facts" },
+	});
+	const request = { decision: "d", options: ["a", "b"], recommendation: "r", evidence: "e", action: { kind: "budget_raise", money_usd: 1, tokens: 0 } };
+	const cancelled = await tool.run(request, AbortSignal.abort()).catch((error: unknown) => error);
+	expect(cancelled).toBeInstanceOf(HostToolError);
+	expect((cancelled as Error).message).toBe("Not requested: the call was cancelled before it started.");
+	expect([issues.issues.size, [...log.read()]]).toEqual([0, []]);
+	// A caller still waiting has its request made.
+	expect(await tool.run(request, new AbortController().signal)).toStartWith("Requested on approvals issue #");
+	expect(issues.issues.size).toBe(1);
+});

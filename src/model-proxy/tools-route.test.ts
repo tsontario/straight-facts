@@ -128,6 +128,8 @@ describe.skipIf(!dockerAvailable)("a tool call from a sandbox", () => {
 			profile: { name: "none", hosts: [], methods: [], readOnly: [] },
 			haltDir,
 			model: { proxy: `http://host.docker.internal:${hop.port}`, token: TOKEN },
+			// As the launcher configures the gateway of a runtime that takes its tools over MCP.
+			tools: true,
 		});
 	}, 600_000);
 

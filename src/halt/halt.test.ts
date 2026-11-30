@@ -183,8 +183,9 @@ describe.skipIf(!dockerAvailable)("a halt, end to end", () => {
 			repo,
 			profile: { name: "test", hosts: [], methods: [], readOnly: ["registry.npmjs.org"] },
 			haltDir: options.haltDir,
-			// Nothing listens there: the halt and the route's own refusals answer before it is reached.
+			// Nothing listens there: the halt and the routes' own refusals answer before it is reached.
 			model: { proxy: "http://host.docker.internal:9", token: "t".repeat(40) },
+			tools: true,
 		});
 		networks.push(network);
 		return network;
