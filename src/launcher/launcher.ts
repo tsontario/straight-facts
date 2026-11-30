@@ -205,6 +205,7 @@ export async function launchTask(plane: ControlPlane, spec: TaskSpec): Promise<S
 			network: network.name,
 			workspace: spec.workspace,
 			command: ["sf-session", "--model", `anthropic/${spec.model}`],
+			readOnly: spec.kind.network.readOnly,
 		});
 	} catch (error) {
 		plane.proxy.unregisterTask(token);
@@ -333,6 +334,7 @@ async function provisionWorkspace(plane: ControlPlane, spec: TaskSpec, clone: Co
 			network,
 			workspace: spec.workspace,
 			command: ["sh", "-c", `cat > /tmp/base.bundle && git clone --quiet --branch '${branch}' /tmp/base.bundle /workspace && git -C /workspace remote remove origin`],
+			readOnly: spec.kind.network.readOnly,
 		});
 		const stderr = new Response(proc.stderr).text();
 		void new Response(proc.stdout).text();

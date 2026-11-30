@@ -1,7 +1,8 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { rewriteLockfile } from "../changes/checks";
 import { EventLog } from "../event-log/event-log";
 import { writeHaltFile } from "../halt/halt";
 import { testImage } from "../images/images";
@@ -32,6 +33,9 @@ const REFUSED_TARGETS = [
 	"github.com",
 	"registry.npmjs.org",
 ];
+
+/** The test profile's read-only endpoints. */
+const PROFILE_READ_ONLY = ["registry.npmjs.org", "github.com"];
 
 /** Runs inside the sandbox: probes the gateway and prints one JSON object of results. */
 const PROBE = `
@@ -106,7 +110,8 @@ describe.skipIf(!dockerAvailable)("the gateway, from inside a sandbox", () => {
 	let results: Record<string, unknown> = {};
 	let counter = 0;
 
-	async function runIn(command: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
+	/** Runs `command` in a fresh sandbox; `readOnly` is the read-only endpoints it is told of, by default the profile's. */
+	async function runIn(command: string[], readOnly: readonly string[] = PROFILE_READ_ONLY): Promise<{ code: number; stdout: string; stderr: string }> {
 		if (!network) throw new Error("no task network");
 		counter += 1;
 		const proc = startSandbox(sandboxImage, {
@@ -116,6 +121,7 @@ describe.skipIf(!dockerAvailable)("the gateway, from inside a sandbox", () => {
 			network: network.name,
 			workspace,
 			command,
+			readOnly,
 		});
 		proc.stdin.end();
 		const [stdout, stderr, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
@@ -147,7 +153,7 @@ describe.skipIf(!dockerAvailable)("the gateway, from inside a sandbox", () => {
 					name: "test",
 					hosts: ["example.com", ...REFUSED_TARGETS],
 					methods: ["GET", "HEAD"],
-					readOnly: ["registry.npmjs.org", "github.com"],
+					readOnly: [...PROFILE_READ_ONLY],
 				},
 				haltDir,
 			});
@@ -223,11 +229,55 @@ describe.skipIf(!dockerAvailable)("the gateway, from inside a sandbox", () => {
 		]);
 	});
 
-	test("bun install succeeds through the npm endpoint", async () => {
-		mkdirSync(join(workspace, "app"));
-		writeFileSync(join(workspace, "app", "package.json"), JSON.stringify({ name: "app", private: true, dependencies: { "left-pad": "1.3.0" } }));
-		const install = await runIn(["sh", "-c", "cd /workspace/app && bun install --registry http://gateway:4873/ && test -f node_modules/left-pad/index.js && echo installed"]);
+	/**
+	 * A project in the workspace with `dependencies`, and the lockfile host bun writes for it
+	 * against the public registry, outside any sandbox and without the control plane's
+	 * environment: as a repository commits it.
+	 */
+	function project(name: string, dependencies: Record<string, string>): { dir: string; hostLock: string } {
+		const dir = join(workspace, name);
+		mkdirSync(dir);
+		writeFileSync(join(dir, "package.json"), JSON.stringify({ name: "app", private: true, dependencies }));
+		const host = mkdtempSync(join(tmpdir(), "sf-gw-host-"));
+		try {
+			cpSync(join(dir, "package.json"), join(host, "package.json"));
+			const install = Bun.spawnSync([process.execPath, "install", "--lockfile-only"], { cwd: host, env: { PATH: process.env.PATH ?? "", HOME: host } });
+			if (install.exitCode !== 0) throw new Error(`host bun install failed: ${install.stderr.toString()}`);
+			return { dir, hostLock: readFileSync(join(host, "bun.lock"), "utf8") };
+		} finally {
+			rmSync(host, { recursive: true, force: true });
+		}
+	}
+
+	const frozenInstall = (name: string): string[] => ["sh", "-c", `cd /workspace/${name} && bun install --frozen-lockfile && test -f node_modules/left-pad/index.js && echo installed`];
+
+	test("a frozen install of a committed lockfile fetches through the npm endpoint with no registry flag", async () => {
+		const { dir, hostLock } = project("frozen", { "left-pad": "1.3.0" });
+		writeFileSync(join(dir, "bun.lock"), hostLock);
+		// Told of no read-only endpoint, the sandbox's bun goes to https://registry.npmjs.org
+		// through the proxy, which refuses the host: what tasks saw before the sandbox was told.
+		const unconfigured = await runIn(frozenInstall("frozen"), []);
+		expect([unconfigured.code, unconfigured.stderr]).toEqual([1, expect.stringContaining("ProxyConnectFailed (403) downloading tarball left-pad@1.3.0")]);
+		const install = await runIn(frozenInstall("frozen"));
 		expect([install.code, install.stdout.split("\n").at(-1)]).toEqual([0, "installed"]);
+		// A frozen install leaves the lockfile as committed.
+		expect(readFileSync(join(dir, "bun.lock"), "utf8")).toBe(hostLock);
+	}, 120_000);
+
+	test("a lockfile written in the sandbox, once submitted, is what host bun writes, and installs frozen in the next sandbox", async () => {
+		const { dir, hostLock } = project("cycle", { "@isaacs/string-locale-compare": "1.1.0", "left-pad": "1.3.0" });
+		const install = await runIn(["sh", "-c", "cd /workspace/cycle && bun install"]);
+		expect(install.code).toBe(0);
+		const written = readFileSync(join(dir, "bun.lock"), "utf8");
+		// bun records each package by its tarball URL on the endpoint, which exists only in the sandbox.
+		expect(written).toContain('"left-pad@1.3.0", "http://gateway:4873/left-pad/-/left-pad-1.3.0.tgz"');
+		expect(written).toContain('"@isaacs/string-locale-compare@1.1.0", "http://gateway:4873/@isaacs/string-locale-compare/-/string-locale-compare-1.1.0.tgz"');
+		const submitted = rewriteLockfile(written);
+		expect(submitted).toBe(hostLock);
+		rmSync(join(dir, "node_modules"), { recursive: true, force: true });
+		writeFileSync(join(dir, "bun.lock"), submitted ?? "");
+		const next = await runIn(frozenInstall("cycle"));
+		expect([next.code, next.stdout.split("\n").at(-1)]).toEqual([0, "installed"]);
 	}, 120_000);
 
 	test("logs each refusal with its reason", async () => {

@@ -21,10 +21,10 @@ export interface ReadOnlyEndpoint {
 	readonly upstream: string;
 }
 
-export const READ_ONLY_ENDPOINTS: readonly ReadOnlyEndpoint[] = [
-	{ host: "registry.npmjs.org", port: 4873, upstream: "https://registry.npmjs.org" },
-	{ host: "github.com", port: 4874, upstream: "https://github.com" },
-];
+/** The npm registry's endpoint, which a sandbox's bun and npm use as their registry when the profile lists it. */
+export const NPM_ENDPOINT: ReadOnlyEndpoint = { host: "registry.npmjs.org", port: 4873, upstream: "https://registry.npmjs.org" };
+
+export const READ_ONLY_ENDPOINTS: readonly ReadOnlyEndpoint[] = [NPM_ENDPOINT, { host: "github.com", port: 4874, upstream: "https://github.com" }];
 
 export const READ_ONLY_ENDPOINT_HOSTS: readonly string[] = READ_ONLY_ENDPOINTS.map(endpoint => endpoint.host);
 

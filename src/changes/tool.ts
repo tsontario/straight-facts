@@ -114,7 +114,7 @@ export function submitWorkTool(context: Omit<SubmitContext, "exportBundle" | "ha
 			const submission = { title: args.title, body: args.body };
 			const outcome = await queue(() => submitWork({ ...context, ...sandbox }, submission));
 			if (!outcome.ok) throw new HostToolError(`Not submitted (${outcome.code}): ${outcome.detail}`);
-			const added = `The control plane added ${outcome.commit} on top of your work, pointing the lockfile at the public npm registry`;
+			const added = `The control plane added ${outcome.commit} on top of your work, dropping the gateway's tarball URLs from the lockfile`;
 			const workspace = {
 				unchanged: "",
 				fast_forwarded: ` ${added}; your branch now includes it.`,

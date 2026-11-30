@@ -25,7 +25,7 @@ let counter = 0;
 function spec(command: string[]): SandboxSpec {
 	counter += 1;
 	if (!taskNetwork) throw new Error("no task network");
-	return { taskId: `test-${process.pid}-${counter}`, laneId: "lane-0001", repo: "tsontario/straight-facts", network: taskNetwork.name, workspace, command };
+	return { taskId: `test-${process.pid}-${counter}`, laneId: "lane-0001", repo: "tsontario/straight-facts", network: taskNetwork.name, workspace, command, readOnly: [] };
 }
 
 /** Runs a command in a fresh sandbox, with `env` added to the control plane's environment meanwhile. */
@@ -52,7 +52,7 @@ function bytes(size: string): number {
 
 describe("sandboxRunArgs", () => {
 	test("refuses specs and limits that could add docker flags, mounts, networks or labels", () => {
-		const good: SandboxSpec = { taskId: "t-1", laneId: "lane-0001", repo: "a/b", network: "sf-task-t-1", workspace: "/tmp/w", command: ["true"] };
+		const good: SandboxSpec = { taskId: "t-1", laneId: "lane-0001", repo: "a/b", network: "sf-task-t-1", workspace: "/tmp/w", command: ["true"], readOnly: [] };
 		expect(() => sandboxRunArgs("img", { ...good, network: "host" })).toThrow(SandboxError);
 		expect(() => sandboxRunArgs("img", { ...good, network: "bridge" })).toThrow(SandboxError);
 		expect(() => sandboxRunArgs("--privileged", good)).toThrow(SandboxError);
@@ -70,13 +70,26 @@ describe("sandboxRunArgs", () => {
 	});
 
 	test("refuses to run a sandbox as root", () => {
-		const good: SandboxSpec = { taskId: "t-1", laneId: "lane-0001", repo: "a/b", network: "sf-task-t-1", workspace: "/tmp/w", command: ["true"] };
+		const good: SandboxSpec = { taskId: "t-1", laneId: "lane-0001", repo: "a/b", network: "sf-task-t-1", workspace: "/tmp/w", command: ["true"], readOnly: [] };
 		const getuid = spyOn(process, "getuid").mockReturnValue(0);
 		try {
 			expect(() => sandboxRunArgs("img", good)).toThrow(SandboxError);
 		} finally {
 			getuid.mockRestore();
 		}
+	});
+
+	test("points bun and npm at the npm endpoint only when the profile lists it, and otherwise unsets their registry", () => {
+		const good: SandboxSpec = { taskId: "t-1", laneId: "lane-0001", repo: "a/b", network: "sf-task-t-1", workspace: "/tmp/w", command: ["true"], readOnly: [] };
+		const registryEnv = (readOnly: readonly string[]): string[] => {
+			const args = sandboxRunArgs("img", { ...good, readOnly });
+			return args.filter((arg, index) => args[index - 1] === "--env" && /registry/i.test(arg));
+		};
+		const registry = "http://gateway:4873/";
+		expect(registryEnv(["registry.npmjs.org"])).toEqual([`BUN_CONFIG_REGISTRY=${registry}`, `NPM_CONFIG_REGISTRY=${registry}`, `npm_config_registry=${registry}`]);
+		expect(registryEnv(["github.com", "registry.npmjs.org"])).toEqual([`BUN_CONFIG_REGISTRY=${registry}`, `NPM_CONFIG_REGISTRY=${registry}`, `npm_config_registry=${registry}`]);
+		// Named with no value, each is unset in the container, even if the image sets it.
+		for (const readOnly of [[], ["github.com"]]) expect(registryEnv(readOnly)).toEqual(["BUN_CONFIG_REGISTRY", "NPM_CONFIG_REGISTRY", "npm_config_registry"]);
 	});
 });
 
@@ -229,6 +242,11 @@ describe.skipIf(!dockerAvailable)("a running sandbox", () => {
 				ANTHROPIC_API_KEY: secret,
 				GH_TOKEN: secret,
 				HTTPS_PROXY: proxy,
+				// The sandbox names the registry variables bare when its profile lists no registry,
+				// which would copy them from the docker client's environment if it had them.
+				BUN_CONFIG_REGISTRY: `http://${secret}.invalid/`,
+				NPM_CONFIG_REGISTRY: `http://${secret}.invalid/`,
+				npm_config_registry: `http://${secret}.invalid/`,
 				DOCKER_CONFIG: dockerConfig,
 				DOCKER_HOST: dockerHost,
 			});

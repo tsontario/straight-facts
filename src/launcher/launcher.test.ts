@@ -434,11 +434,13 @@ describe.skipIf(!dockerAvailable)("a session started by the launcher", () => {
 
 	test("runs omp in the sandbox with no host credentials, no task token, and omp's memory and web search off, whatever the repository says", async () => {
 		const taskId = `launch-${process.pid}`;
-		const session = await launchTask(plane, spec(taskId, new Date(Date.now() + 600_000), hostile));
+		// A profile that reads the npm registry through its endpoint, and allows nothing else.
+		const kind: TaskKind = { ...KIND, network: { name: "package-registries", hosts: [], methods: [], readOnly: ["registry.npmjs.org"] } };
+		const session = await launchTask(plane, { ...spec(taskId, new Date(Date.now() + 600_000), hostile), kind });
 		try {
 			// The workspace holds the task's branch at its base, and nothing else of git's.
 			expect(await inSandbox(session, "git -C /workspace symbolic-ref --short HEAD; git -C /workspace rev-parse HEAD; git -C /workspace remote; git -C /workspace status --porcelain")).toBe(`sf/${taskId}\n${hostile}\n`);
-			// The gateway forwards what the task's kind allows: `none` allows no method, so it refuses the request itself.
+			// The gateway forwards what the task's kind allows: no method, so it refuses the request itself.
 			const probe = `bun -e "console.log((await fetch('http://example.invalid/', { proxy: process.env.HTTP_PROXY })).status)"`;
 			expect(await inSandbox(session, probe)).toBe("405\n");
 			const token = tokens.at(-1) ?? "";
@@ -450,6 +452,8 @@ describe.skipIf(!dockerAvailable)("a session started by the launcher", () => {
 			const env = await inSandbox(session, "env; tr '\\0' '\\n' < /proc/1/environ");
 			expect(env).not.toContain(token);
 			expect(env).not.toMatch(/^(ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN|GH_TOKEN|GITHUB_TOKEN|SSH_AUTH_SOCK|DOCKER_HOST)=/m);
+			// bun and npm use the registry endpoint the profile lists.
+			expect(await inSandbox(session, "env | grep -i registry | sort")).toBe("BUN_CONFIG_REGISTRY=http://gateway:4873/\nNPM_CONFIG_REGISTRY=http://gateway:4873/\nnpm_config_registry=http://gateway:4873/\n");
 			const files = await inSandbox(session, `grep -rlsF -- '${token}' /etc /tmp /workspace /home; echo searched`);
 			expect(files.trim()).toBe("searched");
 			const inspect = Bun.spawnSync(["docker", "inspect", `sf-sandbox-${taskId}`]).stdout.toString();
@@ -588,15 +592,15 @@ describe.skipIf(!dockerAvailable)("a session started by the launcher", () => {
 			await run(`${git} reset -q --hard ${plain} && mkdir -p docs && echo x > docs/notes.md && ${git} add -A && ${git} commit -qm docs`);
 			expect(await submit("Docs")).toEqual({ isError: true, text: expect.stringContaining("Not submitted (writes): a feature task may not change: docs/notes.md") });
 
-			// Work with a lockfile written through the gateway: pushed with the lockfile pointed at
-			// the public registry, and the control plane's commit handed back to the workspace.
+			// Work with a lockfile written through the gateway: pushed with the gateway's tarball
+			// URL dropped, and the control plane's commit handed back to the workspace.
 			const lock = Buffer.from(GATEWAY_LOCK).toString("base64");
 			await run(`${git} reset -q --hard ${plain} && echo ${lock} | base64 -d > bun.lock && mkdir -p src && echo 1 > src/feature.ts && ${git} add -A && ${git} commit -qm work`);
 			const work = await submit("Work");
 			const head = published();
 			expect(work).toEqual({ isError: false, text: expect.stringContaining(`Submitted ${head}: https://example.invalid/pull/1. The control plane added ${head}`) });
 			expect(work.text).toContain("your branch now includes it");
-			expect(sh(remote, ["show", `${head}:bun.lock`])).toContain("https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz");
+			expect(sh(remote, ["show", `${head}:bun.lock`])).toBe(GATEWAY_LOCK.replace('"http://gateway:4873/left-pad/-/left-pad-1.3.0.tgz"', '""').trimEnd());
 			expect(await run(`${git} rev-parse HEAD`)).toBe(`${head}\n`);
 
 			// Work that doesn't build on what was submitted.
@@ -725,6 +729,8 @@ describe.skipIf(!dockerAvailable)("a session started by the launcher", () => {
 			expect(await session.prompt("Carry on.")).toEqual({ status: "completed" });
 			expect(transcript).toContain("Approved by @approver and done: raise the task's budget by $2 and 1000 tokens.");
 
+			// The none profile lists no read-only endpoint, so no registry setting reaches the sandbox.
+			expect(await inSandbox(session, "env | grep -ci registry")).toBe("0\n");
 			// A host outside the task's profile: the gateway refuses it until a widening is approved.
 			expect(await inSandbox(session, probe)).toBe("405\n");
 			const widen = await ask({ kind: "network_widen", hosts: ["example.com"], methods: ["GET"] });

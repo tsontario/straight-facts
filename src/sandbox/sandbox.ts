@@ -1,6 +1,6 @@
 import { isAbsolute, normalize } from "node:path";
 import { FACTORY_BOT } from "../control-plane/identity";
-import { GATEWAY_HOST, PROXY_PORT } from "../gateway/endpoints";
+import { GATEWAY_HOST, NPM_ENDPOINT, PROXY_PORT, endpointUrl } from "../gateway/endpoints";
 import { ID_PATTERN, REPO_PATTERN } from "../util/ids";
 
 /**
@@ -13,8 +13,9 @@ import { ID_PATTERN, REPO_PATTERN } from "../util/ids";
  * workspace. Its only network is the task's internal network (see network.ts),
  * where the one thing it can reach is the task's gateway. No host environment
  * reaches it, including the proxy settings the docker client would copy in from
- * its own config; it gets only `HOME` and the gateway's proxy settings. The
- * labels let a halt find and kill it.
+ * its own config; it gets only `HOME`, the gateway's proxy settings, the npm
+ * registry endpoint when its profile lists it, and the factory bot's git identity.
+ * The labels let a halt find and kill it.
  */
 
 export interface SandboxSpec {
@@ -28,6 +29,11 @@ export interface SandboxSpec {
 	readonly workspace: string;
 	/** The command to run inside the sandbox. */
 	readonly command: readonly string[];
+	/**
+	 * The read-only endpoints the task's network profile lists, by host (`GatewayProfile.readOnly`).
+	 * When the npm registry is among them, bun and npm in the sandbox use its endpoint.
+	 */
+	readonly readOnly: readonly string[];
 }
 
 export interface SandboxLimits {
@@ -70,6 +76,25 @@ function gatewayProxyEnv(): string[] {
 		const value = values[name.toUpperCase()];
 		return ["--env", value === undefined ? name : `${name}=${value}`];
 	});
+}
+
+/**
+ * The variables bun and npm read their default registry from, which outrank `.npmrc` and
+ * `bunfig.toml`. Bun 1.4.5 reads `BUN_CONFIG_REGISTRY`, `NPM_CONFIG_REGISTRY` and
+ * `npm_config_registry`, not `bun_config_registry`; npm reads `npm_config_registry` in
+ * either case.
+ */
+const REGISTRY_VARIABLES = ["BUN_CONFIG_REGISTRY", "NPM_CONFIG_REGISTRY", "npm_config_registry"];
+
+/**
+ * `--env` arguments that point bun and npm at the gateway's npm endpoint when the profile
+ * lists it, and otherwise leave every registry variable unset, whatever the image sets.
+ * Without them bun fetches tarballs from https://registry.npmjs.org through the proxy,
+ * which refuses the host.
+ */
+function registryEnv(readOnly: readonly string[]): string[] {
+	const registry = readOnly.includes(NPM_ENDPOINT.host) ? `${endpointUrl(NPM_ENDPOINT)}/` : undefined;
+	return REGISTRY_VARIABLES.flatMap(name => ["--env", registry === undefined ? name : `${name}=${registry}`]);
 }
 
 /** `--env` arguments that make every commit in a sandbox the factory bot's (decision 0002 §1, L-0031). */
@@ -139,6 +164,7 @@ export function sandboxRunArgs(image: string, spec: SandboxSpec, limits: Sandbox
 		"--env",
 		"HOME=/tmp",
 		...gatewayProxyEnv(),
+		...registryEnv(spec.readOnly),
 		...factoryIdentityEnv(),
 		"--mount",
 		`type=bind,source=${spec.workspace},target=/workspace`,

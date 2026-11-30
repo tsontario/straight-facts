@@ -224,6 +224,7 @@ describe.skipIf(!dockerAvailable)("a halt, end to end", () => {
 			network,
 			workspace: workspace ?? "",
 			command: ["sh", "-c", 'trap "" TERM; echo ready; while true; do sleep 1; done'],
+			readOnly: ["registry.npmjs.org"],
 		});
 		proc.stdin.end();
 		const reader = proc.stdout.getReader();
