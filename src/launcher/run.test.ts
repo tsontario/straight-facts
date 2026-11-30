@@ -483,14 +483,16 @@ describe.skipIf(!dockerAvailable)("a task run by hand through the containment", 
 		const taskId = `hand-silent-${process.pid}`;
 		script = () => ({ type: "text", text: "I would rather not." });
 		const before = told.length;
-		const result = await run(taskId);
+		const checked = await checkTask(plane, parseTaskFile(taskToml({ id: taskId }, { money_usd: 1000, tokens: 1_000_000_000 })), checks);
+		// A submission someone other than the control plane claims for the task counts for nothing.
+		plane.log.append({ type: "change.submitted", actor: "@someone", task: taskId, lane: "lane-0002", payload: { pull_request: "https://example.invalid/forged" } });
+		const result = await runTask(plane, checked, runs);
 		expect(result.reason).toBe("no_submission");
 		expect(result.followUps).toBe(1);
 		expect(result.pullRequest).toBeUndefined();
 		expect(result.endedOverBudget).toBe(false);
 		expect(told.slice(before).filter(text => text.includes(FOLLOW_UP))).toHaveLength(1);
 		expect(recorded("task.run_ended", taskId)).toEqual([{ reason: "no_submission", pull_request: null, follow_ups: 1 }]);
-		expect(recorded("change.submitted", taskId)).toEqual([]);
 		expect(containers(taskId)).toBe("");
 	}, 300_000);
 
