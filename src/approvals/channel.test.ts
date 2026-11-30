@@ -278,3 +278,80 @@ test("delivers each pending interruption once", async () => {
 	expect(issues.issues.get(1)?.body).toContain('"flag": "critical"');
 	expect(events("interruption.delivered")).toEqual([{ actor: "control-plane", interruption: 1, issue: 1 }]);
 });
+
+const stopSession = (taskId = "t-1"): void => {
+	log.append({ type: "sandbox.stopped", actor: "control-plane", task: taskId, lane: "lane-0001", payload: { reason: "exited", exit_code: 0, wall_ms: 1 } });
+};
+const requestId = (issue: number): string => channelState(log, approvers).byIssue.get(issue)?.request ?? "";
+
+test("closes an unanswered request whose task's session ended, recording why first", async () => {
+	await requestApproval(context(), raise);
+	stopSession();
+	await sync();
+	expect(events("reserved.failed")).toEqual([{ actor: "control-plane", request: requestId(1), code: "session_ended" }]);
+	expect(issues.issues.get(1)?.closed).toBe(true);
+	expect(issues.replies(1).at(-1)).toContain("session ended");
+	expect(issues.replies(1).at(-1)).toContain("nothing will be carried out");
+	const types = [...log.read()].map(event => event.type);
+	expect(types.indexOf("reserved.failed")).toBeLessThan(types.indexOf("approvals.closed"));
+	await sync();
+	expect(events("reserved.failed")).toHaveLength(1);
+	expect(issues.replies(1)).toHaveLength(1);
+});
+
+test("closes an approved request its session never carried out, even before the approval expires", async () => {
+	await requestApproval(context(), raise);
+	issues.add(1, "@approver", "/approve until 2026-12-15");
+	await sync();
+	expect(issues.issues.get(1)?.closed).toBe(false);
+	stopSession();
+	await sync();
+	expect(events("reserved.failed")).toEqual([{ actor: "control-plane", request: requestId(1), code: "session_ended" }]);
+	expect(issues.issues.get(1)?.closed).toBe(true);
+	expect(issues.replies(1).at(-1)).toContain("session ended");
+});
+
+test("keeps a refused request open after its session ends, so the refusal can still be withdrawn", async () => {
+	await requestApproval(context(), raise);
+	issues.add(1, "@approver", "/refuse");
+	await sync();
+	stopSession();
+	await sync();
+	await sync();
+	expect(events("reserved.failed")).toEqual([]);
+	expect(issues.issues.get(1)?.closed).toBe(false);
+	issues.add(1, "@approver", "/withdraw");
+	await sync();
+	expect(events("approval.withdrawn")).toHaveLength(1);
+	expect(issues.issues.get(1)?.closed).toBe(true);
+});
+
+test("leaves alone a request whose task's session has not ended since it was made", async () => {
+	stopSession();
+	await requestApproval(context(), raise);
+	await requestApproval({ ...context(), task: { ...task, taskId: "t-2" } }, { ...raise, action: { kind: "network_widen", hosts: ["example.com"], methods: [], readOnly: [] } });
+	stopSession("t-3");
+	await sync();
+	expect(events("reserved.failed")).toEqual([]);
+	expect([issues.issues.get(1)?.closed, issues.issues.get(2)?.closed]).toEqual([false, false]);
+});
+
+test("records a refusal written before the session stopped, and keeps the request open", async () => {
+	await requestApproval(context(), raise);
+	const refusal = issues.add(1, "@approver", "/refuse");
+	stopSession();
+	await sync();
+	expect(events("approval.refused")).toEqual([{ actor: "@approver", request: requestId(1), comment: refusal.id }]);
+	expect(events("reserved.failed")).toEqual([]);
+	expect(issues.issues.get(1)?.closed).toBe(false);
+});
+
+test("records an approval written before the session stopped, then closes the request as session_ended", async () => {
+	await requestApproval(context(), raise);
+	const approval = issues.add(1, "@approver", "/approve until 2026-12-15");
+	stopSession();
+	await sync();
+	expect(events("approval.granted")).toEqual([{ actor: "@approver", request: requestId(1), comment: approval.id, until: "2026-12-15" }]);
+	expect(events("reserved.failed")).toEqual([{ actor: "control-plane", request: requestId(1), code: "session_ended" }]);
+	expect(issues.issues.get(1)?.closed).toBe(true);
+});
