@@ -34,8 +34,8 @@ Today no task has run through that containment: every agent session is started b
 4. **Pull requests stay mergeable.** [Decision 0003](../docs/decisions/0003-branch-sync.md) is built: a task pull request that falls behind `main` is caught up, or handed to a resumed session to resolve. The tests listed in its build order are required CI checks.
 5. **Tasks start only within their limits.** The orchestrator starts no task that a halt covers ([L-0005](../laws/L-0005-halt.md)), or whose lane or factory budget is spent ([L-0027](../laws/L-0027-budgets.md)). A required CI test shows each refusal.
 6. **Agents run on omp or Claude Code, behind one interface.** [Decision 0006](../docs/decisions/0006-agent-runtimes.md) is built:
-   - omp runs behind one runtime interface. A required CI test fails any import of a runtime module from outside the launcher and `src/launcher/runtimes/` (decision 0006 §1).
-   - Once A-0006 (Constitution Art. V §1, #47) is approved, Claude Code runs behind the same interface and takes the same tasks, and a required CI test runs a task end to end on each runtime with a scripted model. If A-0006 is rejected, Claude Code is not built, and this criterion is met without it.
+   - omp runs behind one runtime interface. A required CI test fails any import of a runtime module from outside `src/launcher/launcher.ts` and `src/launcher/runtimes/` (decision 0006 §1).
+   - Once A-0006 (Constitution Art. V §1, #47) is approved, Claude Code runs behind the same interface and takes the same tasks, and a required CI test runs a task end to end on each runtime with a scripted model. If A-0006 is rejected or withdrawn, Claude Code is not built, and this criterion is met without it.
    - A task can run on the approver's plan only once the law and Constitution amendments that decision 0006 names for plan mode are approved. Until they are, plan mode is not built, and this criterion doesn't wait for it.
    - Agents on either runtime share memory and messages only through [decision 0001](../docs/decisions/0001-memory-and-messaging.md)'s tools, and a required CI test, built with decision 0006's step 5, shows it.
 
