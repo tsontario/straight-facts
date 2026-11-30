@@ -465,6 +465,18 @@ export function summary(result: RunResult): string {
 }
 
 /**
+ * Why the key check before a run failed, for the operator: Anthropic's HTTP status, or
+ * `unreachable`. Only a 401 or 403 is the key's fault; a 404 is the model's; anything
+ * else, such as 429 or 529, is Anthropic's answer at the time, worth trying again.
+ */
+export function keyCheckFailure(status: number | "unreachable", model: string): string {
+	if (status === "unreachable") return "the model proxy couldn't reach Anthropic to check its key";
+	if (status === 401 || status === 403) return `Anthropic refused the model proxy's key (HTTP ${status}): check the API key in the keychain item straight-facts/anthropic`;
+	if (status === 404) return `Anthropic doesn't know the model ${model} (HTTP 404): check the task's model and policy/models.toml`;
+	return `Anthropic answered HTTP ${status} to the key check for ${model}; try again`;
+}
+
+/**
  * Takes the lock that lets one run of a task go at a time: `<dir>/<task id>.lock`, made
  * only if it isn't there already. Returns what releases it. Throws `RunError` if the lock
  * is held.
@@ -526,14 +538,8 @@ if (import.meta.main) {
 		// Docker Desktop's containers reach the host's loopback; on Linux the gateway reaches the host's bridge address.
 		proxy = await startModelProxy({ log, hostname: process.platform === "darwin" ? "127.0.0.1" : "0.0.0.0", port: 0 });
 		// A key Anthropic refuses would fail every call of the agent's; found here, nothing is recorded.
-		const refusedWith = await proxy.checkKey(task.model).catch(() => -1);
-		if (refusedWith !== undefined) {
-			throw new RunError(
-				refusedWith === -1
-					? "the model proxy couldn't reach Anthropic to check its key"
-					: `Anthropic refused the model proxy's key for ${task.model} (HTTP ${refusedWith}): check the API key in the keychain item straight-facts/anthropic`,
-			);
-		}
+		const status = await proxy.checkKey(task.model).catch(() => "unreachable" as const);
+		if (status !== undefined) throw new RunError(keyCheckFailure(status, task.model));
 		const plane: ControlPlane = {
 			log,
 			approvers,
