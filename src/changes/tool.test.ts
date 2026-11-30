@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { EventLog } from "../event-log/event-log";
-import { HostToolError } from "../launcher/rpc";
+import { HostToolError } from "../launcher/host-tool";
 import type { TaskKind } from "../tasks/taxonomy";
 import { ControlClone } from "./clone";
 import { readCapped } from "./stream";

@@ -43,7 +43,7 @@ A sentinel needs no new law to start. It needs one when another law is relaxed i
 
 An independent review by a different model, with none of the drafting context, found these defects. The first three were confirmed against the repository.
 
-1. **An agent can manufacture evidence.** The text let a promotion cite "the outcome of a command run in a sandbox". The agent chooses the command and controls the workspace, and `src/launcher/rpc.ts` treats every frame from a sandbox as untrusted. Evidence must be something the control plane computes outside any agent's sandbox.
+1. **An agent can manufacture evidence.** The text let a promotion cite "the outcome of a command run in a sandbox". The agent chooses the command and controls the workspace, and `src/launcher/runtimes/omp/rpc.ts` treats every frame from a sandbox as untrusted. Evidence must be something the control plane computes outside any agent's sandbox.
 2. **One label was doing two jobs.** The text said the untrusted label is never removed, and also that a promoted entry takes effect without it, while [L-0026](../../laws/L-0026-untrusted-input.md) §3 still required it. "Came from outside" and "not yet verified" are separate facts and need separate labels.
 3. **A check nobody could run.** A gate required that a factory entry copy no text from the lane entry, and gave the check to a verifier who was forbidden to see the lane entry. A check like that has to be code.
 4. **The verifier's isolation leaked.** It could still read the lane entry through the memory tools every session gets.
