@@ -38,6 +38,7 @@ Bounded classes of approval keep routine cases from consuming attention without 
   - Limit: two reserved actions can be carried out once approved: raising a task's budget (clause 1.3) and widening its network (clause 1.2). No other reserved action has any route yet.
 - **Built, not yet in force at runtime:**
   - `submit_work` (`src/changes/`) refuses a pull request or commit message that `@`-mentions anyone, or references another repository's issues or pull requests (clause 1.4). So does `request_approval`.
+  - The control plane keeps a task's branch current with `main` by merging `main` into it and pushing the merge as a fast-forward, never by rebasing or force-pushing (clause 1.1; decision 0003 §1, §4). Its publisher never forces a push.
   - No orchestrator starts sessions through the launcher yet, so no agent asks for approval yet.
 - **Planned:**
   - Approvals of a bounded class of actions, with an expiry (clause 2).

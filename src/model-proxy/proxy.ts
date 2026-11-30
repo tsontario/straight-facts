@@ -106,6 +106,18 @@ export class ModelProxy {
 		return this.#server.port ?? 0;
 	}
 
+	/**
+	 * Asks Anthropic whether it accepts the proxy's key for `model`, with a free token count of
+	 * a one-word message, so a rejected key or model is found before a task starts, not on the
+	 * agent's first call. Returns undefined if it does, or Anthropic's HTTP status if it doesn't.
+	 */
+	async checkKey(model: string): Promise<number | undefined> {
+		const body = JSON.stringify({ model, messages: [{ role: "user", content: "hi" }] });
+		const response = await this.#upstream("/v1/messages/count_tokens", body, ANTHROPIC_VERSION, null, AbortSignal.timeout(30_000));
+		await response.body?.cancel();
+		return response.ok ? undefined : response.status;
+	}
+
 	/** Lets a task's gateway call the proxy with `token`, within `budget`. */
 	registerTask(task: ProxyTask): void {
 		if (task.token.length < 32) throw new Error("task tokens must be at least 32 characters");

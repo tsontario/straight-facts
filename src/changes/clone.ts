@@ -68,6 +68,19 @@ export class ControlClone {
 		return this.commit(ref);
 	}
 
+	/**
+	 * Merges `theirs` into `ours` with `git merge-tree`, which checks nothing out: the merged
+	 * tree, and whether the merge is clean. A conflicted merge still writes a tree, with
+	 * conflict markers in it.
+	 */
+	async mergeTree(ours: string, theirs: string): Promise<{ readonly tree: string; readonly clean: boolean }> {
+		const result = await git(this.dir, ["merge-tree", "--write-tree", "--no-messages", "--name-only", ours, theirs], { allowFile: this.#local });
+		if (result.code > 1) throw new GitError(`git merge-tree failed: ${result.stderr.trim()}`);
+		const tree = result.stdout.split("\n", 1)[0] ?? "";
+		if (!SHA.test(tree)) throw new GitError("git merge-tree wrote no tree");
+		return { tree, clean: result.code === 0 };
+	}
+
 	/** A file's content at a commit, or undefined if the commit has no such file. */
 	async show(commit: string, path: string): Promise<string | undefined> {
 		const result = await git(this.dir, ["cat-file", "blob", `${commit}:${path}`], { allowFile: this.#local });

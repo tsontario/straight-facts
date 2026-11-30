@@ -23,6 +23,7 @@ import {
 	TaskFileError,
 	TaskRefused,
 	checkTask,
+	keyCheckFailure,
 	lockTaskRun,
 	parseTaskFile,
 	runTask,
@@ -163,6 +164,15 @@ describe("a task file", () => {
 		expect(prompt).toContain("call submit_work with a title and a body");
 		expect(prompt).toContain("request_approval is your only route to anything reserved");
 		expect(prompt).toEndWith("## Instructions\n\nDo it.\n\n## Acceptance criteria\n\n1. first `thing`\n2. second");
+	});
+});
+
+describe("a failed key check", () => {
+	test("sends the operator to the keychain only when Anthropic refuses the key", () => {
+		for (const status of [401, 403] as const) expect(keyCheckFailure(status, "m")).toContain("keychain item straight-facts/anthropic");
+		// Anthropic overloaded, rate-limiting or failing says nothing about the key.
+		for (const status of [404, 429, 500, 529, "unreachable"] as const) expect(keyCheckFailure(status, "m")).not.toContain("keychain");
+		expect(keyCheckFailure(404, "claude-x")).toContain("model claude-x");
 	});
 });
 
