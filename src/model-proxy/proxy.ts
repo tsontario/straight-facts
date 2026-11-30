@@ -1,9 +1,11 @@
 import type { EventLog } from "../event-log/event-log";
-import { TASK_TOKEN_HEADER } from "../gateway/endpoints";
+import { TASK_TOKEN_HEADER, TOOLS_PATH } from "../gateway/endpoints";
 import { HaltState } from "../halt/halt";
+import type { HostTool } from "../launcher/host-tool";
 import { isRecord } from "../util/guards";
 import { checkCountTokens, checkMessages, type RefusalCode } from "./checks";
 import { Ledger, type Scope } from "./ledger";
+import { serveMcp } from "./mcp";
 import { priceUsage, reserve, type Amount, type ModelPrice, type PricePolicy, type Usage } from "./policy";
 
 /**
@@ -34,6 +36,13 @@ import { priceUsage, reserve, type Amount, type ModelPrice, type PricePolicy, ty
  * shares the task's count rate. Refusals are recorded with a fixed code only, at
  * most one a second per task, so a sandbox can't write its own text into the
  * permanent log or flood it.
+ *
+ * The same server is the control plane's MCP endpoint (decision 0006 §2, mcp.ts) at
+ * `/tools`, which the gateway's tool route forwards to. It finds the task by the same
+ * token, and serves only the tools registered with it, until the task is unregistered.
+ * A request without a registered token is refused before anything of a tool is read.
+ * The tools check the halt and record their own events, as they do when omp calls
+ * them, so the endpoint records nothing.
  */
 
 export interface ProxyTask {
@@ -43,6 +52,8 @@ export interface ProxyTask {
 	/** The task's repository, `owner/name`, which a halt can be scoped to. */
 	readonly repo: string;
 	readonly budget: Amount;
+	/** The session's tools, for a runtime that takes them over MCP, served at `/tools` while the task is registered. */
+	readonly tools?: readonly HostTool[];
 }
 
 export interface ModelProxyOptions {
@@ -162,10 +173,11 @@ export class ModelProxy {
 	async #handle(request: Request): Promise<Response> {
 		const received = performance.now();
 		const path = new URL(request.url).pathname;
+		if (path === TOOLS_PATH) return this.#serveTools(request);
 		if (request.method !== "POST" || (path !== "/v1/messages" && path !== "/v1/messages/count_tokens")) {
 			return anthropicError(404, "not_found_error", "only POST /v1/messages and /v1/messages/count_tokens are served");
 		}
-		const task = this.#tasks.get(request.headers.get(TASK_TOKEN_HEADER) ?? "");
+		const task = this.#task(request);
 		if (!task) return anthropicError(401, "authentication_error", "unknown task");
 		// The log is the halt's record; the halt command appends to it from another process.
 		if (this.#halts.refresh().covers(task)) return this.#refuse(task, "halted", "the task's scope is halted", 503, "api_error");
@@ -241,6 +253,18 @@ export class ModelProxy {
 			return new Response(answer, { status: response.status, headers: responseHeaders(response.headers) });
 		}
 		return new Response(this.#relay(call, response), { status: response.status, headers: responseHeaders(response.headers) });
+	}
+
+	/** The task whose token the request carries, which its gateway added: the one check for the model calls and the tools. */
+	#task(request: Request): ProxyTask | undefined {
+		return this.#tasks.get(request.headers.get(TASK_TOKEN_HEADER) ?? "");
+	}
+
+	/** The MCP endpoint: the requesting task's tools, and nothing at all without a registered token. */
+	async #serveTools(request: Request): Promise<Response> {
+		const task = this.#task(request);
+		if (!task) return Response.json({ jsonrpc: "2.0", id: null, error: { code: -32000, message: "unknown task" } }, { status: 401 });
+		return serveMcp(request, task.tools ?? [], () => this.#server.timeout(request, 0));
 	}
 
 	/** Relays a streamed answer unchanged, reading its usage, and settles when it ends or is cut short. */

@@ -28,6 +28,8 @@ export interface TaskNetworkSpec {
 	readonly haltDir: string;
 	/** The control plane's model proxy, as the gateway reaches it, and this task's token for it. */
 	readonly model?: NonNullable<GatewayConfig["model"]>;
+	/** Whether the gateway serves the tool route, for a runtime that takes its tools over MCP (decision 0006 §2). Needs `model`. */
+	readonly tools?: boolean;
 }
 
 export interface TaskNetwork {
@@ -72,7 +74,7 @@ export async function startTaskNetwork(gatewayImage: string, spec: TaskNetworkSp
 	];
 	const configDir = await mkdtemp(join(tmpdir(), "sf-gateway-"));
 	const configFile = join(configDir, "gateway.json");
-	const config: GatewayConfig = { task: spec.taskId, lane: spec.laneId, repo: spec.repo, profile: spec.profile, model: spec.model };
+	const config: GatewayConfig = { task: spec.taskId, lane: spec.laneId, repo: spec.repo, profile: spec.profile, model: spec.model, tools: spec.tools ?? false };
 	await writeFile(configFile, JSON.stringify(config));
 	// The gateway runs as another uid and must be able to read its config, though not write it.
 	await chmod(configDir, 0o755);

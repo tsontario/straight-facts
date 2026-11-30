@@ -183,14 +183,15 @@ describe.skipIf(!dockerAvailable)("a halt, end to end", () => {
 			repo,
 			profile: { name: "test", hosts: [], methods: [], readOnly: ["registry.npmjs.org"] },
 			haltDir: options.haltDir,
-			// Nothing listens there: the halt and the route's own refusals answer before it is reached.
+			// Nothing listens there: the halt and the routes' own refusals answer before it is reached.
 			model: { proxy: "http://host.docker.internal:9", token: "t".repeat(40) },
+			tools: true,
 		});
 		networks.push(network);
 		return network;
 	}
 
-	/** What the gateway's forward proxy, npm endpoint and model route answer, asked from inside the gateway. */
+	/** What the gateway's forward proxy, npm endpoint, model route and tool route answer, asked from inside the gateway. */
 	function answers(gateway: string): unknown {
 		const script = [
 			"const status = (url, init) => fetch(url, init).then(response => response.status, () => 0);",
@@ -198,6 +199,7 @@ describe.skipIf(!dockerAvailable)("a halt, end to end", () => {
 			'proxy: await status("http://example.com/", { proxy: "http://127.0.0.1:3128" }),',
 			'npm: await status("http://127.0.0.1:4873/left-pad", { method: "POST", body: "x" }),',
 			'model: await status("http://127.0.0.1:4080/v1/models"),',
+			'tools: await status("http://127.0.0.1:4081/other", { method: "POST", body: "{}" }),',
 			"}));",
 		].join(" ");
 		const exec = Bun.spawnSync(["docker", "exec", gateway, "/usr/local/bin/bun", "-e", script]);
@@ -235,7 +237,7 @@ describe.skipIf(!dockerAvailable)("a halt, end to end", () => {
 	}
 
 	/** Each server's own refusal under the test profile, which allows no method and no host. */
-	const unhalted = { proxy: 405, npm: 405, model: 404 };
+	const unhalted = { proxy: 405, npm: 405, model: 404, tools: 404 };
 
 	test("kills every container in the halted scope at once, even one that ignores SIGTERM, and nothing outside it", async () => {
 		const [laneA, repoA, laneB, repoB] = [`halt-a-${pid}`, `halt-test/a-${pid}`, `halt-b-${pid}`, `halt-test/b-${pid}`];
@@ -313,7 +315,7 @@ describe.skipIf(!dockerAvailable)("a halt, end to end", () => {
 		expect(haltMount).toMatchObject({ Type: "bind", RW: false });
 		const write = 'try { require("fs").writeFileSync("/etc/straight-facts/halt/halt.json", "{\\"scopes\\":[]}"); console.log("written") } catch (error) { console.log(error.code) }';
 		expect(["EROFS", "EACCES"]).toContain(Bun.spawnSync(["docker", "exec", network.gateway, "/usr/local/bin/bun", "-e", write]).stdout.toString().trim());
-		const halted = { proxy: 503, npm: 503, model: 503 };
+		const halted = { proxy: 503, npm: 503, model: 503, tools: 503 };
 		expect(answers(network.gateway)).toEqual(halted);
 		rmSync(join(options.haltDir, HALT_FILE_NAME));
 		expect(answers(network.gateway)).toEqual(halted);
@@ -327,6 +329,6 @@ describe.skipIf(!dockerAvailable)("a halt, end to end", () => {
 		await writeHaltFile(options);
 		expect(answers(network.gateway)).toEqual(unhalted);
 		const decisions = (await network.logs()).split("\n").filter(line => line.startsWith("{")).map(line => JSON.parse(line) as Record<string, unknown>);
-		expect(decisions.filter(decision => decision.decision === "refused" && decision.reason === "halted").length).toBe(12);
+		expect(decisions.filter(decision => decision.decision === "refused" && decision.reason === "halted").length).toBe(16);
 	}, 180_000);
 });

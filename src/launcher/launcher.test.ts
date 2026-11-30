@@ -8,7 +8,7 @@ import { ControlClone } from "../changes/clone";
 import type { Publisher } from "../changes/publish";
 import { betterleaks } from "../changes/scan";
 import { EventLog, type LoggedEvent } from "../event-log/event-log";
-import { TASK_TOKEN_HEADER } from "../gateway/endpoints";
+import { TASK_TOKEN_HEADER, TOOLS_PATH } from "../gateway/endpoints";
 import { writeHaltFile } from "../halt/halt";
 import { testImage } from "../images/images";
 import { loadPricePolicy, type Amount } from "../model-proxy/policy";
@@ -17,6 +17,9 @@ import type { TaskKind } from "../tasks/taxonomy";
 import { isRecord } from "../util/guards";
 import { LaunchError, LaunchRefused, launchTask, type ControlPlane, type TaskSpec } from "./launcher";
 import type { ScanSummary } from "./rescan";
+
+/** A runtime as `launchTask` takes it: this test may not import a runtime's module (boundary.test.ts). */
+type AgentRuntime = Parameters<typeof launchTask>[2];
 
 const dockerAvailable = Bun.spawnSync(["docker", "info"], { stdout: "ignore", stderr: "ignore" }).exitCode === 0;
 if (process.env.CI && !dockerAvailable) throw new Error("Docker is required for the launcher tests in CI");
@@ -432,6 +435,19 @@ describe.skipIf(!dockerAvailable)("a session started by the launcher", () => {
 		return isRecord(result) && typeof result.output === "string" ? result.output : "";
 	}
 
+	/** The tools the MCP endpoint serves for `token`, as a task's gateway asks for them; undefined if it refuses the token. */
+	async function servedTools(token: string): Promise<string[] | undefined> {
+		const response = await fetch(`http://127.0.0.1:${proxy?.port}${TOOLS_PATH}`, {
+			method: "POST",
+			headers: { "content-type": "application/json", [TASK_TOKEN_HEADER]: token },
+			body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+		});
+		if (response.status !== 200) return undefined;
+		const body: unknown = await response.json();
+		const listed: unknown[] = isRecord(body) && isRecord(body.result) && Array.isArray(body.result.tools) ? body.result.tools : [];
+		return listed.map(tool => (isRecord(tool) ? String(tool.name) : "")).sort();
+	}
+
 	test("runs omp in the sandbox with no host credentials, no task token, and omp's memory and web search off, whatever the repository says", async () => {
 		const taskId = `launch-${process.pid}`;
 		// A profile that reads the npm registry through its endpoint, and allows nothing else.
@@ -469,6 +485,11 @@ describe.skipIf(!dockerAvailable)("a session started by the launcher", () => {
 			const tools = isRecord(state) && Array.isArray(state.dumpTools) ? state.dumpTools.map(tool => (isRecord(tool) ? tool.name : tool)) : [];
 			// omp's own tools, and the control plane's three: handing over work, getting main, and asking for approval.
 			expect(tools.sort()).toEqual(["bash", "edit", "eval", "glob", "grep", "read", "request_approval", "submit_work", "task", "todo", "update_from_main", "wait", "write"]);
+			// omp takes them over RPC, so its gateway has no tool route, and the MCP endpoint serves
+			// none for its token (decision 0006 §2).
+			const route = `bun -e "console.log(await fetch('http://gateway:4081/tools', { method: 'POST', body: '{}' }).then(r => r.status, () => 'refused'))"`;
+			expect(await inSandbox(session, route)).toBe("refused\n");
+			expect(await servedTools(token)).toEqual([]);
 			expect(isRecord(state) && isRecord(state.model) ? state.model.baseUrl : undefined).toBe("http://gateway:4080");
 			expect(await inSandbox(session, "ls /workspace | grep -c -- '-ran$'")).toBe("0\n");
 		} finally {
@@ -479,7 +500,7 @@ describe.skipIf(!dockerAvailable)("a session started by the launcher", () => {
 		expect(forTask("sandbox.stopped").map(event => event.payload)).toEqual([{ reason: "stopped", exit_code: expect.any(Number), wall_ms: expect.any(Number) }]);
 		expect(forTask("model.call")).toHaveLength(1);
 		expect(forTask("image.pin_stale").map(event => (isRecord(event.payload) ? event.payload.image : undefined))).toEqual(["sandbox", "gateway"]);
-		// No task's containers are left behind, and its token no longer opens the model proxy (L-0024 §4).
+		// No task's containers are left behind, and its token no longer opens the model proxy or its tools (L-0024 §4).
 		expect(Bun.spawnSync(["docker", "ps", "-aq", "--filter", `label=straight-facts.task=${taskId}`]).stdout.toString().trim()).toBe("");
 		const afterwards = await fetch(`http://127.0.0.1:${proxy?.port}/v1/messages`, {
 			method: "POST",
@@ -487,6 +508,51 @@ describe.skipIf(!dockerAvailable)("a session started by the launcher", () => {
 			body: JSON.stringify({ model, max_tokens: 1, messages: [{ role: "user", content: "hi" }] }),
 		});
 		expect(afterwards.status).toBe(401);
+		expect(await servedTools(tokens.at(-1) ?? "")).toBeUndefined();
+	}, 300_000);
+
+	test("serves a runtime that takes its tools over MCP the session's tools through its gateway's tool route, until the session ends", async () => {
+		const taskId = `mcp-${process.pid}`;
+		/** A runtime whose agent says it is up, then only waits; the test plays it, asking the tool route from inside its sandbox. */
+		const mcpRuntime: AgentRuntime = {
+			name: "mcp-test",
+			tools: "mcp",
+			command: () => ["sh", "-c", "echo ready; cat > /dev/null"],
+			start: sandbox => {
+				const up = Promise.withResolvers<void>();
+				const output = (async () => {
+					for await (const _chunk of sandbox.stdout) up.resolve();
+					up.reject(new Error("the agent ended before it was up"));
+				})();
+				up.promise.catch(() => {});
+				return {
+					ready: () => up.promise,
+					setHostTools: async () => {},
+					prompt: async () => ({ status: "completed" }),
+					followUp: async () => {},
+					idle: async () => {},
+					close: async () => {
+						sandbox.stdin.end();
+						await output;
+					},
+				};
+			},
+		};
+		const session = await launchTask(plane, spec(taskId, new Date(Date.now() + 600_000)), mcpRuntime);
+		try {
+			const list = [
+				"const r = await fetch('http://gateway:4081/tools', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }) });",
+				"console.log((await r.json()).result.tools.map(t => t.name).sort().join());",
+			].join(" ");
+			// Not spawnSync: the endpoint answering it runs in this process.
+			const exec = Bun.spawn(["docker", "exec", `sf-sandbox-${taskId}`, "bun", "-e", list], { stdout: "pipe", stderr: "pipe" });
+			const [stdout, stderr] = await Promise.all([new Response(exec.stdout).text(), new Response(exec.stderr).text(), exec.exited]);
+			expect([stdout, stderr]).toEqual(["request_approval,submit_work,update_from_main\n", ""]);
+			expect(await servedTools(tokens.at(-1) ?? "")).toEqual(["request_approval", "submit_work", "update_from_main"]);
+		} finally {
+			expect(await session.stop()).toBe("stopped");
+		}
+		expect(await servedTools(tokens.at(-1) ?? "")).toBeUndefined();
 	}, 300_000);
 
 	test("refuses a task whose workspace the sandbox can't fill, and leaves nothing behind", async () => {

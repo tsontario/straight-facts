@@ -54,7 +54,7 @@ export function requestApprovalTool(context: RequestContext): HostTool {
 			required: ["decision", "options", "recommendation", "evidence", "action"],
 			additionalProperties: false,
 		},
-		async run(args) {
+		async run(args, signal) {
 			let request: ReturnType<typeof parseRequest>;
 			try {
 				request = parseRequest(args);
@@ -62,8 +62,12 @@ export function requestApprovalTool(context: RequestContext): HostTool {
 				if (error instanceof RequestError) throw new HostToolError(`Not requested: ${error.message}`);
 				throw error;
 			}
-			// One request at a time per task, so the limit on open requests holds.
-			const run = previous.then(() => requestApproval(context, request));
+			// One request at a time per task, so the limit on open requests holds. A request whose
+			// caller has gone before its turn came is not made.
+			const run = previous.then(() => {
+				if (signal.aborted) throw new HostToolError("Not requested: the call was cancelled before it started.");
+				return requestApproval(context, request);
+			});
 			previous = run.catch(() => {});
 			const outcome = await run;
 			if (!outcome.ok) throw new HostToolError(`Not requested (${outcome.code}): ${outcome.detail}`);
