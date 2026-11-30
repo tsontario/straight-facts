@@ -35,7 +35,8 @@ import { assessImages, type ImageAssessment, type ScanSummary } from "./rescan";
  *    records a pin more than 31 days old (§6);
  * 3. checks the halt and the deadline again, since the rescan can take a while, and that
  *    the task's base commit is on its repository's `main`; then rewrites the halt file,
- *    registers a fresh task token with the model proxy, and starts the task's gateway;
+ *    registers a fresh task token with the model proxy, with the session's host tools for
+ *    its MCP endpoint (decision 0006 §2), and starts the task's gateway;
  * 4. fills the task's empty workspace with its branch at the base commit, from a sandbox
  *    fed a bundle of the base, since the control plane never runs git in a workspace
  *    (§5); then starts the session's sandbox, which runs the task's agent runtime, omp in
@@ -191,8 +192,18 @@ export async function launchTask(plane: ControlPlane, spec: TaskSpec): Promise<S
 	const main = await clone.fetchBranch("main", `refs/sf/remote-main/${spec.taskId}`);
 	if (main === undefined || !(await clone.isAncestor(spec.base, main).catch(() => false))) throw new LaunchError(`${spec.base} is not on ${spec.repo}'s main`);
 
+	const task = { taskId: spec.taskId, laneId: spec.laneId, repo: spec.repo, base: spec.base, kind: spec.kind };
+	// A task's submissions, deliveries of main and catch-ups run one at a time.
+	const queue = taskQueue();
+	// The session's tools, made once: its runtime is given these, and the MCP endpoint serves
+	// these same ones for the task's token (decision 0006 §2), until the token is unregistered.
+	const tools = [
+		submitWorkTool({ log: plane.log, approvers: plane.approvers, task, clone, publisher: plane.publisher, scanner: plane.scanner }, queue),
+		updateFromMainTool({ log: plane.log, approvers: plane.approvers, task, clone }, queue),
+		requestApprovalTool({ log: plane.log, approvers: plane.approvers, issues: plane.approvals, scanner: plane.scanner, task }),
+	];
 	const token = randomToken();
-	plane.proxy.registerTask({ token, task: spec.taskId, lane: spec.laneId, repo: spec.repo, budget: spec.budget });
+	plane.proxy.registerTask({ token, task: spec.taskId, lane: spec.laneId, repo: spec.repo, budget: spec.budget, tools });
 	let network: TaskNetwork | undefined;
 	let proc: ReturnType<typeof startSandbox>;
 	try {
@@ -272,15 +283,8 @@ export async function launchTask(plane: ControlPlane, spec: TaskSpec): Promise<S
 		await stop("halted");
 		throw refuse("halted", {}, haltMessage);
 	}
-	const task = { taskId: spec.taskId, laneId: spec.laneId, repo: spec.repo, base: spec.base, kind: spec.kind };
-	// A task's submissions, deliveries of main and catch-ups run one at a time.
-	const queue = taskQueue();
 	try {
-		await rpc.setHostTools([
-			submitWorkTool({ log: plane.log, approvers: plane.approvers, task, clone, publisher: plane.publisher, scanner: plane.scanner }, queue),
-			updateFromMainTool({ log: plane.log, approvers: plane.approvers, task, clone }, queue),
-			requestApprovalTool({ log: plane.log, approvers: plane.approvers, issues: plane.approvals, scanner: plane.scanner, task }),
-		]);
+		await rpc.setHostTools(tools);
 	} catch (error) {
 		await stop("stopped");
 		throw new LaunchError(`${runtime.name} did not take the host tools: ${error instanceof Error ? error.message : String(error)}`);

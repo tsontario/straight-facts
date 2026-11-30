@@ -23,7 +23,10 @@ export interface GatewayConfig {
 	readonly lane: string;
 	readonly repo: string;
 	readonly profile: GatewayProfile;
-	/** Where the model route forwards to, and the task token it adds. Absent: no model route. */
+	/**
+	 * The control plane's model proxy, where the model route and the tool route forward to, and
+	 * the task token they add. Absent: neither route.
+	 */
 	readonly model: { readonly proxy: string; readonly token: string } | undefined;
 }
 

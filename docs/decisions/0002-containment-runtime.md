@@ -79,12 +79,18 @@ flowchart LR
 
 - **Network.** Each task gets its own Docker network, created as `--internal`, so it has no route out. The sandbox is attached to that network only.
 - **One gateway per task.** It is a control-plane image, published to `ghcr.io/tsontario/straight-facts-gateway` and pinned as §6 describes, the same as the sandbox image. It is attached to the task network and to an egress network.
-  - On the task network it listens only on its proxy port, its model route's port, and the ports of the profile's read-only endpoints.
+  - On the task network it listens only on its proxy port, its model route's port, its tool route's port, and the ports of the profile's read-only endpoints.
   - It receives the task's network profile and the halt state through a read-only mount.
 - **Model route.**
   - The gateway forwards only `POST /v1/messages` to the control plane's model proxy.
   - It forwards the sandbox's own `POST /v1/messages/count_tokens` calls at most once per second per task, so one task can't exhaust the endpoint every reservation depends on.
   - It adds the task token itself. The sandbox sends only the placeholder key.
+  - Every other path and method is refused.
+- **Tool route** ([decision 0006](0006-agent-runtimes.md) §2). Built, not yet in force at runtime: no runtime takes its tools this way yet; omp takes the same tools over RPC.
+  - The gateway forwards only `POST /tools`, of at most 1 MiB, on its own port, to the control plane's MCP endpoint. The model proxy's server serves that endpoint, at the same path.
+  - It adds the task token itself, and forwards none of the sandbox's credentials: no `Authorization`, cookie or token header of the sandbox's.
+  - The endpoint finds the task by the same token check as model calls, and serves only the tools the launcher registered with that token: the session's own, the same ones its runtime is given. A request without a registered token gets nothing, and a task's tools go when its token is unregistered at the session's end.
+  - The tools check the halt and record their own events, as they do when omp calls them; the endpoint records nothing of its own.
   - Every other path and method is refused.
 - **Read-only endpoints.** Some hosts accept writes from anyone who holds a token: `github.com` and `registry.npmjs.org`. These are never reachable over HTTPS.
   - The gateway serves them as plain-HTTP reverse proxies inside the task network, and accepts only `GET` and `HEAD`.

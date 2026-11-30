@@ -465,6 +465,9 @@ describe.skipIf(!dockerAvailable)("a session started by the launcher", () => {
 			const tools = isRecord(state) && Array.isArray(state.dumpTools) ? state.dumpTools.map(tool => (isRecord(tool) ? tool.name : tool)) : [];
 			// omp's own tools, and the control plane's three: handing over work, getting main, and asking for approval.
 			expect(tools.sort()).toEqual(["bash", "edit", "eval", "glob", "grep", "read", "request_approval", "submit_work", "task", "todo", "update_from_main", "wait", "write"]);
+			// The same tools, for a runtime that takes them over MCP, through the gateway's tool route (decision 0006 §2).
+			const list = `bun -e "const r = await fetch('http://gateway:4081/tools', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }) }); console.log((await r.json()).result.tools.map(t => t.name).sort().join())"`;
+			expect(await inSandbox(session, list)).toBe("request_approval,submit_work,update_from_main\n");
 			expect(isRecord(state) && isRecord(state.model) ? state.model.baseUrl : undefined).toBe("http://gateway:4080");
 			expect(await inSandbox(session, "ls /workspace | grep -c -- '-ran$'")).toBe("0\n");
 		} finally {
@@ -475,7 +478,7 @@ describe.skipIf(!dockerAvailable)("a session started by the launcher", () => {
 		expect(forTask("sandbox.stopped").map(event => event.payload)).toEqual([{ reason: "stopped", exit_code: expect.any(Number), wall_ms: expect.any(Number) }]);
 		expect(forTask("model.call")).toHaveLength(1);
 		expect(forTask("image.pin_stale").map(event => (isRecord(event.payload) ? event.payload.image : undefined))).toEqual(["sandbox", "gateway"]);
-		// No task's containers are left behind, and its token no longer opens the model proxy (L-0024 §4).
+		// No task's containers are left behind, and its token no longer opens the model proxy or its tools (L-0024 §4).
 		expect(Bun.spawnSync(["docker", "ps", "-aq", "--filter", `label=straight-facts.task=${taskId}`]).stdout.toString().trim()).toBe("");
 		const afterwards = await fetch(`http://127.0.0.1:${proxy?.port}/v1/messages`, {
 			method: "POST",
@@ -483,6 +486,12 @@ describe.skipIf(!dockerAvailable)("a session started by the launcher", () => {
 			body: JSON.stringify({ model, max_tokens: 1, messages: [{ role: "user", content: "hi" }] }),
 		});
 		expect(afterwards.status).toBe(401);
+		const listed = await fetch(`http://127.0.0.1:${proxy?.port}/tools`, {
+			method: "POST",
+			headers: { "content-type": "application/json", [TASK_TOKEN_HEADER]: tokens.at(-1) ?? "" },
+			body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+		});
+		expect(listed.status).toBe(401);
 	}, 300_000);
 
 	test("refuses a task whose workspace the sandbox can't fill, and leaves nothing behind", async () => {
