@@ -89,9 +89,10 @@ flowchart LR
 - **Read-only endpoints.** Some hosts accept writes from anyone who holds a token: `github.com` and `registry.npmjs.org`. These are never reachable over HTTPS.
   - The gateway serves them as plain-HTTP reverse proxies inside the task network, and accepts only `GET` and `HEAD`.
   - When the task's profile lists `registry.npmjs.org` in `read_only`, the sandbox's environment points bun and npm at the npm endpoint: the launcher sets `BUN_CONFIG_REGISTRY`, `NPM_CONFIG_REGISTRY` and `npm_config_registry` to `http://gateway:4873/`. These outrank `.npmrc` and `bunfig.toml`, so `bun install` needs no `--registry`. Under any other profile all three are unset, whatever the image or the docker client's configuration sets.
-  - Limit: a widening that adds the npm endpoint while a task runs restarts the gateway, but doesn't change the running sandbox's environment. That task passes `--registry http://gateway:4873/` itself.
+  - Limit: a sandbox keeps the environment it started with. A widening that adds the npm endpoint while a task runs restarts the gateway only. The notice the agent gets that the widening was done gives the endpoint's URL, and tells it to pass `--registry` or set `BUN_CONFIG_REGISTRY` for the rest of the session.
   - Package metadata lists tarball URLs on `https://registry.npmjs.org`. The npm endpoint rewrites each `dist.tarball` URL to point at itself.
   - When changes are submitted (§5), each package in `bun.lock` whose tarball URL is on the npm endpoint gets an empty tarball URL instead. That is how bun records a package from the default registry: outside a sandbox it fetches the package from `https://registry.npmjs.org`, inside one from the npm endpoint. The integrity hashes are unchanged and still pin each package. A package file that still names the gateway is refused.
+  - Limit: only `bun.lock` is rewritten. npm writes the endpoint's URLs into `package-lock.json`, which is not rewritten, so a submission that changes it that way is refused.
   - Git's HTTP protocol needs `POST` even to read, so the GitHub endpoint cannot serve `git clone`. Agents read repositories as tarballs from `codeload.github.com`.
   - `tasks/taxonomy.toml` gains a `read_only` host list for each profile. It is added with this step, together with its tests.
 - **Egress.**

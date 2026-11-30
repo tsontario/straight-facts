@@ -1,6 +1,7 @@
 import type { JsonValue } from "../event-log/canonical-json";
 import type { EventLog } from "../event-log/event-log";
 import { FACTORY_BOT } from "../control-plane/identity";
+import { NPM_ENDPOINT, endpointUrl } from "../gateway/endpoints";
 import { HaltState } from "../halt/halt";
 import { actionLine, channelState, rosterHandle, standingRefusals, type RequestRecord } from "./channel";
 import type { IssueApi } from "./issues";
@@ -107,7 +108,7 @@ export class ApprovalExecutor {
 			}
 			record("reserved.taken", request, { comment: decision.comment, approver: decision.approver, action: actionJson(request.action) });
 			this.#told.add(request.request);
-			await this.#context.notify(`Approved by ${decision.approver} and done: ${describeAction(request.action)}.`);
+			await this.#context.notify(`Approved by ${decision.approver} and done: ${describeAction(request.action)}.${howToUse(request.action)}`);
 		}
 	}
 
@@ -121,4 +122,15 @@ export class ApprovalExecutor {
 		const issue = await issues.issue(request.issue);
 		return issue !== undefined && issue.author === `@${FACTORY_BOT.name}` && issue.body.split("\n").some(line => line.trim() === `\`${actionLine(request.request, request.action)}\``);
 	}
+}
+
+/**
+ * What the agent needs, beyond the action being done, to use it. A sandbox's environment
+ * is fixed when it starts, so a widening that adds the npm endpoint leaves bun and npm
+ * pointed where they were; the agent has to name the endpoint itself.
+ */
+function howToUse(action: ReservedAction): string {
+	if (action.kind !== "network_widen" || !action.readOnly.includes(NPM_ENDPOINT.host)) return "";
+	const registry = `${endpointUrl(NPM_ENDPOINT)}/`;
+	return ` The npm registry's read-only endpoint is ${registry}. Your sandbox's environment was set when it started, so unless your task's profile listed the registry then, bun and npm don't use the endpoint: for the rest of this session pass \`--registry ${registry}\` to bun install, or set BUN_CONFIG_REGISTRY=${registry} (npm_config_registry for npm).`;
 }

@@ -71,9 +71,9 @@ const sync = () =>
 	});
 const types = (): string[] => [...log.read()].map(event => event.type).filter(type => type.startsWith("reserved."));
 
-/** Requests `widen`, and has @approver approve it on GitHub until mid-December. */
-async function approved(): Promise<{ request: string; comment: number }> {
-	const outcome = await requestApproval({ log, approvers, issues, scanner, task }, widen);
+/** Requests `request`, by default `widen`, and has @approver approve it on GitHub until mid-December. */
+async function approved(request: ApprovalRequest = widen): Promise<{ request: string; comment: number }> {
+	const outcome = await requestApproval({ log, approvers, issues, scanner, task }, request);
 	if (!outcome.ok) throw new Error("not requested");
 	const comment = issues.add(outcome.issue, "@approver", "/approve until 2026-12-15");
 	await sync();
@@ -92,6 +92,16 @@ test("carries out an approved action once, and records it citing the approval", 
 		["control-plane", "t-1", { request, comment, approver: "@approver", action: { kind: "network_widen", hosts: ["registry.yarnpkg.com"], methods: ["GET"], read_only: [] } }],
 	]);
 	expect(told).toEqual(["Approved by @approver and done: let the task reach registry.yarnpkg.com (HTTPS with any method, plain HTTP with its allowed methods), use GET over plain HTTP with every host it may reach."]);
+});
+
+test("tells the agent the npm endpoint when a widening adds it, since the sandbox's environment was set at its start", async () => {
+	await approved({ ...widen, action: { kind: "network_widen", hosts: [], methods: [], readOnly: ["github.com", "registry.npmjs.org"] } });
+	await approved({ ...widen, decision: "Let the task read github.com.", action: { kind: "network_widen", hosts: [], methods: [], readOnly: ["github.com"] } });
+	await executor().poll();
+	expect(told).toEqual([
+		"Approved by @approver and done: let the task read github.com, registry.npmjs.org through the gateway's read-only endpoints (GET and HEAD only). The npm registry's read-only endpoint is http://gateway:4873/. Your sandbox's environment was set when it started, so unless your task's profile listed the registry then, bun and npm don't use the endpoint: for the rest of this session pass `--registry http://gateway:4873/` to bun install, or set BUN_CONFIG_REGISTRY=http://gateway:4873/ (npm_config_registry for npm).",
+		"Approved by @approver and done: let the task read github.com through the gateway's read-only endpoints (GET and HEAD only).",
+	]);
 });
 
 test("acts on nothing GitHub doesn't bear out: forged, re-attributed or retracted approvals, or a changed action", async () => {
