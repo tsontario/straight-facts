@@ -1,4 +1,4 @@
-import { HostToolError, type HostTool } from "../launcher/rpc";
+import { HostToolError, type HostTool } from "../launcher/host-tool";
 import { requestApproval, type RequestContext } from "./channel";
 import { RequestError, parseRequest } from "./requests";
 

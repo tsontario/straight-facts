@@ -20,7 +20,9 @@ import type { ModelProxy } from "../model-proxy/proxy";
 import { startTaskNetwork, type TaskNetwork } from "../sandbox/network";
 import { dockerClientEnv, startSandbox, validateTask } from "../sandbox/sandbox";
 import type { TaskKind } from "../tasks/taxonomy";
-import { OmpRpc, RpcError, type PromptOutcome } from "./rpc";
+import { omp } from "./runtimes/omp/omp";
+import type { OmpRpc } from "./runtimes/omp/rpc";
+import { RuntimeError, type AgentSession, type PromptOutcome } from "./runtimes/runtime";
 import { assessImages, type ImageAssessment, type ScanSummary } from "./rescan";
 
 /**
@@ -35,18 +37,21 @@ import { assessImages, type ImageAssessment, type ScanSummary } from "./rescan";
  *    registers a fresh task token with the model proxy, and starts the task's gateway;
  * 4. fills the task's empty workspace with its branch at the base commit, from a sandbox
  *    fed a bundle of the base, since the control plane never runs git in a workspace
- *    (§5); then starts the session's sandbox, where omp runs in RPC mode (§1, §2);
- * 5. once omp is up, checks the halt once more, so a halt raised while the sandbox was
- *    starting, which its kill may have missed, still stops it; then gives the agent its
- *    host tools: `submit_work` and `update_from_main` (§5, decision 0003 §3), and
+ *    (§5); then starts the session's sandbox, which runs the task's agent runtime, omp in
+ *    RPC mode (§1, §2, decision 0006 §1);
+ * 5. once the agent is up, checks the halt once more, so a halt raised while the sandbox
+ *    was starting, which its kill may have missed, still stops it; then gives the agent
+ *    its host tools: `submit_work` and `update_from_main` (§5, decision 0003 §3), and
  *    `request_approval`;
  * 6. records `sandbox.started` and `sandbox.stopped`, with the wall time sandbox spend is
  *    computed from (L-0027 §6), and kills the task at its deadline, retrying until it is
  *    gone.
  *
- * The task token goes to the gateway only; the sandbox never sees it. A flagged or stale
- * image is recorded as a pending interruption, once per digest and condition (L-0032),
- * for the approval channel to deliver.
+ * The launcher is the only module that uses an agent runtime (`runtimes/`); what it does
+ * with a session is the same whichever runtime runs it. The task token goes to the
+ * gateway only; the sandbox never sees it. A flagged or stale image is recorded as a
+ * pending interruption, once per digest and condition (L-0032), for the approval channel
+ * to deliver.
  */
 
 export interface ControlPlane {
@@ -87,12 +92,12 @@ export interface TaskSpec {
 	readonly deadline: Date;
 }
 
-/** Why a session ended: omp exited, it was stopped, its deadline came, or a halt covered it. */
+/** Why a session ended: the agent exited, it was stopped, its deadline came, or a halt covered it. */
 export type StopReason = "exited" | "stopped" | "deadline" | "halted";
 
-export interface Session {
-	/** omp's RPC channel, for commands beyond prompting. */
-	readonly rpc: OmpRpc;
+export interface Session<S extends AgentSession = AgentSession> {
+	/** The agent's session as its runtime drives it, for commands beyond prompting; omp's RPC channel. */
+	readonly rpc: S;
 	/**
 	 * Prompts the agent once its session is idle. What the approvals channel tells the agent
 	 * reaches it as a follow-up, which starts a turn of its own if the agent was idle.
@@ -139,7 +144,7 @@ const SHA = /^[0-9a-f]{40}$/;
 const APPROVAL_POLL_MS = 15_000;
 const NANO_PER_USD = 1_000_000_000;
 
-export async function launchTask(plane: ControlPlane, spec: TaskSpec): Promise<Session> {
+export async function launchTask(plane: ControlPlane, spec: TaskSpec): Promise<Session<OmpRpc>> {
 	validateTask(spec);
 	if (!MODEL.test(spec.model)) throw new LaunchError(`not a model id: ${JSON.stringify(spec.model)}`);
 	if (spec.deadline.getTime() <= Date.now()) throw new LaunchError("the task's deadline has passed");
@@ -147,6 +152,8 @@ export async function launchTask(plane: ControlPlane, spec: TaskSpec): Promise<S
 	if (!SHA.test(spec.base)) throw new LaunchError(`not a commit: ${JSON.stringify(spec.base)}`);
 	if (!isEmptyDirectory(spec.workspace)) throw new LaunchError("the task's workspace must be an empty directory");
 	const target = { lane: spec.laneId, repo: spec.repo };
+	// omp is the only agent runtime until a task names one (decision 0006, build step 3).
+	const runtime = omp;
 	const record = (type: string, payload: JsonValue): void => {
 		plane.log.append({ type, actor: "control-plane", task: spec.taskId, lane: spec.laneId, payload });
 	};
@@ -195,7 +202,7 @@ export async function launchTask(plane: ControlPlane, spec: TaskSpec): Promise<S
 			repo: spec.repo,
 			network: network.name,
 			workspace: spec.workspace,
-			command: ["sf-session", "--model", `anthropic/${spec.model}`],
+			command: runtime.command(spec.model),
 		});
 	} catch (error) {
 		plane.proxy.unregisterTask(token);
@@ -228,10 +235,10 @@ export async function launchTask(plane: ControlPlane, spec: TaskSpec): Promise<S
 		return why;
 	});
 	const stderr = tail(sandbox.stderr, STDERR_TAIL_CHARS);
-	const rpc = new OmpRpc(sandbox.stdin, sandbox.stdout);
+	const rpc = runtime.start(sandbox);
 	/**
-	 * Closes omp's stdin, which ends the session, and kills the sandbox if it hasn't exited
-	 * within a grace period. A sandbox that exits by itself meanwhile keeps its own reason.
+	 * Ends the session, which for omp closes its stdin, and kills the sandbox if it hasn't
+	 * exited within a grace period. A sandbox that exits by itself meanwhile keeps its own reason.
 	 */
 	const shutdown = async (why: StopReason): Promise<StopReason> => {
 		await Promise.race([rpc.close().then(() => sandbox.exited), Bun.sleep(STOP_GRACE_MS)]);
@@ -245,12 +252,12 @@ export async function launchTask(plane: ControlPlane, spec: TaskSpec): Promise<S
 
 	try {
 		record("sandbox.started", { model: spec.model, sandbox: plane.images.sandbox, gateway: plane.images.gateway, deadline: spec.deadline.toISOString() });
-		await withTimeout(rpc.ready(), READY_TIMEOUT_MS, "omp did not start in time");
+		await withTimeout(rpc.ready(), READY_TIMEOUT_MS, `${runtime.name} did not start in time`);
 	} catch (error) {
-		// omp ending its output means it exited on its own, which is why the session ended.
-		// Otherwise the launcher gave up on it, and stops it.
-		await (error instanceof RpcError ? shutdown("stopped") : stop("stopped"));
-		throw new LaunchError(`omp did not start: ${error instanceof Error ? error.message : String(error)}\n${stderr()}`);
+		// The session failing by itself, its output ending, means the agent exited on its own,
+		// which is why the session ended. Otherwise the launcher gave up on it, and stops it.
+		await (error instanceof RuntimeError ? shutdown("stopped") : stop("stopped"));
+		throw new LaunchError(`${runtime.name} did not start: ${error instanceof Error ? error.message : String(error)}\n${stderr()}`);
 	}
 	if (new HaltState(plane.log, plane.approvers).refresh().covers(target)) {
 		await stop("halted");
@@ -267,7 +274,7 @@ export async function launchTask(plane: ControlPlane, spec: TaskSpec): Promise<S
 		]);
 	} catch (error) {
 		await stop("stopped");
-		throw new LaunchError(`omp did not take the host tools: ${error instanceof Error ? error.message : String(error)}`);
+		throw new LaunchError(`${runtime.name} did not take the host tools: ${error instanceof Error ? error.message : String(error)}`);
 	}
 	// Approved reserved actions are carried out here, where the task's budget and gateway are.
 	const executor = new ApprovalExecutor({

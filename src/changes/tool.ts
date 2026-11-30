@@ -1,6 +1,6 @@
 import { dockerClientEnv } from "../sandbox/sandbox";
 import { isRecord } from "../util/guards";
-import { HostToolError, type HostTool } from "../launcher/rpc";
+import { HostToolError, type HostTool } from "../launcher/host-tool";
 import { readCapped } from "./stream";
 import { submitWork, taskBranch, type ExportResult, type HandBackResult, type SubmitContext } from "./submit";
 import { updateFromMain, type DeliveryResult, type UpdateContext } from "./update";
