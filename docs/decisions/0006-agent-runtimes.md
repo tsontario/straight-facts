@@ -109,6 +109,11 @@ The plan token sits in the sandbox, so the agent can read it, from Claude Code's
 | 4 | L-0024 §3 (a plan token in the sandbox) and §4 (a credential not scoped to the task, which doesn't expire with it). L-0025 §2 (a secret the agent can read). L-0027 (plan-mode dollars recorded, not billed and not counted against dollar budgets; tokens enforced, reserved without a token count). Decision 0002 §2: the gateway's model route passes a plan task's `Authorization` header on. Decision 0002 §3: the model proxy forwards a plan task's own credential, and makes no call of its own for it. Decision 0002's step-1 test that no secret appears in the environment: plan mode passes the token only through the temporary filesystem. `.betterleaks.toml` gains the plan-token rule. The gateway and model proxy changes are protected core |
 | 5 | None beyond decision 0001 |
 
+Steps 3 and 4 also need Constitution amendments, which take effect only seven days after they are proposed, once every approver has approved them (Art. IX §5, [L-0034](../../laws/L-0034-amendment-procedure.md) §4):
+
+- **Step 3:** Art. V §1, which names omp as the factory's agent harness. Proposed as A-0006.
+- **Step 4:** Art. VII §1, since the plan token is not scoped to the task and doesn't expire with it, and Art. VII §3, since the agent can read it. Plan mode is not built unless an amendment of Art. VII is approved.
+
 ## Alternatives
 
 | Option | Why not |
