@@ -69,14 +69,18 @@ Every model call, in either mode, goes from the sandbox to the gateway's model r
 | | API key (default) | Plan |
 |---|---|---|
 | Runtimes | omp, Claude Code | Claude Code only |
-| Credential | The operator's API key, held by the model proxy on the host and added to each call (decision 0002 §3) | A token from `claude setup-token` [AUTH], made for the factory alone. It is held in the keychain item `straight-facts/claude-plan`, under decision 0002's access rules. Claude Code sends it with each call; the model proxy forwards it unchanged with the OAuth capability, and adds no key [GW] |
+| Credential | The operator's API key, held by the model proxy on the host and added to each call (decision 0002 §3) | A token from `claude setup-token` [AUTH], made for the factory alone. It is held in the keychain item `straight-facts/claude-plan`, under decision 0002's access rules. Claude Code sends it with each call. The gateway's model route passes it on for a plan task only, and the model proxy forwards it with the OAuth capability [GW]. Neither adds the operator's key, or uses it for anything of a plan task's |
 | Claude Code's settings | A placeholder key; `ANTHROPIC_BASE_URL` set to the gateway's model route | `CLAUDE_CODE_OAUTH_TOKEN`; `ANTHROPIC_BASE_URL` set to the gateway's model route |
 | Checks | The model proxy's, as now: models and beta headers in the price policy, no server-side tools, no outside fetches | The same |
-| Budgets (L-0027) | The model proxy's, in dollars and tokens | The model proxy's, in tokens, from Anthropic's responses. Dollars are recorded at list price but not billed; the plan's own limits also apply |
+| Budgets (L-0027) | The model proxy's, in dollars and tokens | The model proxy's, in tokens. Each call reserves its `max_tokens` plus the request's length in bytes, a bound on its input tokens, without a token count. It settles from Anthropic's response. Dollars are recorded at list price; they are not billed, and don't count against the lane or factory dollar budgets, which cap API money. The plan's own limits also apply |
 | Billing | The API. Max's $100 monthly credit is spent first, for a key from the Console organization linked to the plan [SUP-CRED] | The operator's plan |
 
 - **The token reaches the sandbox only through its temporary filesystem.** It is never a container environment setting, so `docker inspect` and Docker's stored configuration never hold it. The runtime's start script reads it into Claude Code's environment and removes the file.
-- **The model proxy never stores or logs the plan token.** It forwards a plan task's own credential on each call, as Anthropic's gateway documentation describes, and accepts that credential only from a task registered for plan mode. An API-key task's `Authorization` header is dropped, as now.
+- **The gateway and the model proxy change for plan mode, and only for plan tasks.**
+  - Today the gateway's model route drops whatever credential the sandbox sends (decision 0002 §2). For a task its configuration marks as plan mode, it passes the sandbox's `Authorization` header on to the model proxy.
+  - The model proxy accepts that header only from a task registered for plan mode, and forwards it on each call, as Anthropic's gateway documentation describes. It never stores or logs it.
+  - For a plan task the proxy makes no call of its own: it skips the token count it makes with the operator's key before each call, and reserves from the bound above instead.
+  - The proxy rewrites each request: it adds `inference_geo` and `service_tier`, and calls `/v1/messages` without Claude Code's `?beta=true`. Step 4 tests whether plan requests accept that, and plan requests skip whichever of those changes they don't.
 - **Claude Code's models are pinned** to models in the price policy, the background model included (`ANTHROPIC_MODEL`, `ANTHROPIC_DEFAULT_HAIKU_MODEL`) [ENV]. Its beta headers are added to the price policy's list once the pinned version is seen to send them.
 - **Claude Code's other traffic is off** [ENV][NET]: `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`, `DISABLE_TELEMETRY=1`, `DISABLE_ERROR_REPORTING=1` and `DISABLE_UPDATES=1`. The task's network profile is unchanged: the model route is its only path to Anthropic.
 
@@ -92,17 +96,17 @@ The plan token sits in the sandbox, so the agent can read it, from Claude Code's
 
 - **Claude Code is never in the published sandbox image.** It is proprietary: "© Anthropic PBC. All rights reserved" [LIC].
 - **A derived image** adds the pinned npm package, at an exact version with its integrity hash [SETUP], on top of the pinned sandbox image. `DISABLE_UPDATES=1` keeps it at that version.
-  - It is built on the operator's Mac, and in CI for the runtime's tests.
-  - Trivy scans it as it scans every image, and it is pinned by its digest.
-  - It is never pushed to a registry.
+  - It is never pushed to a registry, so the scheduled rescan, which pulls images by digest, can't reach it.
+  - Each machine builds its own: the operator's Mac for runs, and CI for the runtime's tests. Each records its digest locally and runs that digest.
+  - The launcher scans the derived image with the pinned Trivy before each launch, as the rescan gate would. It refuses the image on the same findings the gate refuses: a critical vulnerability, or no scan.
 
 ## What each step needs
 
 | Step | Amendments and protected-core changes |
 |---|---|
 | 1, 2 | None |
-| 3 | L-0013 generalized from omp to agent runtimes: each pinned, used only through its public surfaces, never modified. L-0028's license allowlist gains Claude Code, for this runtime only. `supply-chain.yml`'s image rule and decision 0002 §6 allow a derived image that is never published: built from a pinned base plus pinned, hashed packages, scanned and pinned by digest, and known to the rescan gate. The price policy gains Claude Code's beta headers |
-| 4 | L-0024 §3 (a plan token in the sandbox) and §4 (a credential not scoped to the task, which doesn't expire with it). L-0025 §2 (a secret the agent can read). L-0027 (plan-mode dollars recorded, not billed; tokens enforced). Decision 0002 §3 (the model proxy forwards a plan task's own credential). Decision 0002's step-1 test that no secret appears in the environment: plan mode passes the token only through the temporary filesystem. `.betterleaks.toml` gains the plan-token rule |
+| 3 | L-0013 generalized from omp to agent runtimes: each pinned, used only through its public surfaces, never modified. L-0028's license allowlist gains Claude Code, for this runtime only. `supply-chain.yml`'s image rule and decision 0002 §6 allow a derived image that is never published: built from a pinned base plus pinned, hashed packages, pinned by a digest each machine records, and scanned by the launcher before each launch. The price policy gains Claude Code's beta headers |
+| 4 | L-0024 §3 (a plan token in the sandbox) and §4 (a credential not scoped to the task, which doesn't expire with it). L-0025 §2 (a secret the agent can read). L-0027 (plan-mode dollars recorded, not billed and not counted against dollar budgets; tokens enforced, reserved without a token count). Decision 0002 §2: the gateway's model route passes a plan task's `Authorization` header on. Decision 0002 §3: the model proxy forwards a plan task's own credential, and makes no call of its own for it. Decision 0002's step-1 test that no secret appears in the environment: plan mode passes the token only through the temporary filesystem. `.betterleaks.toml` gains the plan-token rule. The gateway and model proxy changes are protected core |
 | 5 | None beyond decision 0001 |
 
 ## Alternatives
