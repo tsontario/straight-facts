@@ -76,11 +76,19 @@ function real(path: string): string {
 
 /**
  * Whether a specifier in `file` names a module in the runtimes directory, or the directory.
- * A relative one is resolved from the file; any other from the repository's root, so an
- * absolute path counts. Symbolic links are resolved, as Bun resolves them.
+ * A relative one is resolved from the file. Any other is resolved as Bun resolves it, through
+ * `node_modules` and any alias or linked dependency; failing that, from the repository's root,
+ * so an absolute path counts. Symbolic links are resolved, as Bun resolves them.
  */
 function reachesRuntimes(file: string, specifier: string): boolean {
-	return within(RUNTIMES, real(resolve(specifier.startsWith(".") ? dirname(file) : ROOT, specifier)));
+	if (specifier.startsWith(".")) return within(RUNTIMES, real(resolve(dirname(file), specifier)));
+	let resolved: string | undefined;
+	try {
+		resolved = Bun.resolveSync(specifier, dirname(file));
+	} catch {
+		// Not a module Bun finds, such as a runtime module that doesn't exist yet.
+	}
+	return within(RUNTIMES, real(resolved !== undefined && isAbsolute(resolved) ? resolved : resolve(ROOT, specifier)));
 }
 
 /** Each import of a runtime module by a file that may not import one, as `file: specifier`. */
@@ -123,7 +131,13 @@ test("no path alias can route an import around the check", () => {
 	expect(tsconfig.compilerOptions).not.toHaveProperty("baseUrl");
 	// An inherited configuration could bring aliases of its own.
 	expect(tsconfig).not.toHaveProperty("extends");
-	expect(JSON.parse(readFileSync(at("package.json"), "utf8"))).not.toHaveProperty("imports");
+	const manifest = JSON.parse(readFileSync(at("package.json"), "utf8")) as Readonly<Record<string, unknown>>;
+	expect(manifest).not.toHaveProperty("imports");
+	// A workspace or a local dependency is linked into node_modules, where a bare specifier finds it.
+	expect(manifest).not.toHaveProperty("workspaces");
+	const dependencies = ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"].flatMap(field => Object.entries((manifest[field] ?? {}) as Readonly<Record<string, string>>));
+	expect(dependencies.length).toBeGreaterThan(0);
+	expect(dependencies.filter(([, version]) => /^(?:link:|file:|workspace:|portal:|[./~])/.test(version))).toEqual([]);
 });
 
 test("follows symbolic links into the runtimes directory, from specifiers and in the walk", () => {
@@ -134,9 +148,19 @@ test("follows symbolic links into the runtimes directory, from specifiers and in
 	symlinkSync(join(ROOT, "src", "changes"), join(dir, "elsewhere"));
 	symlinkSync(join(dir, "nothing"), join(dir, "dangling"));
 	mkdirSync(join(dir, "deeper"));
+	// A linked dependency, as `link:`, `file:` or a workspace would make it.
+	mkdirSync(join(dir, "node_modules"));
+	symlinkSync(RUNTIMES, join(dir, "node_modules", "linked-dependency"));
 	const file = join(dir, "deeper", "x.ts");
 	writeFileSync(file, "");
-	for (const source of ['import { omp } from "../linked-dir/omp";', 'import "../linked-dir";', 'import type { Declared } from "../linked-dir/declared";', 'import { OmpRpc } from "../linked-file";', 'import { OmpRpc } from "../linked-file.ts";']) {
+	for (const source of [
+		'import { omp } from "../linked-dir/omp";',
+		'import "../linked-dir";',
+		'import type { Declared } from "../linked-dir/declared";',
+		'import { OmpRpc } from "../linked-file";',
+		'import { OmpRpc } from "../linked-file.ts";',
+		'import { omp } from "linked-dependency/omp/omp";',
+	]) {
 		expect({ source, found: violations([file], () => source).length }).toEqual({ source, found: 1 });
 	}
 	expect(violations([file], () => 'import { submitWorkTool } from "../elsewhere/tool";\nimport "../dangling/x";')).toEqual([]);
@@ -144,6 +168,16 @@ test("follows symbolic links into the runtimes directory, from specifiers and in
 	expect(files).toEqual([file]);
 	expect(links.sort()).toEqual(["dangling", "elsewhere", "linked-dir", "linked-file.ts"].map(name => join(dir, name)));
 	expect(linkViolations(links)).toEqual(["linked-dir -> src/launcher/runtimes/omp", "linked-file.ts -> src/launcher/runtimes/omp/rpc.ts"].map(found => `${relative(ROOT, dir)}/${found}`));
+});
+
+test("reads a built-in module the same from any working directory", () => {
+	const cwd = process.cwd();
+	try {
+		process.chdir(join(RUNTIMES, "omp"));
+		expect(violations([at("src/changes/x.ts")], () => 'import { join } from "node:path";\nimport { test } from "bun:test";\nimport { readFileSync } from "fs";')).toEqual([]);
+	} finally {
+		process.chdir(cwd);
+	}
 });
 
 test("compares paths case-insensitively, as macOS's filesystem resolves them", () => {

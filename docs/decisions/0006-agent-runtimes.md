@@ -25,7 +25,7 @@ The approver set two conditions:
 
 ### 1. One runtime interface
 
-- **`AgentRuntime`,** in `src/launcher/runtimes/`, says three things: what the sandbox runs (command and environment); how a session is driven (start, prompt, follow up, wait for idle, stop); and how the control plane's tools reach the agent. Each runtime's environment is fixed in its image (§6); per-task values go on its command line.
+- **`AgentRuntime`,** in `src/launcher/runtimes/`, says three things: what the sandbox runs (command and environment); how a session is driven (start, prompt, follow up, wait for idle, stop); and how the control plane's tools reach the agent. Each runtime's environment is fixed in its image (§6); per-task values go on its command line, except the plan token, which reaches it only through its temporary filesystem (§4).
 - **Two implementations:** `omp`, which is today's RPC client unchanged, and `claude-code`.
 - **Everything else stays runtime-neutral:** the sandbox and gateway, the halt, budgets, `submit_work` and its checks, approvals, `update_from_main`, catch-ups, the run command, the orchestrator, and memory and messaging.
 - **What names a runtime, and nothing else:**
