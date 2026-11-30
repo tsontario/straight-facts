@@ -161,13 +161,14 @@ gates = ["secret-scan", "checks", "tests-unchanged"]
 network = "none"
 writes = ["**"]
 
-# Adds or extends tests, and nothing else: it can't change the code under test, so a
-# test is never weakened to pass, and the existing tests must pass unmodified.
+# Adds tests, and nothing else: it can't change the code under test. Existing tests must
+# pass unmodified; changing one makes the task a behavior change (L-0021 §3), to be
+# re-kinded. Only files under src/, which the strict typecheck covers.
 [kinds.tests]
 produces = "code-change"
 gates = ["secret-scan", "checks", "tests-unchanged"]
 network = "none"
-writes = ["**/*.test.ts"]
+writes = ["src/**/*.test.ts"]
 
 [kinds.chore]
 produces = "code-change"
