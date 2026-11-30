@@ -117,12 +117,23 @@ export class OmpRpc {
 	}
 
 	/**
+	 * Resolves once the session is idle: no turn running, nothing in omp's queue, and no
+	 * prompt or follow-up of ours on its way. Rejects if omp has failed.
+	 */
+	async idle(): Promise<void> {
+		while (!this.#failure && this.#busy) await this.#changed.promise;
+		if (this.#failure) throw this.#failure;
+	}
+
+	/**
 	 * Sends a prompt once the session is idle, one at a time, and resolves with its outcome
 	 * once the session has settled: the response only admits a prompt, and omp reports its
 	 * end with `prompt_result`.
 	 */
 	async prompt(message: string): Promise<PromptOutcome> {
-		while (!this.#failure && (this.#running || this.#queued > 0 || this.#sending > 0)) await this.#changed.promise;
+		// Checked here, not through idle(), so that the check and the claim happen in one step:
+		// two prompts waiting at once can't both find the session idle.
+		while (!this.#failure && this.#busy) await this.#changed.promise;
 		if (this.#failure) throw this.#failure;
 		this.#sending += 1;
 		try {
@@ -179,6 +190,11 @@ export class OmpRpc {
 		const response = Promise.withResolvers<RpcFrame>();
 		this.#responses.set(id, response);
 		return response.promise;
+	}
+
+	/** Whether the agent may be working: a turn runs, omp's queue holds messages, or one of ours is on its way. */
+	get #busy(): boolean {
+		return this.#running || this.#queued > 0 || this.#sending > 0;
 	}
 
 	/** Wakes whatever waits on the session's state. */
