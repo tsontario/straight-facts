@@ -1,6 +1,6 @@
 ---
 id: L-0013
-title: omp is used through its public surfaces, pinned
+title: Agent harnesses are used through their public surfaces, pinned
 status: active
 derives_from: ["Art. V §1"]
 enforcement: [advisory]
@@ -8,18 +8,24 @@ enforcement: [advisory]
 
 ## Statement
 
-1. The factory MUST use omp only through its public surfaces: the SDK, RPC mode, extensions, and documented configuration.
-2. The factory MUST NOT depend on undocumented omp internals.
-3. The omp version MUST be pinned. An upgrade is a change like any other and passes the same gates.
-4. The factory MUST NOT fork, vendor, or patch omp. A change the factory needs in omp MUST be proposed upstream. Proposing it is outside communication ([L-0006](L-0006-reserved-actions.md)).
+1. The factory MUST run its agents only on the agent harnesses Art. V §1 names: omp, the default, and Claude Code.
+2. The factory MUST use each harness only through its public surfaces:
+   - omp: the SDK, RPC mode, extensions, and documented configuration;
+   - Claude Code: its documented command-line flags, settings, and environment variables, its documented `stream-json` input and output, and MCP.
+3. The factory MUST NOT depend on a harness's undocumented internals.
+4. Each harness's version MUST be pinned. An upgrade is a change like any other and passes the same gates.
+5. The factory MUST NOT fork, vendor, or patch a harness. A change the factory needs in a harness MUST be proposed upstream: to the omp project, or, for Claude Code, as feedback to its publisher, Anthropic. Proposing it is outside communication ([L-0006](L-0006-reserved-actions.md)).
 
 ## Rationale
 
-omp changes quickly. Each private patch or dependency on internals is a rebase or a breakage waiting to happen. Using only the public surfaces keeps upgrades cheap, and pinning keeps them deliberate. Sending fixes upstream means the factory benefits from omp improving instead of drifting away from it.
+Harnesses change quickly. Each private patch or dependency on internals is a rebase or a breakage waiting to happen. Using only the public surfaces keeps upgrades cheap, and pinning keeps them deliberate. Sending fixes upstream means the factory benefits from each harness improving instead of drifting away from it. Claude Code is proprietary ("© Anthropic PBC. All rights reserved"), so the only changes it can get are the ones its publisher makes.
+
+Naming the harnesses keeps the set closed. Adding a third harness is a change to the Constitution, not a policy choice.
 
 ## Enforcement
 
 - **In force:** none (advisory).
+  - `images/images.toml`, which is protected core, pins omp's version and the SHA-256 of its release binaries, and the sandbox image's build refuses a binary that doesn't match. No check requires a harness to be pinned, or to be used only through its public surfaces.
 - **Planned:**
   - A CI check rejects imports from non-public omp module paths.
-  - The lockfile pins the omp version.
+  - Claude Code's derived image installs its npm package at an exact version with its integrity hash, and `DISABLE_UPDATES=1` keeps it there ([decision 0006](../docs/decisions/0006-agent-runtimes.md) §6, step 3).
