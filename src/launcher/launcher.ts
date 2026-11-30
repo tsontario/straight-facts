@@ -5,11 +5,12 @@ import { join } from "node:path";
 import { ApprovalExecutor } from "../approvals/executor";
 import type { IssueApi } from "../approvals/issues";
 import { requestApprovalTool } from "../approvals/tool";
+import { catchUp, type CatchUpOutcome } from "../changes/catch-up";
 import type { ControlClone } from "../changes/clone";
 import type { Publisher } from "../changes/publish";
 import type { Scanner } from "../changes/scan";
 import { taskBranch } from "../changes/submit";
-import { submitWorkTool, taskQueue, updateFromMainTool } from "../changes/tool";
+import { handBackToSandbox, submitWorkTool, taskQueue, updateFromMainTool } from "../changes/tool";
 import type { JsonValue } from "../event-log/canonical-json";
 import type { EventLog } from "../event-log/event-log";
 import { scopeCovers } from "../gateway/halt";
@@ -39,7 +40,8 @@ import { assessImages, type ImageAssessment, type ScanSummary } from "./rescan";
  * 5. once omp is up, checks the halt once more, so a halt raised while the sandbox was
  *    starting, which its kill may have missed, still stops it; then gives the agent its
  *    host tools: `submit_work` and `update_from_main` (§5, decision 0003 §3), and
- *    `request_approval`;
+ *    `request_approval`; and offers a clean catch-up of its branch with `main`, in the
+ *    same queue as its submissions (decision 0003 §4);
  * 6. records `sandbox.started` and `sandbox.stopped`, with the wall time sandbox spend is
  *    computed from (L-0027 §6), and kills the task at its deadline, retrying until it is
  *    gone.
@@ -102,6 +104,13 @@ export interface Session {
 	stop(): Promise<StopReason>;
 	/** Carries out what approvers have approved for this task since the last check; it also runs on a timer. */
 	checkApprovals(): Promise<void>;
+	/**
+	 * Tries a clean catch-up of the task's branch with `main` (decision 0003 §4), in the
+	 * task's queue with its submissions and deliveries, and hands the merge back to the
+	 * sandbox while the session runs. Nothing calls it automatically yet: noticing that
+	 * `main` has moved belongs to the orchestrator (decision 0003 §4, build step 4).
+	 */
+	catchUp(): Promise<CatchUpOutcome>;
 	/** Settles once the sandbox has exited and the task is cleaned up, with why it ended. */
 	readonly ended: Promise<StopReason>;
 }
@@ -257,7 +266,7 @@ export async function launchTask(plane: ControlPlane, spec: TaskSpec): Promise<S
 		throw refuse("halted", {}, haltMessage);
 	}
 	const task = { taskId: spec.taskId, laneId: spec.laneId, repo: spec.repo, base: spec.base, kind: spec.kind };
-	// A task's submissions and deliveries of main run one at a time.
+	// A task's submissions, deliveries of main and catch-ups run one at a time.
 	const queue = taskQueue();
 	try {
 		await rpc.setHostTools([
@@ -283,7 +292,25 @@ export async function launchTask(plane: ControlPlane, spec: TaskSpec): Promise<S
 	});
 	// A failed poll, say GitHub being unreachable, is retried at the next one.
 	if (!exited) approvalPolls = setInterval(() => void executor.poll().catch(() => {}), APPROVAL_POLL_MS);
-	return { rpc, prompt: message => rpc.prompt(message), stop: () => stop("stopped"), checkApprovals: () => executor.poll(), ended };
+	return {
+		rpc,
+		prompt: message => rpc.prompt(message),
+		stop: () => stop("stopped"),
+		checkApprovals: () => executor.poll(),
+		// Whether the session still runs is asked when the catch-up's turn in the queue comes.
+		catchUp: () =>
+			queue(() =>
+				catchUp({
+					log: plane.log,
+					approvers: plane.approvers,
+					task,
+					clone,
+					publisher: plane.publisher,
+					...(exited ? {} : { handBack: (file: string, ref: string, head: string) => handBackToSandbox(spec.taskId, file, ref, head) }),
+				}),
+			),
+		ended,
+	};
 }
 
 /**
