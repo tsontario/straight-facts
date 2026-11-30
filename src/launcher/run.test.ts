@@ -1,5 +1,5 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { syncChannel } from "../approvals/channel";
@@ -23,6 +23,7 @@ import {
 	TaskFileError,
 	TaskRefused,
 	checkTask,
+	lockTaskRun,
 	parseTaskFile,
 	runTask,
 	summary,
@@ -267,6 +268,35 @@ describe("checking a task before anything runs", () => {
 		expect(payloads(log, "task.run_ended", "t-fresh")).toEqual([{ reason: "failed", pull_request: null, follow_ups: 0 }]);
 	});
 
+	test("refuses, recording only the refusal, a task whose id another run recorded after the task was checked", async () => {
+		const checked = await checkTask(plane, parseTaskFile(taskToml()), checks);
+		log.append({ type: "task.recorded", actor: "@approver", task: "t-docs-0001", lane: "lane-0002", payload: {} });
+		const seen = [...log.read()].length;
+		const refused = await runTask(plane, checked, runs).catch((error: unknown) => error);
+		expect((refused as TaskRefused).code).toBe("reused_id");
+		expect([...log.read()].slice(seen).map(event => [event.type, event.payload])).toEqual([["task.refused", { code: "reused_id" }]]);
+		expect(launches).toBe(0);
+	});
+
+	test("lets one run of a task hold its lock at a time, and frees it on release", () => {
+		const locks = join(dir, "runs");
+		const release = lockTaskRun(locks, "t-docs-0001");
+		const held = (() => {
+			try {
+				lockTaskRun(locks, "t-docs-0001");
+			} catch (caught) {
+				return caught;
+			}
+		})();
+		expect(held).toBeInstanceOf(RunError);
+		expect((held as RunError).message).toBe(`another run of task t-docs-0001 holds ${join(locks, "t-docs-0001.lock")}; if no run of it is going, remove that file`);
+		// Another task's run isn't held up.
+		lockTaskRun(locks, "t-other")();
+		release();
+		lockTaskRun(locks, "t-docs-0001")();
+		expect(readdirSync(locks)).toEqual([]);
+	});
+
 	test("records nothing for an operator who is not on the roster", async () => {
 		for (const by of ["@someone-else", "control-plane"]) {
 			const error = await checkTask(plane, parseTaskFile(taskToml()), { ...checks, by }).catch((caught: unknown) => caught);
@@ -347,7 +377,7 @@ describe.skipIf(!dockerAvailable)("a task run by hand through the containment", 
 	let remote: string;
 	let main: string;
 	/** What the scripted model does next; each test sets it. */
-	let script: (turn: Turn) => Block = () => ({ type: "text", text: "Nothing to do." });
+	let script: (turn: Turn) => Block | Promise<Block> = () => ({ type: "text", text: "Nothing to do." });
 	/** Every text the scripted model was given as the newest message, in order. */
 	const told: string[] = [];
 	const issues = new FakeIssues();
@@ -377,7 +407,7 @@ describe.skipIf(!dockerAvailable)("a task run by hand through the containment", 
 					turn = { text: blocks.map(block => (typeof block.text === "string" ? block.text : "")).join("\n") };
 					told.push(turn.text);
 				}
-				const block = script(turn);
+				const block = await script(turn);
 				if (block.type === "tool_use") called.set(`toolu_${id}`, block.name);
 				return messageStream(requested, id, block);
 			},
@@ -444,8 +474,19 @@ describe.skipIf(!dockerAvailable)("a task run by hand through the containment", 
 	const recorded = (type: string, taskId: string): unknown[] => (log ? payloads(log, type, taskId) : []);
 	const containers = (taskId: string): string => Bun.spawnSync(["docker", "ps", "-aq", "--filter", `label=straight-facts.task=${taskId}`]).stdout.toString().trim();
 	/** Checks and runs a docs task, by default with a budget that covers the most a call could cost, which the model proxy reserves before each call. */
-	const run = async (taskId: string, budget = { money_usd: 1000, tokens: 1_000_000_000 }, signal?: AbortSignal): Promise<RunResult> =>
-		runTask(plane, await checkTask(plane, parseTaskFile(taskToml({ id: taskId }, budget)), checks), signal ? { ...runs, signal } : runs);
+	const run = async (taskId: string, budget = { money_usd: 1000, tokens: 1_000_000_000 }, extra: Omit<RunOptions, "workspaces"> = {}): Promise<RunResult> =>
+		runTask(plane, await checkTask(plane, parseTaskFile(taskToml({ id: taskId }, budget)), checks), { ...runs, ...extra });
+	/** One pass of the approvals channel, as `bun src/approvals/cli.ts watch` makes. */
+	const sync = (): Promise<void> =>
+		syncChannel({
+			log: plane.log,
+			approvers: plane.approvers,
+			issues,
+			halt: { log: plane.log, approvers: plane.approvers, haltDir: plane.haltDir },
+			onError: (_, error) => {
+				throw error;
+			},
+		});
 
 	test("records the task, gives the agent its prompt, and ends once the agent has committed and submitted", async () => {
 		const taskId = `hand-submit-${process.pid}`;
@@ -481,12 +522,15 @@ describe.skipIf(!dockerAvailable)("a task run by hand through the containment", 
 
 	test("sends one follow-up when the agent's turn ends without a submission, then ends the run as not submitted", async () => {
 		const taskId = `hand-silent-${process.pid}`;
-		script = () => ({ type: "text", text: "I would rather not." });
+		script = turn => {
+			// A submission someone other than the control plane claims for the task, once it is recorded, counts for nothing.
+			if (turn.text?.includes("## Acceptance criteria")) {
+				plane.log.append({ type: "change.submitted", actor: "@someone", task: taskId, lane: "lane-0002", payload: { pull_request: "https://example.invalid/forged" } });
+			}
+			return { type: "text", text: "I would rather not." };
+		};
 		const before = told.length;
-		const checked = await checkTask(plane, parseTaskFile(taskToml({ id: taskId }, { money_usd: 1000, tokens: 1_000_000_000 })), checks);
-		// A submission someone other than the control plane claims for the task counts for nothing.
-		plane.log.append({ type: "change.submitted", actor: "@someone", task: taskId, lane: "lane-0002", payload: { pull_request: "https://example.invalid/forged" } });
-		const result = await runTask(plane, checked, runs);
+		const result = await run(taskId);
 		expect(result.reason).toBe("no_submission");
 		expect(result.followUps).toBe(1);
 		expect(result.pullRequest).toBeUndefined();
@@ -507,7 +551,8 @@ describe.skipIf(!dockerAvailable)("a task run by hand through the containment", 
 		};
 		const before = told.length;
 		let settled = false;
-		const running = run(taskId).finally(() => (settled = true));
+		const said: string[] = [];
+		const running = run(taskId, undefined, { say: line => said.push(line) }).finally(() => (settled = true));
 		for (let waited = 0; recorded("approval.requested", taskId).length === 0; waited += 100) {
 			if (waited > 120_000) throw new Error("the agent never asked");
 			await Bun.sleep(100);
@@ -519,17 +564,12 @@ describe.skipIf(!dockerAvailable)("a task run by hand through the containment", 
 		expect(told.slice(before).some(text => text.includes(FOLLOW_UP))).toBe(false);
 
 		const [asked] = recorded("approval.requested", taskId);
+		const issue = isRecord(asked) ? Number(asked.issue) : 0;
+		// Said once, however many polls went by.
+		expect(said).toEqual([`run: waiting on approvals issue #${issue} (is \`bun src/approvals/cli.ts watch\` running?)`]);
 		const until = new Date(Date.now() + 7 * 86_400_000).toISOString().slice(0, 10);
-		issues.add(isRecord(asked) ? Number(asked.issue) : 0, "@approver", `/approve until ${until}`);
-		await syncChannel({
-			log: plane.log,
-			approvers: plane.approvers,
-			issues,
-			halt: { log: plane.log, approvers: plane.approvers, haltDir: plane.haltDir },
-			onError: (_, error) => {
-				throw error;
-			},
-		});
+		issues.add(issue, "@approver", `/approve until ${until}`);
+		await sync();
 		const result = await running;
 		expect([result.reason, result.followUps]).toEqual(["submitted", 0]);
 		expect(raises).toEqual([{ task: taskId, add: { nanoUsd: 1_000_000_000, tokens: 1000 } }]);
@@ -545,11 +585,35 @@ describe.skipIf(!dockerAvailable)("a task run by hand through the containment", 
 			if (turn.text?.includes("## Acceptance criteria")) controller.abort();
 			return { type: "tool_use", name: "bash", input: { command: "sleep 2" } };
 		};
-		const result = await run(taskId, undefined, controller.signal);
+		const result = await run(taskId, undefined, { signal: controller.signal });
 		expect([result.reason, result.followUps]).toEqual(["interrupted", 0]);
 		expect(summary(result)).toStartWith(`task ${taskId}: interrupted\n`);
 		expect(recorded("task.run_ended", taskId)).toEqual([{ reason: "interrupted", pull_request: null, follow_ups: 0 }]);
 		expect(recorded("sandbox.stopped", taskId)).toEqual([{ reason: "stopped", exit_code: expect.any(Number), wall_ms: expect.any(Number) }]);
+		expect(containers(taskId)).toBe("");
+	}, 300_000);
+
+	test("doesn't end the run while the agent is being told of a decision, after its follow-up is spent", async () => {
+		const taskId = `hand-refused-${process.pid}`;
+		const request = { decision: "Raise the budget?", options: ["Raise it", "Leave it"], recommendation: "Raise it.", evidence: "The task needs it.", action: { kind: "budget_raise", money_usd: 1, tokens: 1000 } };
+		const commit = committer(text => text.includes("was refused by @approver"));
+		script = async turn => {
+			if (turn.text?.includes("## Acceptance criteria")) return { type: "text", text: "Thinking it over." };
+			if (turn.text?.includes(FOLLOW_UP)) return { type: "tool_use", name: "request_approval", input: request };
+			if (turn.result?.tool === "request_approval") {
+				// The approver refuses while the agent's turn is ending: the request is decided, so
+				// nothing is open, and the follow-up is spent. The agent must still hear of it.
+				issues.add(Number(/#(\d+)/.exec(turn.result.text)?.[1]), "@approver", "/refuse");
+				await sync();
+				return { type: "text", text: "Asked." };
+			}
+			return commit(turn);
+		};
+		const before = told.length;
+		const result = await run(taskId);
+		expect([result.reason, result.followUps]).toEqual(["submitted", 1]);
+		expect(told.slice(before).filter(text => text.includes("was refused by @approver"))).toHaveLength(1);
+		expect(recorded("task.run_ended", taskId)).toEqual([{ reason: "submitted", pull_request: expect.any(String), follow_ups: 1 }]);
 		expect(containers(taskId)).toBe("");
 	}, 300_000);
 

@@ -1,7 +1,7 @@
-import { mkdirSync } from "node:fs";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { mkdtemp } from "node:fs/promises";
 import { join } from "node:path";
-import { channelState } from "../approvals/channel";
+import { channelState, type RequestRecord } from "../approvals/channel";
 import { githubIssues } from "../approvals/issues";
 import { ControlClone } from "../changes/clone";
 import { factoryPublisher } from "../changes/publish";
@@ -72,15 +72,18 @@ import { fetchRescanReport } from "./rescan";
  *    repository (`halted`), anything the pinned scanner finds in the file (`secret`,
  *    L-0038), or a base not on `main` (`base_not_on_main`). The command checks before it
  *    starts the model proxy, so a refused task never asks for the keychain's password;
- * 2. `runTask` records `task.recorded` under the operator's roster handle: the person's
- *    words, the criteria and instructions, with the resolved base, model, budget and
- *    deadline;
+ * 2. `runTask` checks the id again, since another run may have recorded it meanwhile, then
+ *    records `task.recorded` under the operator's roster handle: the person's words, the
+ *    criteria and instructions, with the resolved base, model, budget and deadline;
  * 3. launches the task through the launcher, in a fresh workspace, and gives the agent the
  *    task in one prompt;
  * 4. stays with the session until the agent has submitted, its turn has ended without a
  *    submission twice, the second time after one follow-up, or its deadline, a halt or
- *    the sandbox's exit ends it. While an approval request of the task's is open, it
- *    waits: the session carries out an approved action and tells the agent;
+ *    the sandbox's exit ends it. Each time the agent's turn ends, it first lets the
+ *    session act on any approver's decision, and waits for the turn in which the agent
+ *    hears of it. While an approval request of the task's is open, it waits, and says once
+ *    which approvals issue it waits on: the session carries out an approved action and
+ *    tells the agent;
  * 5. stops the session, records `task.run_ended` with its reason and pull request, and
  *    prints the outcome, the pull request, the task's spend and its refusals.
  *
@@ -88,6 +91,10 @@ import { fetchRescanReport } from "./rescan";
  * after, it stops the session, records `task.run_ended` as `interrupted`, prints the
  * summary, and exits 130 or 143. A launch under way finishes first; a second signal exits
  * at once.
+ *
+ * The command holds `runs/<task id>.lock` in the state directory from before the checks
+ * until it exits, so one run of a task goes at a time. A lock left behind by a run that
+ * no longer goes can be removed.
  *
  * Only fixed fields and codes are recorded; nothing the agent wrote reaches the log.
  */
@@ -232,6 +239,8 @@ export interface RunOptions {
 	 * the run ends `interrupted`.
 	 */
 	readonly signal?: AbortSignal;
+	/** Tells the operator what the run waits on, a line at a time; by default, nothing is said. */
+	readonly say?: (line: string) => void;
 }
 
 /** Why a run ended: the agent submitted, it didn't, its deadline, a halt or a failure ended the session, or the operator interrupted it. */
@@ -270,17 +279,12 @@ const ENDED = Symbol("ended");
  */
 export async function checkTask(plane: Pick<ControlPlane, "log" | "approvers" | "scanner" | "clone">, task: TaskFile, options: CheckOptions): Promise<CheckedTask> {
 	if (!plane.approvers.has(options.by)) throw new RunError(`${options.by} is not an approver: a task is recorded under an approver's roster handle`);
-	const refuse = (code: TaskRefusalCode, message: string): TaskRefused => {
-		plane.log.append({ type: "task.refused", actor: "control-plane", task: task.id, lane: task.lane, payload: { code } });
-		return new TaskRefused(code, message);
-	};
+	const refuse = (code: TaskRefusalCode, message: string): TaskRefused => refuseTask(plane.log, task, code, message);
 	if (task.acceptance.length === 0) throw refuse("no_criteria", "a task needs at least one acceptance criterion (L-0019 §1)");
 	const kind = options.taxonomy.kinds.get(task.kind);
 	if (!kind) throw refuse("undeclared_kind", `${task.kind} is not a kind declared in tasks/taxonomy.toml (L-0009 §1)`);
 	if (!options.lanes.get(task.lane)?.open) throw refuse("no_lane", `${task.lane} has no open charter in lanes/ (L-0008 §3)`);
-	if ([...plane.log.read()].some(event => event.task === task.id && event.type !== "task.refused")) {
-		throw refuse("reused_id", `task ${task.id} has been recorded before: a task id is used once (L-0019 §4)`);
-	}
+	refuseIfUsed(plane.log, task);
 	if (!options.models.has(task.model)) throw refuse("unknown_model", `${task.model} is not a model in the price policy`);
 	if (new HaltState(plane.log, plane.approvers).refresh().covers({ lane: task.lane, repo: options.repo })) throw refuse("halted", `a halt covers lane ${task.lane} or ${options.repo}`);
 	if (!(await plane.scanner.text(task.source))) throw refuse("secret", "the scanner found a secret or personal data in the task file (L-0038)");
@@ -301,6 +305,8 @@ export async function runTask(plane: ControlPlane, checked: CheckedTask, options
 	const { task, repo, kind, base } = checked;
 	const target = { lane: task.lane, repo };
 	if (options.signal?.aborted) throw new RunError("interrupted before the task was recorded");
+	// Checked again: another run may have recorded the id since the task was checked.
+	refuseIfUsed(plane.log, task);
 	const deadline = new Date(Date.now() + task.deadlineMinutes * 60_000);
 	plane.log.append({
 		type: "task.recorded",
@@ -340,15 +346,24 @@ export async function runTask(plane: ControlPlane, checked: CheckedTask, options
 	const ended: Promise<typeof ENDED> = launched.ended.then(() => ENDED);
 	const untilEnded = <T>(work: Promise<T>): Promise<Awaited<T> | typeof ENDED> => Promise.race([work, ended]);
 	let followUps = 0;
+	/** Requests the operator has been told the run waits on. */
+	const announced = new Set<string>();
 	const follow = async (): Promise<"submitted" | "no_submission" | undefined> => {
 		if ((await untilEnded(launched.prompt(taskPrompt(task, repo, base)))) === ENDED) return undefined;
 		for (;;) {
 			if ((await untilEnded(launched.rpc.idle())) === ENDED) return undefined;
+			// An approval being carried out, or a refusal, is told to the agent, which starts a
+			// turn: wait for any check in flight, and for that turn, before deciding anything.
+			if ((await untilEnded(launched.checkApprovals().catch(() => {}))) === ENDED) return undefined;
+			if ((await untilEnded(launched.rpc.idle())) === ENDED) return undefined;
 			if (submitted(plane.log, task.id)) return "submitted";
-			if (approvalOpen(plane, task.id)) {
+			const open = openRequests(plane, task.id);
+			if (open.length > 0) {
+				for (const record of open.filter(record => !announced.has(record.request))) {
+					announced.add(record.request);
+					options.say?.(`run: waiting on approvals issue #${record.issue} (is \`bun src/approvals/cli.ts watch\` running?)`);
+				}
 				if ((await untilEnded(Bun.sleep(options.pollMs ?? POLL_MS))) === ENDED) return undefined;
-				// The session checks on its own timer too; checking now acts on a decision sooner.
-				await launched.checkApprovals().catch(() => {});
 				continue;
 			}
 			if (followUps > 0) return "no_submission";
@@ -390,14 +405,27 @@ function preamble(repo: string, branch: string, base: string): string {
 	].join("\n\n");
 }
 
+/** Records a refusal of the task, with its code only, and returns it to throw. */
+function refuseTask(log: EventLog, task: TaskFile, code: TaskRefusalCode, message: string): TaskRefused {
+	log.append({ type: "task.refused", actor: "control-plane", task: task.id, lane: task.lane, payload: { code } });
+	return new TaskRefused(code, message);
+}
+
+/** Refuses a task whose id was used before: any event of the task's but a refusal (L-0019 §4). */
+function refuseIfUsed(log: EventLog, task: TaskFile): void {
+	if ([...log.read()].some(event => event.task === task.id && event.type !== "task.refused")) {
+		throw refuseTask(log, task, "reused_id", `task ${task.id} has been recorded before: a task id is used once (L-0019 §4)`);
+	}
+}
+
 /** Whether the control plane has recorded a submission of the task's. */
 function submitted(log: EventLog, taskId: string): boolean {
 	return [...log.read()].some(event => event.type === "change.submitted" && event.task === taskId && event.actor === "control-plane");
 }
 
-/** Whether an approval request of the task's awaits a decision, or the carrying out of an approval. */
-function approvalOpen(plane: ControlPlane, taskId: string): boolean {
-	return [...channelState(plane.log, plane.approvers).requests.values()].some(
+/** The task's approval requests that await a decision, or the carrying out of an approval. */
+function openRequests(plane: ControlPlane, taskId: string): RequestRecord[] {
+	return [...channelState(plane.log, plane.approvers).requests.values()].filter(
 		record => record.task === taskId && !record.closed && record.outcome === undefined && record.decision?.kind !== "refused",
 	);
 }
@@ -434,6 +462,25 @@ export function summary(result: RunResult): string {
 	].join("\n");
 }
 
+/**
+ * Takes the lock that lets one run of a task go at a time: `<dir>/<task id>.lock`, made
+ * only if it isn't there already. Returns what releases it. Throws `RunError` if the lock
+ * is held.
+ */
+export function lockTaskRun(dir: string, taskId: string): () => void {
+	mkdirSync(dir, { recursive: true, mode: 0o700 });
+	const path = join(dir, `${taskId}.lock`);
+	try {
+		writeFileSync(path, `${process.pid}\n`, { flag: "wx" });
+	} catch (error) {
+		if (error instanceof Error && "code" in error && error.code === "EEXIST") {
+			throw new RunError(`another run of task ${taskId} holds ${path}; if no run of it is going, remove that file`);
+		}
+		throw error;
+	}
+	return () => rmSync(path, { force: true });
+}
+
 if (import.meta.main) {
 	const args = process.argv.slice(2);
 	const at = args.indexOf("--by");
@@ -448,10 +495,15 @@ if (import.meta.main) {
 	let interrupted: number | undefined;
 	/** Whether a task has been handed to runTask, which records it at once. */
 	let running = false;
+	/** Releases the task's run lock, once it is held. */
+	let release: (() => void) | undefined;
 	const controller = new AbortController();
 	const onSignal = (code: number): void => {
 		// Before the task is recorded there is nothing to stop; a second signal doesn't wait for the stop.
-		if (!running || interrupted !== undefined) process.exit(code);
+		if (!running || interrupted !== undefined) {
+			release?.();
+			process.exit(code);
+		}
 		interrupted = code;
 		console.error("run: interrupted: stopping the task; interrupt again to exit at once");
 		controller.abort();
@@ -462,6 +514,8 @@ if (import.meta.main) {
 	let proxy: ModelProxy | undefined;
 	try {
 		const task = parseTaskFile(await Bun.file(file).text());
+		// Held until the process ends, so two runs of one task can't both pass the checks.
+		release = lockTaskRun(join(STATE_DIR, "runs"), task.id);
 		const [approvers, taxonomy, lanes, policy, images, scanner] = await Promise.all([loadApprovers(), loadTaxonomy(), loadLaneCharters(), loadPricePolicy(), loadImages(), betterleaks()]);
 		const clone = (repo: string): Promise<ControlClone> => ControlClone.open(join(STATE_DIR, "clones", `${repo}.git`), `https://github.com/${repo}.git`);
 		// Every check comes before the model proxy asks for the keychain's password, so a
@@ -483,7 +537,7 @@ if (import.meta.main) {
 			approvals: githubIssues(),
 		};
 		running = true;
-		const result = await runTask(plane, checked, { workspaces: join(STATE_DIR, "workspaces"), signal: controller.signal });
+		const result = await runTask(plane, checked, { workspaces: join(STATE_DIR, "workspaces"), signal: controller.signal, say: line => console.error(line) });
 		console.log(summary(result));
 		process.exitCode = interrupted ?? (result.reason === "submitted" ? 0 : 1);
 	} catch (error) {
@@ -493,6 +547,7 @@ if (import.meta.main) {
 	} finally {
 		proxy?.stop();
 		log.close();
+		release?.();
 	}
 	// A stopped session can leave a grace timer running; the run is over.
 	process.exit();
