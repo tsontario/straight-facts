@@ -1,19 +1,20 @@
 # 0006: Agent runtimes: omp and Claude Code behind one interface
 
 - **Status:** proposed; accepted when merged.
-- **Level:** policy. Steps 1 to 3 of the build order need no law change. Step 4 needs amendments to [L-0013](../../laws/L-0013-omp-harness.md), [L-0024](../../laws/L-0024-sandbox-and-privilege.md), [L-0027](../../laws/L-0027-budgets.md) and [L-0028](../../laws/L-0028-dependencies.md)'s allowlist, each approved first.
+- **Level:** policy. Each build step names the amendments and protected-core changes it needs; each is approved before its step is built.
 
 ## Context
 
-Every agent session runs omp, pinned under L-0013, driven through omp's RPC mode. Every model call goes through the model proxy, on the operator's API key (decision 0002 §3).
+Every agent session runs omp, pinned under [L-0013](../../laws/L-0013-omp-harness.md), driven through omp's RPC mode. Every model call goes through the model proxy, which adds the operator's API key ([decision 0002](0002-containment-runtime.md) §3).
 
 The approver wants the factory's runs, which are personal and educational, to be able to draw on their Claude Max plan. Anthropic allows that only through its own client, run unmodified:
 
 - When signed in with a plan, "the Claude Agent SDK and `claude -p` still draw from your subscription limits" [SUP-SDK].
 - The Consumer Terms forbid other automated access "except when you are accessing our Services via an Anthropic API Key or where we otherwise explicitly permit it" [CTOS].
-- Developers "may not collect, store, or intermediate Claude.ai credentials or session tokens", and plan sign-in is for "Claude Code and other native Anthropic applications" [LEGAL].
+- Developers "may not collect, store, or intermediate Claude.ai credentials or session tokens"; plan sign-in is for "Claude Code and other native Anthropic applications" [LEGAL].
+- Anthropic documents gateways that carry a Claude Code session's plan traffic: "Gateways that pass this traffic on to Anthropic must forward `Authorization` and the OAuth capability in `anthropic-beta`" [GW].
 
-So omp can't use the plan, and Claude Code can.
+So omp can't use the plan; Claude Code can, including through a gateway that forwards its own credential.
 
 The approver set two conditions:
 
@@ -27,8 +28,13 @@ The approver set two conditions:
 - **`AgentRuntime`,** in `src/launcher/runtimes/`, says three things: what the sandbox runs (command and environment); how a session is driven (start, prompt, follow up, wait for idle, stop); and how the control plane's tools reach the agent.
 - **Two implementations:** `omp`, which is today's RPC client unchanged, and `claude-code`.
 - **Everything else stays runtime-neutral:** the sandbox and gateway, the halt, budgets, `submit_work` and its checks, approvals, `update_from_main`, catch-ups, the run command, the orchestrator, and memory and messaging.
-- **The boundary is checked:** only `src/launcher/runtimes/<name>/` and the image recipes name a runtime. A CI test fails any other import of a runtime module.
-- **A task names its runtime and its auth mode.** The default is omp with an API key.
+- **What names a runtime, and nothing else:**
+  - `src/launcher/runtimes/<name>/`, including any keychain read a runtime needs;
+  - its image recipe and its entry in the images file;
+  - its entries in the price policy.
+
+  A task records a runtime and an auth mode as plain values (`runtime`, `auth`), which only the launcher passes to `src/launcher/runtimes/`. Events stay runtime-neutral: model calls are the model proxy's events, whichever runtime made them. A CI test fails any other import of a runtime module.
+- **The default** is omp with an API key.
 
 ### 2. Tools: defined once, served two ways
 
@@ -38,7 +44,7 @@ The approver set two conditions:
   - A new gateway route forwards `http://gateway:<port>/tools` to a control-plane MCP endpoint, as the model route does.
   - The gateway adds the task's token itself, so the sandbox never holds it.
   - Claude Code runs with `--strict-mcp-config` and an `--mcp-config` that names only that server [CLI].
-- **Built-in tools:** Claude Code keeps its file and shell tools, which the work needs. WebFetch and WebSearch are removed, since the gateway decides what the task may reach.
+- **Built-in tools:** Claude Code keeps its file and shell tools, which the work needs. WebFetch and WebSearch are removed. The model proxy refuses server-side tools whatever Claude Code is configured to do (§4).
 - **Permissions:** `-p` runs start in `default` mode, which denies anything not allowed [PM]. Explicit allow rules cover its file and shell tools and `mcp__factory__*`.
 
 ### 3. Memory and messaging, the same for both runtimes
@@ -47,7 +53,7 @@ The approver set two conditions:
 - **Each runtime's own memory stays off.**
   - omp: `memory.backend: off` (decision 0001).
   - Claude Code [ENV][CLI][MEM][PERM][DIR]:
-    - `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` and `CLAUDE_CODE_DISABLE_CLAUDE_MDS=1`;
+    - `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` and `CLAUDE_CODE_DISABLE_CLAUDE_MDS=1`. Whether the latter also stops `AGENTS.md` is unverified; step 3 tests it, and removes the file from the workspace's view if not.
     - `--setting-sources ""` (no user or project settings, no `.mcp.json`);
     - `disableAllHooks` and `--disable-slash-commands`;
     - `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1` and `CLAUDE_CODE_DISABLE_CRON=1`;
@@ -56,73 +62,92 @@ The approver set two conditions:
 - **Repository instructions** reach both runtimes the same way: in the task prompt the control plane builds, not through each runtime's own file discovery.
 - **What the control plane tells the agent** reaches it through the runtime's own input: approval notices, and an inbox nudge with no message content. For omp that is `follow_up`; for Claude Code, a user message on its `stream-json` input [SDK-S].
 
-### 4. Two ways to pay for the model
+### 4. Two ways to pay for the model, one route for every call
+
+Every model call, in either mode, goes from the sandbox to the gateway's model route, then to the model proxy, then to Anthropic. The gateway opens no tunnel to Anthropic in either mode.
 
 | | API key (default) | Plan |
 |---|---|---|
 | Runtimes | omp, Claude Code | Claude Code only |
-| Credential | The operator's API key, held by the model proxy on the host (decision 0002 §3) | A token from `claude setup-token` [AUTH], in the keychain item `straight-facts/claude-plan` under decision 0002's access rules, given to the sandbox as `CLAUDE_CODE_OAUTH_TOKEN` |
-| Model traffic | Gateway model route, then the model proxy, then Anthropic | The gateway tunnels to `api.anthropic.com` only, TLS end to end, so nothing on the host reads the traffic |
-| Budgets (L-0027) | The model proxy's, in dollars and tokens | The plan's limits. The run records the usage Claude Code reports in each `result` message as events, and stops a task whose recorded usage passes its token budget |
-| Billing | The API; Max's $100 monthly credit is spent first [SUP-CRED] | The operator's plan |
+| Credential | The operator's API key, held by the model proxy on the host and added to each call (decision 0002 §3) | A token from `claude setup-token` [AUTH], made for the factory alone. It is held in the keychain item `straight-facts/claude-plan`, under decision 0002's access rules. Claude Code sends it with each call; the model proxy forwards it unchanged with the OAuth capability, and adds no key [GW] |
+| Claude Code's settings | A placeholder key; `ANTHROPIC_BASE_URL` set to the gateway's model route | `CLAUDE_CODE_OAUTH_TOKEN`; `ANTHROPIC_BASE_URL` set to the gateway's model route |
+| Checks | The model proxy's, as now: models and beta headers in the price policy, no server-side tools, no outside fetches | The same |
+| Budgets (L-0027) | The model proxy's, in dollars and tokens | The model proxy's, in tokens, from Anthropic's responses. Dollars are recorded at list price but not billed; the plan's own limits also apply |
+| Billing | The API. Max's $100 monthly credit is spent first, for a key from the Console organization linked to the plan [SUP-CRED] | The operator's plan |
 
-- **The control plane never stands between the plan token and Anthropic.** It reads the token from the keychain at launch and hands it to the sandbox, and the gateway only tunnels. Claude Code runs unmodified, with its built-in authentication intact [LEGAL].
-- **Claude Code's other traffic is off** [ENV][NET]: `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`, `DISABLE_TELEMETRY=1`, `DISABLE_ERROR_REPORTING=1` and `DISABLE_UPDATES=1`.
-  - The gateway lets plan mode reach no other Anthropic host.
-  - If a `setup-token` token turns out to need `platform.claude.com` at runtime (unverified), plan mode allows that host as well.
-- **`CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1`** keeps the token out of the environment of the agent's shell commands [ENV].
+- **The token reaches the sandbox only through its temporary filesystem.** It is never a container environment setting, so `docker inspect` and Docker's stored configuration never hold it. The runtime's start script reads it into Claude Code's environment and removes the file.
+- **The model proxy never stores or logs the plan token.** It forwards a plan task's own credential on each call, as Anthropic's gateway documentation describes, and accepts that credential only from a task registered for plan mode. An API-key task's `Authorization` header is dropped, as now.
+- **Claude Code's models are pinned** to models in the price policy, the background model included (`ANTHROPIC_MODEL`, `ANTHROPIC_DEFAULT_HAIKU_MODEL`) [ENV]. Its beta headers are added to the price policy's list once the pinned version is seen to send them.
+- **Claude Code's other traffic is off** [ENV][NET]: `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`, `DISABLE_TELEMETRY=1`, `DISABLE_ERROR_REPORTING=1` and `DISABLE_UPDATES=1`. The task's network profile is unchanged: the model route is its only path to Anthropic.
 
-### 5. Distribution
+### 5. What plan mode still exposes
+
+The plan token sits in the sandbox, so the agent can read it, from Claude Code's environment, as the same user. The model proxy's checks bound what it can do with it on the model route. They don't stop it copying the token into its own output.
+
+- **A scanner rule** for Anthropic's plan tokens is added to `.betterleaks.toml`, so `submit_work` and `request_approval` refuse a plain copy. The pinned scanner doesn't flag one today. No rule stops an encoded copy.
+- **The token is the factory's alone,** so revoking or replacing it touches nothing else. When the approver wants it replaced, they generate a new one with `claude setup-token` and replace the keychain item. Whether Anthropic can revoke a setup token is unverified.
+- **The approver accepts** that a leaked token lets its holder use the plan until it is replaced, and that doing so is "sharing credentials" under the Consumer Terms §2.
+
+### 6. Distribution
 
 - **Claude Code is never in the published sandbox image.** It is proprietary: "© Anthropic PBC. All rights reserved" [LIC].
-- **A local-only image** adds the pinned npm package, at an exact version with its integrity hash [SETUP], on top of the pinned sandbox image. It is built on the operator's Mac, and never pushed. `DISABLE_UPDATES=1` keeps it at that version.
-- **L-0028's allowlist gains one narrow entry:** Claude Code, for the local Claude Code runtime only, used under the Consumer Terms.
+- **A derived image** adds the pinned npm package, at an exact version with its integrity hash [SETUP], on top of the pinned sandbox image. `DISABLE_UPDATES=1` keeps it at that version.
+  - It is built on the operator's Mac, and in CI for the runtime's tests.
+  - Trivy scans it as it scans every image, and it is pinned by its digest.
+  - It is never pushed to a registry.
 
-## Laws this needs
+## What each step needs
 
-Each is an amendment, for the approver, before step 4:
-
-- **L-0013:** from "omp" to "agent runtimes": each pinned, used only through its public surfaces, and never modified.
-- **L-0024 §3:** in plan mode the sandbox holds the operator's plan token. The limit to name:
-  - The agent runs as the same user as Claude Code, so it can read the token and spend it within the plan's limits.
-  - It can reach no host but Anthropic's API through the gateway.
-  - The pinned scanner refuses the token in any submission or request.
-- **L-0027:** plan-mode runs are bounded by the plan's limits and the run's recorded usage, not by the model proxy.
-- **L-0028:** the allowlist entry above.
+| Step | Amendments and protected-core changes |
+|---|---|
+| 1, 2 | None |
+| 3 | L-0013 generalized from omp to agent runtimes: each pinned, used only through its public surfaces, never modified. L-0028's license allowlist gains Claude Code, for this runtime only. `supply-chain.yml`'s image rule and decision 0002 §6 allow a derived image that is never published: built from a pinned base plus pinned, hashed packages, scanned and pinned by digest, and known to the rescan gate. The price policy gains Claude Code's beta headers |
+| 4 | L-0024 §3 (a plan token in the sandbox) and §4 (a credential not scoped to the task, which doesn't expire with it). L-0025 §2 (a secret the agent can read). L-0027 (plan-mode dollars recorded, not billed; tokens enforced). Decision 0002 §3 (the model proxy forwards a plan task's own credential). Decision 0002's step-1 test that no secret appears in the environment: plan mode passes the token only through the temporary filesystem. `.betterleaks.toml` gains the plan-token rule |
+| 5 | None beyond decision 0001 |
 
 ## Alternatives
 
 | Option | Why not |
 |---|---|
 | The plan token in the model proxy, with omp unchanged | Anthropic doesn't permit a third-party harness on plan credentials, or anyone intermediating them [LEGAL][CTOS]. The approver accepted the risk to their account; the factory doesn't build it. |
-| Replace omp with Claude Code | Loses the portability the approver asked for, and brings the L-0013 and L-0028 questions to every run. omp stays the default. |
-| The Agent SDK as the driver | It runs the same binary [SDK-O], adds a Node dependency under the Commercial Terms, and speaks the same `stream-json` contract as the CLI. |
-| A stdio MCP server inside the sandbox | It would need a channel from the sandbox to the host beside the gateway. The gateway route keeps one way out. |
+| The model proxy adds the plan token itself, so it never enters the sandbox | The control plane would then collect, store and inject the credential: the intermediating the terms forbid. |
+| Plan traffic tunneled straight to Anthropic | Nothing inspects it. The agent could call the API directly with server-side tools that make Anthropic fetch any URL, reopening outside communication for every profile. Usage would be known only from what the sandbox reports. |
+| Plan mode outside containment, like decision 0002 §7's sessions | Loses the gateway's halt, the network rules and the budgets for those runs. |
+| Replace omp with Claude Code | Loses the portability the approver asked for. omp stays the default. |
+| The Agent SDK as the driver | It runs the same binary [SDK-O], adds a Node dependency under the Commercial Terms, and speaks the same `stream-json` contract. |
+| A stdio MCP server inside the sandbox | It would need a channel from the sandbox to the host beside the gateway. |
 
 ## Build order
 
 1. **The interface.** `AgentRuntime`, with omp as its first implementation, and no change in behaviour. The import boundary check runs in CI.
 2. **The tool route.** The gateway's `/tools` route, and the control plane's MCP endpoint serving the `HostTool`s.
 3. **Claude Code on an API key.**
-   - The local image, the `stream-json` driver and the MCP tools.
-   - An end-to-end test with a scripted model: in this mode Claude Code calls the model proxy, so the scripted upstream works as it does for omp.
-4. **Plan mode,** after the amendments: the keychain item, the gateway profile for Anthropic's API, usage recording and the token budget.
+   - The derived image, the `stream-json` driver, the MCP tools, and the pinned models.
+   - An end-to-end test in CI with a scripted model behind the model proxy, as omp's is.
+4. **Plan mode:**
+   - the keychain item;
+   - the token's delivery through the temporary filesystem;
+   - the model proxy forwarding a plan task's own credential;
+   - token budgets;
+   - the scanner rule.
 5. **Memory and messaging.** Decision 0001's memory adapter and its five tools, for both runtimes.
 
 ## Open questions
 
 - **Which lane owns this:** lane-0002, whose scope covers the session lifecycle, with a charter change; or a lane of its own.
-- **A dollar cap:** whether Claude Code's command line has a dollar cap flag. Only an `error_max_budget_usd` result is documented [SDK-TS].
-- **Token refresh:** whether a `setup-token` token contacts `platform.claude.com` at runtime.
+- **A dollar cap:** whether Claude Code's command line has a dollar cap flag. Only an `error_max_budget_usd` result is documented [SDK-TS]. The model proxy's token budget doesn't depend on it.
+- **Token refresh:** whether a `setup-token` token needs `platform.claude.com` at runtime. If it does, plan mode can't refresh through the model route, and the build must say how it gets a new token.
 - **The input format:** the raw `stream-json` input format outside the SDK's types isn't documented. The build pins the version and tests it.
+- **Gateway forwarding with an environment token:** the gateway text speaks of a "saved claude.ai login". That an environment `CLAUDE_CODE_OAUTH_TOKEN` is forwarded the same way is inferred, and step 4 tests it first.
 
 ## Sources
 
 - [AUTH] [Authentication](https://code.claude.com/docs/en/authentication)
 - [CLI] [CLI reference](https://code.claude.com/docs/en/cli-reference)
-- [CTOS] [Consumer Terms of Service](https://www.anthropic.com/legal/consumer-terms), §3
+- [CTOS] [Consumer Terms of Service](https://www.anthropic.com/legal/consumer-terms), §2 and §3
 - [DIR] [The .claude directory](https://code.claude.com/docs/en/claude-directory)
 - [ENV] [Environment variables](https://code.claude.com/docs/en/env-vars)
+- [GW] [LLM gateways](https://code.claude.com/docs/en/llm-gateway) and [Gateway protocol](https://code.claude.com/docs/en/llm-gateway-protocol)
 - [LEGAL] [Legal and compliance](https://code.claude.com/docs/en/legal-and-compliance)
 - [LIC] [Claude Code LICENSE.md](https://github.com/anthropics/claude-code/blob/main/LICENSE.md)
 - [MCP] [MCP](https://code.claude.com/docs/en/mcp)
