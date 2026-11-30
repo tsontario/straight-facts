@@ -15,7 +15,7 @@ budget:
 
 Let the factory carry a task from a recorded request to a merge-ready pull request without a person driving each step, inside the containment that [lane-0001](0001-containment.md) builds.
 
-Today no task has run through that containment: every agent session is started by hand, outside it. This lane first runs real tasks through the containment, a person starting each, so the factory produces output and its record shows what that costs and how it goes. It then builds what starts sessions, checks their work, and keeps their pull requests mergeable while `main` moves.
+Today no task has run through that containment: every agent session is started by hand, outside it. This lane first runs real tasks through the containment, a person starting each, so the factory produces output and its record shows what that costs and how it goes. It then builds what starts sessions, checks their work, and keeps their pull requests mergeable while `main` moves. Along the way it puts the agent runtime behind one interface, so a task can run on omp or on Claude Code, with memory and messages shared only through decision 0001's tools.
 
 ## Success criteria
 
@@ -34,10 +34,10 @@ Today no task has run through that containment: every agent session is started b
 4. **Pull requests stay mergeable.** [Decision 0003](../docs/decisions/0003-branch-sync.md) is built: a task pull request that falls behind `main` is caught up, or handed to a resumed session to resolve. The tests listed in its build order are required CI checks.
 5. **Tasks start only within their limits.** The orchestrator starts no task that a halt covers ([L-0005](../laws/L-0005-halt.md)), or whose lane or factory budget is spent ([L-0027](../laws/L-0027-budgets.md)). A required CI test shows each refusal.
 6. **Agents run on omp or Claude Code, behind one interface.** [Decision 0006](../docs/decisions/0006-agent-runtimes.md) is built:
-   - Both runtimes take the same tasks, through one runtime interface. A required CI test fails any code outside it that names a runtime.
-   - A required CI test runs a task end to end on each runtime with a scripted model.
-   - A task can run on the approver's plan, once the amendments that decision names are approved.
-   - Agents on either runtime share memory and messages only through [decision 0001](../docs/decisions/0001-memory-and-messaging.md)'s tools, and a required CI test shows it.
+   - omp runs behind one runtime interface. A required CI test fails any import of a runtime module from outside the launcher and `src/launcher/runtimes/` (decision 0006 §1).
+   - Once A-0006 (Constitution Art. V §1, #47) is approved, Claude Code runs behind the same interface and takes the same tasks, and a required CI test runs a task end to end on each runtime with a scripted model. If A-0006 is rejected, Claude Code is not built, and this criterion is met without it.
+   - A task can run on the approver's plan only once the law and Constitution amendments that decision 0006 names for plan mode are approved. Until they are, plan mode is not built, and this criterion doesn't wait for it.
+   - Agents on either runtime share memory and messages only through [decision 0001](../docs/decisions/0001-memory-and-messaging.md)'s tools, and a required CI test, built with decision 0006's step 5, shows it.
 
 ## Scope
 
