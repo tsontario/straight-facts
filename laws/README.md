@@ -20,7 +20,7 @@ The key words MUST, MUST NOT, SHOULD, SHOULD NOT, and MAY are used as described 
 | [L-0010](L-0010-defects-and-breakers.md) | Defects are corrected, traced, and counted against the lane | Art. III §4, Art. IV §3–4 | advisory | active |
 | [L-0011](L-0011-experiments.md) | Self-improvement is run as experiments | Art. I §3, Art. IV §5 | advisory | active |
 | [L-0012](L-0012-extension-capabilities.md) | Extensions hold only declared capabilities | Art. IV §6 | advisory | active |
-| [L-0013](L-0013-omp-harness.md) | Agent harnesses are used through their public surfaces, pinned | Art. V §1 | advisory | active |
+| [L-0013](L-0013-omp-harness.md) | omp is used through its public surfaces, pinned | Art. V §1 | advisory | active |
 | [L-0014](L-0014-stack.md) | The factory is TypeScript on Bun | Art. V §1, Art. I §1 | advisory | active |
 | [L-0015](L-0015-code-enforces.md) | Code enforces, models judge | Art. V §2 | advisory | active |
 | [L-0016](L-0016-event-log.md) | The event log is the record of truth | Art. V §4, Art. I §1 | advisory | active |

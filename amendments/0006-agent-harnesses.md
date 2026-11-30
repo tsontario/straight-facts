@@ -11,6 +11,8 @@ A-0005 belongs to a proposal that was closed without being merged (#19), so this
 
 This amendment changes the Constitution. Under [L-0034](../laws/L-0034-amendment-procedure.md) §4 it takes effect only once seven days have passed since `proposed`, so not before 2026-12-07, and every listed approver has approved it. Any change to the Change section restarts the seven days. Under L-0034 §5 the record and the change land together, in the pull request that merges it, with `status` set to `approved` then. Under [L-0039](../laws/L-0039-merge-authority.md) §10, the approval is the approving review on that pull request.
 
+This record was first merged on 2026-11-30 (#47) together with its change, while `status` was still `proposed` and before the seven days had passed. The change was taken back out the same day, restoring Art. V §1, the Constitution's version line, L-0013 and its index row to their text before #47; this record stayed, as the proposal recorded on 2026-11-30. The change lands again, with `status` set to `approved`, once the seven days have passed and the approver approves it.
+
 ## Problem
 
 Art. V §1 names one agent harness: "The factory uses omp as its agent harness, and only through omp's public surfaces." [L-0013](../laws/L-0013-omp-harness.md) derives from it and is about omp alone. The record now needs a second harness:
