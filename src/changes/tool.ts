@@ -2,13 +2,15 @@ import { dockerClientEnv } from "../sandbox/sandbox";
 import { isRecord } from "../util/guards";
 import { HostToolError, type HostTool } from "../launcher/rpc";
 import { readCapped } from "./stream";
-import { submitWork, type ExportResult, type HandBackResult, type SubmitContext } from "./submit";
+import { submitWork, taskBranch, type ExportResult, type HandBackResult, type SubmitContext } from "./submit";
+import { updateFromMain, type DeliveryResult, type UpdateContext } from "./update";
 
 /**
  * The `submit_work` host tool: how an agent hands its work to the control plane
- * (decision 0002 §5). Its arguments come from the model and are checked here; the work
- * itself is checked by `submitWork`. git runs in the sandbox, through `docker exec`, and
- * never on the host's copy of the workspace.
+ * (decision 0002 §5); and `update_from_main`, how it gets the latest `main` and its task
+ * branch (decision 0003 §3). Their arguments come from the model and are checked here;
+ * the work itself is checked by `submitWork`. git runs in the sandbox, through
+ * `docker exec`, and never on the host's copy of the workspace.
  */
 
 /** A bundle larger than this is refused, so a session can't fill the host's disk. */
@@ -20,6 +22,8 @@ const MAX_BUNDLE_BYTES = 256 * 1024 * 1024;
 const MAX_MESSAGE_BYTES = 64 * 1024;
 const EXPORT_TIMEOUT_MS = 10 * 60_000;
 const HAND_BACK_TIMEOUT_MS = 2 * 60_000;
+/** A first delivery carries everything `main` gained since the task's base. */
+const DELIVERY_TIMEOUT_MS = 10 * 60_000;
 
 /** git in the sandbox's workspace, with the workspace's hooks and fsmonitor off. */
 const WORKSPACE_GIT = ["git", "-C", "/workspace", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"];
@@ -36,9 +40,56 @@ rm -f /tmp/sf-published.bundle
 if [ "$(${WORKSPACE_GIT.join(" ")} rev-parse HEAD)" = "$2" ] && ${WORKSPACE_GIT.join(" ")} merge --ff-only --quiet refs/sf/published; then echo fast_forwarded; else echo fetched; fi
 `;
 
-export function submitWorkTool(context: Omit<SubmitContext, "exportBundle" | "handBack">): HostTool {
-	const { taskId, base } = context.task;
+/**
+ * The delivery script, for git run as `git`: in the sandbox, `WORKSPACE_GIT`; its tests run
+ * it against a repository of their own. Run with a bundle on stdin, or nothing when the
+ * sandbox already has every commit; the prefix of the bundle's refs as $1, main's commit as
+ * $2, and the task branch's as $3, or empty if there is none. It fetches the bundle, then
+ * points refs/sf/main and refs/sf/published at the commits. If the workspace lacks a commit
+ * the bundle requires, or one of those two, which an earlier delivery gave it, it says so,
+ * so the control plane can send everything from the base. Nothing is checked out. Prints how
+ * far it got.
+ */
+export function deliverScript(git: readonly string[] = WORKSPACE_GIT): string {
+	const run = git.map(arg => `'${arg}'`).join(" ");
+	return `set -e
+bundle=$(mktemp)
+trap 'rm -f "$bundle"' EXIT
+cat > "$bundle"
+if [ -s "$bundle" ]; then
+	if ! ${run} bundle verify --quiet "$bundle" > /dev/null 2>&1; then echo lacking; exit 0; fi
+	${run} fetch --quiet --no-tags "$bundle" "+$1/*:refs/sf/*"
+fi
+for commit in "$2" "$3"; do
+	if [ -n "$commit" ] && ! ${run} cat-file -e "$commit^{commit}" 2> /dev/null; then echo lacking; exit 0; fi
+done
+${run} update-ref --no-deref refs/sf/main "$2"
+if [ -n "$3" ]; then
+	${run} update-ref --no-deref refs/sf/published "$3"
+	if ! ${run} merge-base --is-ancestor refs/sf/published HEAD; then echo branch_moved; exit 0; fi
+fi
+echo delivered
+`;
+}
+
+/**
+ * Runs a task's submissions and deliveries one at a time. Each fetches into the task's refs
+ * and moves the sandbox's; once started, each runs to its end, cancelled or not: stopping a
+ * submission midway could leave the branch pushed without its pull request.
+ */
+export type TaskQueue = <T>(work: () => Promise<T>) => Promise<T>;
+
+export function taskQueue(): TaskQueue {
 	let previous: Promise<unknown> = Promise.resolve();
+	return work => {
+		const run = previous.then(work);
+		previous = run.catch(() => {});
+		return run;
+	};
+}
+
+export function submitWorkTool(context: Omit<SubmitContext, "exportBundle" | "handBack">, queue: TaskQueue): HostTool {
+	const { taskId, base } = context.task;
 	const sandbox: Pick<SubmitContext, "exportBundle" | "handBack"> = {
 		exportBundle: file => exportFromSandbox(taskId, base, file),
 		handBack: (file, ref, head) => handBackToSandbox(taskId, file, ref, head),
@@ -60,12 +111,7 @@ export function submitWorkTool(context: Omit<SubmitContext, "exportBundle" | "ha
 		async run(args) {
 			if (!isRecord(args) || typeof args.title !== "string" || typeof args.body !== "string") throw new HostToolError("submit_work takes a title and a body, both strings");
 			const submission = { title: args.title, body: args.body };
-			// One submission at a time per task: each moves the task's branch. Once started, a
-			// submission runs to its end, cancelled or not: stopping it midway could leave the
-			// branch pushed without its pull request.
-			const run = previous.then(() => submitWork({ ...context, ...sandbox }, submission));
-			previous = run.catch(() => {});
-			const outcome = await run;
+			const outcome = await queue(() => submitWork({ ...context, ...sandbox }, submission));
 			if (!outcome.ok) throw new HostToolError(`Not submitted (${outcome.code}): ${outcome.detail}`);
 			const added = `The control plane added ${outcome.commit} on top of your work, pointing the lockfile at the public npm registry`;
 			const workspace = {
@@ -74,7 +120,33 @@ export function submitWorkTool(context: Omit<SubmitContext, "exportBundle" | "ha
 				fetched: ` ${added}; it is at refs/sf/published in your workspace. Merge it, with \`git merge refs/sf/published\`, before you submit again, or your next submission won't fast-forward the branch.`,
 				failed: ` ${added}, but couldn't add it to your workspace, so your next submission won't fast-forward the branch.`,
 			}[outcome.workspace];
-			return `Submitted ${outcome.commit}: ${outcome.pullRequest}.${workspace}`;
+			const behind = outcome.behindMain
+				? " Your work is behind main, and the pull request can't merge until it contains it: call update_from_main, merge main, and submit again."
+				: "";
+			return `Submitted ${outcome.commit}: ${outcome.pullRequest}.${workspace}${behind}`;
+		},
+	};
+}
+
+export function updateFromMainTool(context: Omit<UpdateContext, "deliver">, queue: TaskQueue): HostTool {
+	const { taskId } = context.task;
+	const deliver: UpdateContext["deliver"] = (file, prefix, main, branch) => deliverToSandbox(taskId, file, prefix, main, branch);
+	return {
+		name: "update_from_main",
+		label: "Update from main",
+		description:
+			"Get the latest main into your workspace, at refs/sf/main, and this task's branch as last submitted, at refs/sf/published. Nothing is checked out: merge them yourself, commit, and submit again. Takes no arguments.",
+		parameters: { type: "object", properties: {}, additionalProperties: false },
+		async run(args) {
+			if (args !== undefined && !(isRecord(args) && Object.keys(args).length === 0)) throw new HostToolError("update_from_main takes no arguments");
+			const outcome = await queue(() => updateFromMain({ ...context, deliver }));
+			if (!outcome.ok) throw new HostToolError(`Not updated (${outcome.code}): ${outcome.detail}`);
+			const where = `main is at ${outcome.main}, now at refs/sf/main in your workspace`;
+			const branch = outcome.branch === undefined ? "; this task's branch hasn't been pushed yet" : `; ${taskBranch(taskId)} is at ${outcome.branch}, now at refs/sf/published`;
+			const next = outcome.branchMoved
+				? "The branch has commits your work lacks: merge it first, with `git merge refs/sf/published`. Then merge main, with `git merge refs/sf/main`,"
+				: "Merge main, with `git merge refs/sf/main`,";
+			return `${where}${branch}. Nothing was checked out. ${next} resolve any conflicts, commit, and call submit_work.`;
 		},
 	};
 }
@@ -118,4 +190,19 @@ export async function handBackToSandbox(taskId: string, file: string, ref: strin
 	if ((await proc.exited) !== 0) return "failed";
 	const result = stdout?.trim();
 	return result === "fast_forwarded" || result === "fetched" ? result : "failed";
+}
+
+/** Gives the sandbox the bundle at `file`, if there is one, and moves its refs; see `deliverScript`. */
+export async function deliverToSandbox(taskId: string, file: string | undefined, prefix: string, main: string, branch: string | undefined): Promise<DeliveryResult> {
+	const proc = Bun.spawn(["docker", "exec", "-i", `sf-sandbox-${taskId}`, "sh", "-c", deliverScript(), "sh", prefix, main, branch ?? ""], {
+		stdin: file === undefined ? "ignore" : Bun.file(file),
+		stdout: "pipe",
+		stderr: "ignore",
+		env: dockerClientEnv(),
+		timeout: DELIVERY_TIMEOUT_MS,
+	});
+	const stdout = await readCapped(proc.stdout, MAX_MESSAGE_BYTES, () => proc.kill());
+	if ((await proc.exited) !== 0) return "failed";
+	const result = stdout?.trim();
+	return result === "delivered" || result === "branch_moved" || result === "lacking" ? result : "failed";
 }

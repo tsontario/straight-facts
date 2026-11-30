@@ -22,4 +22,5 @@ These five laws are the minimum containment. Without them, the factory could cha
 
 - **In force:** none fully, so the law stays advisory.
   - In this repository, branch protection requires an approver's approval on every pull request ([L-0039](L-0039-merge-authority.md)).
+  - Clause 2's condition has held since 2026-11-29, when [lane-0001](../lanes/0001-containment.md) met its criteria: L-0001 is `review`, and L-0005, L-0006, L-0024 and L-0027 are `ci`. So supervision under this law has ended; the approval above, under L-0039, still applies.
 - **Planned:** the merge and release paths in every repository read the `enforcement` fields of the five laws, and require approval while any of them is `advisory`.
