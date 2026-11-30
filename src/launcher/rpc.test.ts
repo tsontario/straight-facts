@@ -133,6 +133,27 @@ test("holds a prompt while the agent works, on a follow-up or another prompt, un
 	expect(last.done()).toBe(false);
 });
 
+test("is idle only once no turn runs, omp's queue is empty and nothing of ours is on its way, and fails a wait when omp ends", async () => {
+	const { rpc, emit, finish } = fakeOmp();
+	await rpc.idle();
+	// A follow-up on its way, then queued, then a turn: idle only once the session settles.
+	const told = tracked(rpc.followUp("approved"));
+	const idle = tracked(rpc.idle());
+	await emit({ type: "queue_update", steering: [], followUp: ["approved"] });
+	await emit({ type: "response", id: "sf-1", command: "follow_up", success: true });
+	expect([told.done(), idle.done()]).toEqual([true, false]);
+	await emit({ type: "agent_start" });
+	await emit({ type: "queue_update", steering: [], followUp: [] });
+	await emit({ type: "agent_end" });
+	expect(idle.done()).toBe(false);
+	await emit({ type: "session_settled" });
+	await idle.promise;
+	await emit({ type: "agent_start" });
+	const waiting = rejection(rpc.idle());
+	finish();
+	expect((await waiting).message).toBe("omp ended its output");
+});
+
 interface Call {
 	readonly args: unknown;
 	readonly signal: AbortSignal;
