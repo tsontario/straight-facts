@@ -27,6 +27,8 @@ import { actionJson, describeAction, equivalenceKey, parseAction, type ApprovalR
 
 /** The line in a request issue that says, exactly, what is approved. The executor checks it. */
 export const ACTION_MARKER = "sf-action:";
+const SESSION_ENDED = "session_ended";
+const SESSION_ENDED_TEXT = "Not carried out: the task's session ended, so nothing will be carried out. The task can ask again in a new session.";
 const MAX_OPEN_REQUESTS = 5;
 const TITLE_LIMIT = 200;
 
@@ -43,6 +45,10 @@ export interface RequestRecord {
 	decision?: { readonly kind: "granted"; readonly approver: string; readonly comment: number; readonly until: string } | { readonly kind: "refused"; readonly approver: string; readonly comment: number };
 	withdrawn: boolean;
 	outcome?: "taken" | "failed";
+	/** Why it failed, when the log says. */
+	code?: string;
+	/** A `sandbox.stopped` of its task has been recorded after the request. */
+	sessionEnded: boolean;
 	closed: boolean;
 }
 
@@ -81,7 +87,7 @@ export function channelState(log: EventLog, approvers: ReadonlySet<string>): Cha
 				continue;
 			}
 			const cites = Array.isArray(payload.cites) ? payload.cites.filter(cite => typeof cite === "string") : [];
-			const created: RequestRecord = { request: payload.request, issue: payload.issue, task: event.task, lane: event.lane, key: equivalenceKey(event.task, action), action, cites, withdrawn: false, closed: false };
+			const created: RequestRecord = { request: payload.request, issue: payload.issue, task: event.task, lane: event.lane, key: equivalenceKey(event.task, action), action, cites, withdrawn: false, sessionEnded: false, closed: false };
 			requests.set(created.request, created);
 			byIssue.set(created.issue, created);
 		} else if (approvers.has(event.actor) && record && comment !== undefined) {
@@ -90,7 +96,13 @@ export function channelState(log: EventLog, approvers: ReadonlySet<string>): Cha
 			else if (event.type === "approval.refused") record.decision = { kind: "refused", approver: event.actor, comment };
 			else if (event.type === "approval.withdrawn") record.withdrawn = true;
 		} else if (event.actor === "control-plane" && record && (event.type === "reserved.taken" || event.type === "reserved.failed")) {
-			record.outcome ??= event.type === "reserved.taken" ? "taken" : "failed";
+			if (record.outcome === undefined) {
+				record.outcome = event.type === "reserved.taken" ? "taken" : "failed";
+				if (typeof payload.code === "string") record.code = payload.code;
+			}
+		} else if (event.actor === "control-plane" && event.type === "sandbox.stopped" && event.task) {
+			// Only a request already made is cut off: one made in a later session is not.
+			for (const earlier of requests.values()) if (earlier.task === event.task) earlier.sessionEnded = true;
 		} else if (event.actor === "control-plane" && event.type === "approvals.closed" && typeof payload.issue === "number") {
 			const closed = byIssue.get(payload.issue) ?? haltIssues.get(payload.issue);
 			if (closed) closed.closed = true;
@@ -264,10 +276,13 @@ export async function syncChannel(context: ChannelContext): Promise<void> {
 	const replies = new Map<number, IssueComment[]>();
 	const since = context.cursor?.since ? new Date(context.cursor.since.getTime() - CURSOR_OVERLAP_MS) : new Date(started.getTime() - LOOK_BACK_MS);
 	let readThrough: Date | undefined;
+	/** Whether this pass read every reply there is; if not, an unread refusal may be waiting. */
+	let readAll = false;
 	await guarded(0, async () => {
 		const page = await issues.commentsSince(since);
 		for (const comment of page.comments) replies.set(comment.issue, [...(replies.get(comment.issue) ?? []), comment]);
 		readThrough = page.complete ? started : (page.comments.at(-1)?.updated ?? since);
+		readAll = page.complete;
 	});
 	/** An approver's replies on `issue` not yet acted on. */
 	const fresh = (issue: number): { comment: IssueComment; approver: string }[] =>
@@ -300,7 +315,16 @@ export async function syncChannel(context: ChannelContext): Promise<void> {
 	for (const record of state.requests.values()) {
 		if (record.closed) continue;
 		if (record.outcome !== undefined) {
-			await guarded(record.issue, () => settle(record.issue, record.outcome === "taken" ? "Carried out." : "Not carried out: the approval expired, or the action failed. The task can ask again."));
+			await guarded(record.issue, () =>
+				settle(
+					record.issue,
+					record.outcome === "taken"
+						? "Carried out."
+						: record.code === SESSION_ENDED
+							? SESSION_ENDED_TEXT
+							: "Not carried out: the approval expired, or the action failed. The task can ask again.",
+				),
+			);
 		} else if (record.decision?.kind === "granted" && !unexpired(record.decision.until, now)) {
 			// Granted, but its session never carried it out in time: it lapses.
 			log.append({ type: "reserved.failed", actor: "control-plane", task: record.task, lane: record.lane, payload: { request: record.request, code: "expired" } });
@@ -313,6 +337,21 @@ export async function syncChannel(context: ChannelContext): Promise<void> {
 	const written = open.flatMap(record => fresh(record.issue).map(reply => ({ record, ...reply }))).sort((a, b) => a.comment.id - b.comment.id);
 	for (const { record, comment, approver } of written) {
 		await guarded(record.issue, () => decide(context, state, record, comment, approver, now, closeIssue), comment);
+	}
+
+	// Replies are decided first, so a refusal written before the session stopped is never lost.
+	// A request is left open if a reply on it wasn't read or recorded: the next pass reads it.
+	if (readAll) {
+		for (const record of state.requests.values()) {
+			if (record.closed || record.outcome !== undefined || !record.sessionEnded || record.decision?.kind === "refused") continue;
+			if (failed.some(comment => comment.issue === record.issue)) continue;
+			await guarded(record.issue, async () => {
+				log.append({ type: "reserved.failed", actor: "control-plane", task: record.task, lane: record.lane, payload: { request: record.request, code: SESSION_ENDED } });
+				record.outcome = "failed";
+				record.code = SESSION_ENDED;
+				await settle(record.issue, SESSION_ENDED_TEXT);
+			});
+		}
 	}
 
 	if (readThrough && context.cursor) {
