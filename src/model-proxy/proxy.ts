@@ -28,9 +28,9 @@ import { priceUsage, reserve, type Amount, type ModelPrice, type PricePolicy, ty
  * 6. settles: from the response's `usage`, priced by the response's `model`; at
  *    zero for a non-2xx answer, which Anthropic does not bill; and at the full
  *    reservation for any call that ends without its final usage (a disconnect, an
- *    error, a stream cut short) or that reports non-standard routing. It appends
- *    `model.call` with the model, usage, cost, latency, status and SHA-256 hashes
- *    of both bodies.
+ *    error, a stream cut short) or that reports non-standard routing. Cache reads
+ *    count in dollars, not tokens (policy.ts). It appends `model.call` with the
+ *    model, usage, cost, latency, status and SHA-256 hashes of both bodies.
  *
  * `POST /v1/messages/count_tokens` is free; it is checked and forwarded, and
  * shares the task's count rate. Refusals are recorded with a fixed code only, at

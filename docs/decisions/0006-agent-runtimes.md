@@ -72,7 +72,7 @@ Every model call, in either mode, goes from the sandbox to the gateway's model r
 | Credential | The operator's API key, held by the model proxy on the host and added to each call (decision 0002 §3) | A token from `claude setup-token` [AUTH], made for the factory alone. It is held in the keychain item `straight-facts/claude-plan`, under decision 0002's access rules. Claude Code sends it with each call. The gateway's model route passes it on for a plan task only, and the model proxy forwards it with the OAuth capability [GW]. Neither adds the operator's key, or uses it for anything of a plan task's |
 | Claude Code's settings | A placeholder key; `ANTHROPIC_BASE_URL` set to the gateway's model route | `CLAUDE_CODE_OAUTH_TOKEN`; `ANTHROPIC_BASE_URL` set to the gateway's model route |
 | Checks | The model proxy's, as now: models and beta headers in the price policy, no server-side tools, no outside fetches | The same |
-| Budgets (L-0027) | The model proxy's, in dollars and tokens | The model proxy's, in tokens. Each call reserves, without a token count, its `max_tokens`, plus the request's length in bytes (a bound on its text tokens), plus a fixed allowance for each image, which is charged by content, not bytes. A plan task's document blocks are refused, since nothing cheap bounds a document's pages. Each call settles from Anthropic's response. Dollars are recorded at list price; they are not billed, and don't count against the lane or factory dollar budgets, which cap API money. The plan's own limits also apply |
+| Budgets (L-0027) | The model proxy's, in dollars and tokens | The model proxy's, in tokens. Each call reserves, without a token count, its `max_tokens`, plus the request's length in bytes (a bound on its text tokens), plus a fixed allowance for each image, which is charged by content, not bytes. A plan task's document blocks are refused, since nothing cheap bounds a document's pages. Each call settles from Anthropic's response. Dollars are recorded at list price; they are not billed, and don't count against the lane or factory dollar budgets, which cap API money. The plan's own limits also apply, and are the only bound on cache reads, which count toward no token budget (decision 0002 §3) |
 | Billing | The API. Max's $100 monthly credit is spent first, for a key from the Console organization linked to the plan [SUP-CRED] | The operator's plan |
 
 - **The token reaches the sandbox only through its temporary filesystem.** It is never a container environment setting, so `docker inspect` and Docker's stored configuration never hold it. The runtime's start script reads it into Claude Code's environment and removes the file.
@@ -106,8 +106,13 @@ The plan token sits in the sandbox, so the agent can read it, from Claude Code's
 |---|---|
 | 1, 2 | None |
 | 3 | L-0013 generalized from omp to agent runtimes: each pinned, used only through its public surfaces, never modified. L-0028's license allowlist gains Claude Code, for this runtime only. `supply-chain.yml`'s image rule and decision 0002 §6 allow a derived image that is never published: built from a pinned base plus pinned, hashed packages, pinned by a digest each machine records, and scanned by the launcher before each launch. The price policy gains Claude Code's beta headers |
-| 4 | L-0024 §3 (a plan token in the sandbox) and §4 (a credential not scoped to the task, which doesn't expire with it). L-0025 §2 (a secret the agent can read). L-0027 (plan-mode dollars recorded, not billed and not counted against dollar budgets; tokens enforced, reserved without a token count). Decision 0002 §2: the gateway's model route passes a plan task's `Authorization` header on. Decision 0002 §3: the model proxy forwards a plan task's own credential, and makes no call of its own for it. Decision 0002's step-1 test that no secret appears in the environment: plan mode passes the token only through the temporary filesystem. `.betterleaks.toml` gains the plan-token rule. The gateway and model proxy changes are protected core |
+| 4 | L-0024 §3 (a plan token in the sandbox) and §4 (a credential not scoped to the task, which doesn't expire with it). L-0025 §2 (a secret the agent can read). L-0027 (plan-mode dollars recorded, not billed and not counted against dollar budgets; tokens enforced, reserved without a token count; cache reads, which count toward no token budget, bounded only by the plan's own limits). Decision 0002 §2: the gateway's model route passes a plan task's `Authorization` header on. Decision 0002 §3: the model proxy forwards a plan task's own credential, and makes no call of its own for it. Decision 0002's step-1 test that no secret appears in the environment: plan mode passes the token only through the temporary filesystem. `.betterleaks.toml` gains the plan-token rule. The gateway and model proxy changes are protected core |
 | 5 | None beyond decision 0001 |
+
+Steps 3 and 4 also need Constitution amendments, which take effect only once at least seven days have passed since they were proposed and every approver has approved them (Art. IX §5, [L-0034](../../laws/L-0034-amendment-procedure.md) §4):
+
+- **Step 3:** Art. V §1, which names omp as the factory's agent harness. Proposed as A-0006.
+- **Step 4:** Art. VII §1, since the plan token is not scoped to the task and doesn't expire with it; Art. VII §2, since the sandbox holds it, a host credential; and Art. VII §3, since the agent can read it. These are the articles behind the step's L-0024 §3, L-0024 §4 and L-0025 §2 entries. That amendment should also settle whether plan mode meets Art. VII §5's hard budgets, since a plan task's dollars count against no dollar budget, and, once cache reads stop counting toward token budgets (#39), its cache reads count against no budget either. Plan mode is not built unless an amendment of Art. VII is approved.
 
 ## Alternatives
 
@@ -134,11 +139,11 @@ The plan token sits in the sandbox, so the agent can read it, from Claude Code's
    - the model proxy forwarding a plan task's own credential;
    - token budgets;
    - the scanner rule.
-5. **Memory and messaging.** Decision 0001's memory adapter and its five tools, for both runtimes.
+5. **Memory and messaging.** Decision 0001's memory adapter and its five tools, for both runtimes. A required CI test shows that an agent on either runtime reaches memory and messages only through those tools, with the runtime's own memory off.
 
 ## Open questions
 
-- **Which lane owns this:** lane-0002, whose scope covers the session lifecycle, with a charter change; or a lane of its own.
+- **Which lane owns this:** settled. Lane-0002 builds it, under its criterion 6 (#44).
 - **A dollar cap:** whether Claude Code's command line has a dollar cap flag. Only an `error_max_budget_usd` result is documented [SDK-TS]. The model proxy's token budget doesn't depend on it.
 - **Token refresh:** whether a `setup-token` token needs `platform.claude.com` at runtime. If it does, plan mode can't refresh through the model route, and the build must say how it gets a new token.
 - **The input format:** the raw `stream-json` input format outside the SDK's types isn't documented. The build pins the version and tests it.

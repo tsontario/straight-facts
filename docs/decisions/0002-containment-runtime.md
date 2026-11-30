@@ -135,7 +135,7 @@ flowchart LR
      - input: the counted input plus a 10% margin, because `count_tokens` is an estimate, at the highest input-side rate for that prompt size, including cache writes;
      - output: `max_tokens` at the output rate for that tier.
 
-     Every billed token counts toward the token budget: input, output, cache writes, and cache reads.
+     Token budgets count input, cache writes and output. Cache reads cost money and count toward dollar budgets, not token budgets: they are most of a session's prompt tokens, about 90% in real runs, re-sent on every call and billed at a tenth of the input rate or less, so counting them would make token budgets bind long before money. The reservation still counts the whole input in tokens, because it can't know before the call which part the cache will serve.
   4. If any budget can't cover the reservation, the call is refused.
   5. The reservation is appended to the event log before the call is forwarded.
 - **Settlement, after the call.**
@@ -192,6 +192,7 @@ flowchart LR
   5. The control plane accepts a reply only from a roster handle (L-0004), and records the approver, the request id, the scope, and the expiry.
   6. An action runs only on an unexpired, matching approval, and its event cites that approval.
   7. A refusal blocks equivalent requests until the approver withdraws it. A new request for the same thing must cite the refusal.
+  8. A request's issue is closed once the request has an outcome: carried out, or not carried out because the approval expired or the action failed. It is also closed, with `reserved.failed` code `session_ended`, once its task's session has stopped (`sandbox.stopped` recorded after the request), because the control plane carries an approval out only while that session runs. This covers a request no approver has answered and one approved but not yet carried out. A refused request stays open, so its refusal can still be withdrawn. Replies are decided first within a pass, so a refusal written before the session stopped is recorded and keeps the issue open.
 - **Halt lifts** use the same channel.
 
 ### 6. Images (L-0028)

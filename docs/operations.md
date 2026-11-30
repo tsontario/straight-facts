@@ -44,7 +44,7 @@ A person runs one recorded task, with a real model, through the containment. The
 
 The command checks the task before it starts the model proxy, so a refused task never asks for the keychain's password. It prints the outcome, the pull request, the task's spend and its refusals. Run `bun src/approvals/cli.ts watch` alongside; this command doesn't run it.
 
-The command holds `runs/<task id>.lock` in the state directory until it exits, so one run of a task goes at a time. SIGINT or SIGTERM stops the task's session and records the run as interrupted; a second signal exits at once.
+The command holds the machine-wide lock `runs/active.lock` in the state directory, with its process id and task id, until it exits, so one run at a time goes on a machine, whatever its task. A second run command stops with an error naming the task of the first and the lock file. Each run's model proxy reads spend from the event log once, when it starts, so two runs at once could together exceed a lane's or the factory's budget (L-0027); the lock stays until the orchestrator runs every task under one proxy. A lock left behind by a run that no longer goes is removed by hand. SIGINT or SIGTERM stops the task's session and records the run as interrupted; a second signal exits at once.
 
 ## Images
 
