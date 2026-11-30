@@ -33,6 +33,11 @@ Today no task has run through that containment: every agent session is started b
    - A required CI test shows that a failing gate or a failing verdict keeps a task from being done.
 4. **Pull requests stay mergeable.** [Decision 0003](../docs/decisions/0003-branch-sync.md) is built: a task pull request that falls behind `main` is caught up, or handed to a resumed session to resolve. The tests listed in its build order are required CI checks.
 5. **Tasks start only within their limits.** The orchestrator starts no task that a halt covers ([L-0005](../laws/L-0005-halt.md)), or whose lane or factory budget is spent ([L-0027](../laws/L-0027-budgets.md)). A required CI test shows each refusal.
+6. **Agents run on omp or Claude Code, behind one interface.** [Decision 0006](../docs/decisions/0006-agent-runtimes.md) is built:
+   - Both runtimes take the same tasks, through one runtime interface. A required CI test fails any code outside it that names a runtime.
+   - A required CI test runs a task end to end on each runtime with a scripted model.
+   - A task can run on the approver's plan, once the amendments that decision names are approved.
+   - Agents on either runtime share memory and messages only through [decision 0001](../docs/decisions/0001-memory-and-messaging.md)'s tools, and a required CI test shows it.
 
 ## Scope
 
@@ -41,11 +46,13 @@ Today no task has run through that containment: every agent session is started b
 - the orchestrator: task records, scheduling, the session lifecycle, and retries within budget;
 - verifier sessions and gate runs;
 - branch sync (decision 0003) and resuming tasks;
-- noticing when `main` moves, and when a task's pull request needs attention.
+- noticing when `main` moves, and when a task's pull request needs attention;
+- agent runtimes (decision 0006), plan mode included;
+- decision 0001's memory adapter and its memory and messaging tools.
 
 **Out of scope:** anything those criteria don't need. That includes:
 - target repositories other than this one;
 - release tooling and production telemetry;
-- shared memory and messaging beyond what orchestration needs.
+- shared memory and messaging beyond decision 0001's adapter and tools.
 
 **Starts after** lane-0001 is close to meeting its criteria. Every merge needs an approver's approval ([L-0039](../laws/L-0039-merge-authority.md)), which [L-0037](../laws/L-0037-bootstrap-supervision.md)'s ending doesn't change.
