@@ -163,8 +163,8 @@ writes = ["**"]
 
 # Adds tests, and nothing else: it can't change the code under test. Existing tests must
 # pass unmodified; changing one makes the task a behavior change (L-0021 §3), to be
-# re-kinded. Only files under src/ whose names don't start with a dot: the strict
-# typecheck covers exactly those, while bun test also runs dot-named ones.
+# re-kinded. Only files under src/ whose names don't start with a dot: bun test runs
+# dot-named files, which the strict typecheck skips.
 [kinds.tests]
 produces = "code-change"
 gates = ["secret-scan", "checks", "tests-unchanged"]
