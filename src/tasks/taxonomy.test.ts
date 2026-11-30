@@ -61,7 +61,7 @@ const isProtected = (path: string): boolean => PROTECTED_PATHS[path] === true;
 describe("the shipped taxonomy", () => {
 	test("is valid; every kind needs the verifier and a secret scan suited to what it writes", async () => {
 		const taxonomy = await loadTaxonomy(TAXONOMY_PATH);
-		expect(taxonomy.kinds.size).toBe(10);
+		expect(taxonomy.kinds.size).toBe(11);
 		for (const kind of taxonomy.kinds.values()) {
 			const ids = kind.gates.map(gate => gate.id);
 			const scan = kind.writes.length > 0 ? "secret-scan" : "entry-secret-scan";
@@ -85,6 +85,13 @@ describe("the shipped taxonomy", () => {
 		expect(writesAllowed(kindOf(taxonomy, "governance"), ["src/main.ts"], isProtected)).toBe(false);
 		expect(writesAllowed(kindOf(taxonomy, "governance"), ["package.json"], isProtected)).toBe(false);
 		expect(writesAllowed(kindOf(taxonomy, "docs"), ["src/main.ts"], isProtected)).toBe(false);
+		expect(writesAllowed(kindOf(taxonomy, "tests"), ["src/model-proxy/ledger.test.ts"], isProtected)).toBe(true);
+		expect(writesAllowed(kindOf(taxonomy, "tests"), ["src/model-proxy/ledger.ts"], isProtected)).toBe(false);
+		// The strict typecheck covers only src/, and skips dot-named files there, which bun test
+		// still runs; a test file either way would skip half the checks gate.
+		for (const path of ["ledger.test.ts", "src/.ledger.test.ts", "src/model-proxy/.ledger.test.ts"]) {
+			expect(writesAllowed(kindOf(taxonomy, "tests"), [path], isProtected)).toBe(false);
+		}
 	});
 
 	test("every gate cites a law that exists", async () => {
