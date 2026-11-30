@@ -322,6 +322,14 @@ describe("the model proxy", () => {
 		expect(events("model.reserved")).toEqual([]);
 	});
 
+	test("checks its key with a token count, and reports Anthropic's status if it is refused", async () => {
+		start();
+		expect(await proxy?.checkKey(REQUEST.model)).toBeUndefined();
+		expect(received.map(request => [request.path, request.headers["x-api-key"] !== undefined])).toEqual([["/v1/messages/count_tokens", true]]);
+		behaviour = "count-fails";
+		expect(await proxy?.checkKey(REQUEST.model)).toBe(529);
+	});
+
 	test("settles a stream cut short at the full reservation", async () => {
 		behaviour = "truncated";
 		start();
