@@ -185,6 +185,7 @@ flowchart LR
   5. The control plane accepts a reply only from a roster handle (L-0004), and records the approver, the request id, the scope, and the expiry.
   6. An action runs only on an unexpired, matching approval, and its event cites that approval.
   7. A refusal blocks equivalent requests until the approver withdraws it. A new request for the same thing must cite the refusal.
+  8. A request's issue closes once the request has an outcome. An approval is carried out only while the task's session runs, so a request with no outcome, not refused, whose task's session has stopped since the request was made, fails with code `session_ended`; the issue says so and closes. This covers a request no approver has answered and one approved but not carried out. A request made in a later session is not affected by an earlier session's stop. A refused request stays open, so the approver can still withdraw the refusal.
 - **Halt lifts** use the same channel.
 
 ### 6. Images (L-0028)

@@ -18,6 +18,10 @@ import { actionJson, describeAction, equivalenceKey, parseAction, type ApprovalR
  * - A refusal binds (L-0006 §4): a later request for the same kind of action for the same
  *   task cites it, and only the approver who refused can approve it, which withdraws the
  *   refusal; or that approver replies `/withdraw` on the refused issue.
+ * - A request's issue closes once it has an outcome. One that is not refused and has none
+ *   when its task's session stops (`sandbox.stopped`) fails as `session_ended`, since the
+ *   control plane carries an approval out only while the session runs. A refused request
+ *   stays open, so its refusal can be withdrawn.
  * - A halt in force gets an issue of its own; `/lift` there lifts it (L-0005 §6).
  * - Pending interruptions are delivered once each (L-0032).
  *
@@ -43,6 +47,10 @@ export interface RequestRecord {
 	decision?: { readonly kind: "granted"; readonly approver: string; readonly comment: number; readonly until: string } | { readonly kind: "refused"; readonly approver: string; readonly comment: number };
 	withdrawn: boolean;
 	outcome?: "taken" | "failed";
+	/** Why the request failed, if its first outcome was `reserved.failed`. */
+	failure?: string;
+	/** The task's session stopped (`sandbox.stopped`) after this request was made, so nothing will carry it out. */
+	sessionEnded: boolean;
 	closed: boolean;
 }
 
@@ -67,6 +75,8 @@ export function channelState(log: EventLog, approvers: ReadonlySet<string>): Cha
 	const reportedHalts = new Set<number>();
 	const delivered = new Set<number>();
 	const handled = new Set<number>();
+	const requestedAt = new Map<string, number>();
+	const stoppedAt = new Map<string, number>();
 	for (const event of log.read()) {
 		const payload = event.payload;
 		if (!isRecord(payload)) continue;
@@ -81,7 +91,8 @@ export function channelState(log: EventLog, approvers: ReadonlySet<string>): Cha
 				continue;
 			}
 			const cites = Array.isArray(payload.cites) ? payload.cites.filter(cite => typeof cite === "string") : [];
-			const created: RequestRecord = { request: payload.request, issue: payload.issue, task: event.task, lane: event.lane, key: equivalenceKey(event.task, action), action, cites, withdrawn: false, closed: false };
+			const created: RequestRecord = { request: payload.request, issue: payload.issue, task: event.task, lane: event.lane, key: equivalenceKey(event.task, action), action, cites, withdrawn: false, sessionEnded: false, closed: false };
+			requestedAt.set(created.request, event.seq);
 			requests.set(created.request, created);
 			byIssue.set(created.issue, created);
 		} else if (approvers.has(event.actor) && record && comment !== undefined) {
@@ -90,7 +101,12 @@ export function channelState(log: EventLog, approvers: ReadonlySet<string>): Cha
 			else if (event.type === "approval.refused") record.decision = { kind: "refused", approver: event.actor, comment };
 			else if (event.type === "approval.withdrawn") record.withdrawn = true;
 		} else if (event.actor === "control-plane" && record && (event.type === "reserved.taken" || event.type === "reserved.failed")) {
-			record.outcome ??= event.type === "reserved.taken" ? "taken" : "failed";
+			if (record.outcome === undefined) {
+				record.outcome = event.type === "reserved.taken" ? "taken" : "failed";
+				if (typeof payload.code === "string") record.failure = payload.code;
+			}
+		} else if (event.actor === "control-plane" && event.type === "sandbox.stopped" && event.task) {
+			stoppedAt.set(event.task, event.seq);
 		} else if (event.actor === "control-plane" && event.type === "approvals.closed" && typeof payload.issue === "number") {
 			const closed = byIssue.get(payload.issue) ?? haltIssues.get(payload.issue);
 			if (closed) closed.closed = true;
@@ -105,6 +121,7 @@ export function channelState(log: EventLog, approvers: ReadonlySet<string>): Cha
 			handled.add(comment);
 		}
 	}
+	for (const record of requests.values()) record.sessionEnded = (stoppedAt.get(record.task) ?? 0) > (requestedAt.get(record.request) ?? 0);
 	return { requests, byIssue, haltIssues, reportedHalts, delivered, handled };
 }
 
@@ -300,7 +317,13 @@ export async function syncChannel(context: ChannelContext): Promise<void> {
 	for (const record of state.requests.values()) {
 		if (record.closed) continue;
 		if (record.outcome !== undefined) {
-			await guarded(record.issue, () => settle(record.issue, record.outcome === "taken" ? "Carried out." : "Not carried out: the approval expired, or the action failed. The task can ask again."));
+			await guarded(record.issue, () => settle(record.issue, outcomeText(record)));
+		} else if (record.sessionEnded && record.decision?.kind !== "refused") {
+			// Undecided, or approved but not carried out, and its session is over: nothing will carry it out.
+			log.append({ type: "reserved.failed", actor: "control-plane", task: record.task, lane: record.lane, payload: { request: record.request, code: "session_ended" } });
+			record.outcome = "failed";
+			record.failure = "session_ended";
+			await guarded(record.issue, () => settle(record.issue, outcomeText(record)));
 		} else if (record.decision?.kind === "granted" && !unexpired(record.decision.until, now)) {
 			// Granted, but its session never carried it out in time: it lapses.
 			log.append({ type: "reserved.failed", actor: "control-plane", task: record.task, lane: record.lane, payload: { request: record.request, code: "expired" } });
@@ -322,6 +345,13 @@ export async function syncChannel(context: ChannelContext): Promise<void> {
 		const unfinished = failed.filter(comment => !handled.has(comment.id)).map(comment => comment.updated.getTime());
 		context.cursor.since = new Date(Math.min(readThrough.getTime(), ...unfinished));
 	}
+}
+
+/** What the issue is told when a request is settled. */
+function outcomeText(record: RequestRecord): string {
+	if (record.outcome === "taken") return "Carried out.";
+	if (record.failure === "session_ended") return "Not carried out: the task's session ended, so nothing will carry this out. The task can ask again in a later session.";
+	return "Not carried out: the approval expired, or the action failed. The task can ask again.";
 }
 
 /** Acts on one approver's reply to a request. */

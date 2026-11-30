@@ -278,3 +278,65 @@ test("delivers each pending interruption once", async () => {
 	expect(issues.issues.get(1)?.body).toContain('"flag": "critical"');
 	expect(events("interruption.delivered")).toEqual([{ actor: "control-plane", interruption: 1, issue: 1 }]);
 });
+
+const stopSession = (taskId = "t-1"): void => {
+	log.append({ type: "sandbox.stopped", actor: "control-plane", task: taskId, lane: "lane-0001", payload: { reason: "stopped", exit_code: 0, wall_ms: 1 } });
+};
+
+test("closes an unanswered request once its task's session has stopped, recording session_ended first", async () => {
+	await requestApproval(context(), raise);
+	await sync();
+	expect(issues.issues.get(1)?.closed).toBe(false);
+	stopSession();
+	await sync();
+	const request = channelState(log, approvers).byIssue.get(1)?.request;
+	expect(events("reserved.failed")).toEqual([{ actor: "control-plane", request, code: "session_ended" }]);
+	expect(issues.issues.get(1)?.closed).toBe(true);
+	expect(issues.replies(1).at(-1)).toContain("session ended");
+	const types = [...log.read()].map(event => event.type);
+	expect(types.indexOf("reserved.failed")).toBeLessThan(types.lastIndexOf("approvals.closed"));
+	await sync();
+	expect(events("reserved.failed")).toHaveLength(1);
+});
+
+test("closes an approved request not yet carried out once its task's session has stopped", async () => {
+	await requestApproval(context(), raise);
+	issues.add(1, "@approver", "/approve until 2026-12-15");
+	await sync();
+	expect(issues.issues.get(1)?.closed).toBe(false);
+	stopSession();
+	await sync();
+	expect(events("reserved.failed")).toEqual([{ actor: "control-plane", request: channelState(log, approvers).byIssue.get(1)?.request, code: "session_ended" }]);
+	expect(issues.issues.get(1)?.closed).toBe(true);
+	expect(issues.replies(1).at(-1)).toContain("session ended");
+});
+
+test("keeps a refused request open after its task's session has stopped, so the refusal can be withdrawn", async () => {
+	await requestApproval(context(), raise);
+	issues.add(1, "@approver", "/refuse");
+	await sync();
+	stopSession();
+	await sync();
+	expect(events("reserved.failed")).toEqual([]);
+	expect(issues.issues.get(1)?.closed).toBe(false);
+	issues.add(1, "@approver", "/withdraw");
+	await sync();
+	expect(events("approval.withdrawn")).toHaveLength(1);
+	expect(issues.issues.get(1)?.closed).toBe(true);
+});
+
+test("leaves alone a request whose task's session has not stopped since it was made", async () => {
+	await requestApproval(context(), raise);
+	stopSession();
+	await sync();
+	// A later session of the same task asks again; another task's stop doesn't touch it.
+	await requestApproval(context(), { ...raise, action: { kind: "network_widen", hosts: ["example.com"], methods: [], readOnly: [] } });
+	stopSession("t-2");
+	await sync();
+	expect(issues.issues.get(1)?.closed).toBe(true);
+	expect(issues.issues.get(2)?.closed).toBe(false);
+	expect(events("reserved.failed")).toHaveLength(1);
+	stopSession();
+	await sync();
+	expect(issues.issues.get(2)?.closed).toBe(true);
+});
