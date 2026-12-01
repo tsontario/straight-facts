@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { existsSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, openSync, readSync, writeFileSync } from "node:fs";
 import { canonicalJson, type JsonValue } from "./canonical-json";
 
 /**
@@ -54,6 +54,12 @@ export interface EventLogOptions {
 export class EventLogError extends Error {
 	override readonly name = "EventLogError";
 }
+
+/** There is no file at the log's path: nothing has been recorded there. Any other failure to read the log is a plain `EventLogError`. */
+export class NoEventLogError extends EventLogError {}
+
+/** The first 16 bytes of every SQLite database file. */
+const SQLITE_HEADER = Buffer.from("SQLite format 3\0", "latin1");
 
 export const GENESIS_HASH = "0".repeat(64);
 
@@ -122,18 +128,30 @@ export class EventLogReader implements EventSource {
 	 * SQLite on macOS opens a WAL database read-only only if its `-wal` file exists. A
 	 * writer's close keeps that file there, but a log copied or restored without it couldn't
 	 * be opened. So when there is none, an empty `-wal` file is created, which SQLite reads as
-	 * a WAL holding nothing; an existing one is never touched, and one created here is removed
-	 * again, while still empty, if the open fails. On Linux SQLite creates the file itself.
-	 * The log file itself is not written.
+	 * a WAL holding nothing; an existing one is never touched, and none is ever removed: a
+	 * writer may already be using it. On Linux SQLite creates the file itself. Before creating
+	 * anything, the file must start with SQLite's header, so a file that isn't a database,
+	 * or one a writer has created but not yet begun, is refused and nothing is created beside
+	 * it. The log file itself is not written.
 	 */
 	static openReadOnly(path: string): EventLogReader {
 		const refuse = (error: unknown): EventLogError => new EventLogError(`cannot read the event log at ${path}: ${error instanceof Error ? error.message : String(error)}`);
-		if (!existsSync(path)) throw new EventLogError(`no event log at ${path}`);
-		const wal = `${path}-wal`;
-		let created = false;
+		if (!existsSync(path)) throw new NoEventLogError(`no event log at ${path}`);
+		let header: Buffer;
 		try {
-			writeFileSync(wal, "", { flag: "wx", mode: 0o600 });
-			created = true;
+			const file = openSync(path, "r");
+			try {
+				const buffer = Buffer.alloc(SQLITE_HEADER.length);
+				header = buffer.subarray(0, readSync(file, buffer, 0, buffer.length, 0));
+			} finally {
+				closeSync(file);
+			}
+		} catch (error) {
+			throw refuse(error);
+		}
+		if (!header.equals(SQLITE_HEADER)) throw new EventLogError(`not an event log: ${path} is not an SQLite database`);
+		try {
+			writeFileSync(`${path}-wal`, "", { flag: "wx", mode: 0o600 });
 		} catch (error) {
 			if (errorCode(error) !== "EEXIST") throw refuse(error);
 		}
@@ -145,8 +163,6 @@ export class EventLogReader implements EventSource {
 			return new EventLogReader(db);
 		} catch (error) {
 			db.close();
-			// Empty, it holds nothing a writer has put there since.
-			if (created && existsSync(wal) && statSync(wal).size === 0) rmSync(wal);
 			throw refuse(error);
 		}
 	}
