@@ -55,9 +55,9 @@ Source: `src/console/server.ts` (the server and its guards), `src/console/html.t
 
 - It listens on 127.0.0.1 only, and refuses any request whose `Host` is not exactly `127.0.0.1:<port>`, so open it at that address, not at `localhost`.
 - It answers GET, and POST to `/stop` only. A halt is accepted only from its own Stop page: the `Origin` must be its own, and the form must carry the token the server made when it started. A raised halt is answered with a redirect to the Stop page, which shows it, so reloading the page sends nothing again.
-- Its pages run no script, load nothing but its own stylesheet and icon, and name no other host: approval issues and pull requests are named by number ("approvals issue #41", "pull request #7"), and an address in recorded text is shown as "⟨address not shown⟩". `/api/<room>.json` returns the text as recorded.
+- Its pages run no script and load nothing but its own stylesheet and icon. No link, form, image or stylesheet reference on any page names another host: each is a path on the console, and the content security policy refuses loads from anywhere else. Approval issues and pull requests are named by number ("approvals issue #41", "pull request #7"), not linked. Recorded text is shown as recorded, escaped, so an address in it appears as text, never as a link.
 - A log or checkout that exists but can't be read is shown as a fault, with the reason, and never as "no event log".
-- The Stop page raises a halt through the same code as `factctl halt`. It reads only the roster to do so, so a charter or budget file that fails to load doesn't keep a halt from being raised. It does not lift a halt. It holds no credential.
+- The Stop page raises a halt through the same code as `factctl halt`. It reads only the roster and the log to do so, so a charter or budget file that fails to load doesn't keep a halt from being raised. A halt is recorded in the log, so while the log can't be written no halt can be raised, here or with `bun src/halt/cli.ts`; the page then says so and why. It does not lift a halt. It holds no credential.
 
 ## Approvals channel
 

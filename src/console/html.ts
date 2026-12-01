@@ -4,14 +4,11 @@
  * checkout is untrusted text (L-0026): an event's payload, a reason, a task's
  * instructions. Escaping by default means no page can forget to.
  *
- * The same step takes out any address with a scheme (`https://…`) from such text, so a page
- * names no other host (lane-0003 criterion 5), whatever the log holds. It is replaced by a
- * marker that says so; `/api/<room>.json` returns the text as recorded.
+ * Recorded text is shown as recorded, escaped, addresses included: as text it names a
+ * host but never links to or loads from one. Pages name no other host in what a browser
+ * follows or loads (lane-0003 criterion 5): every `href` and `action` is a path on the
+ * console, and the content security policy refuses any load from elsewhere.
  */
-
-/** What an address in recorded text is shown as. */
-export const ADDRESS_REMOVED = "⟨address not shown⟩";
-const ADDRESS = /[a-z][a-z0-9+.-]*:\/\/[^\s"'<>]*/gi;
 
 export class Html {
 	readonly #text: string;
@@ -36,9 +33,9 @@ export function html(strings: TemplateStringsArray, ...values: readonly Fragment
 	return new Html(text);
 }
 
-/** Text escaped for an element's content or a quoted attribute, with any address taken out. */
+/** Text escaped for an element's content or a quoted attribute. */
 export function escape(text: string): string {
-	return text.replace(ADDRESS, ADDRESS_REMOVED).replace(/[&<>"']/g, character => ESCAPES[character] ?? character);
+	return text.replace(/[&<>"']/g, character => ESCAPES[character] ?? character);
 }
 
 const ESCAPES: Readonly<Record<string, string>> = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };

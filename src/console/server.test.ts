@@ -77,31 +77,33 @@ function send(port: number, method: string, path: string, headers: Readonly<Reco
 	// Written, not ended: a half-closed request is dropped before it is answered.
 	const socket = connect(port, "127.0.0.1", () => socket.write(head + body));
 	socket.on("data", (chunk: Buffer) => chunks.push(chunk));
-	socket.on("error", reject);
-	socket.on("end", () => {
-		const raw = Buffer.concat(chunks);
-		const split = raw.indexOf("\r\n\r\n");
-		const [status = "", ...lines] = raw.subarray(0, split).toString("latin1").split("\r\n");
-		const parsed: Record<string, string> = {};
-		for (const line of lines) {
-			const at = line.indexOf(":");
-			parsed[line.slice(0, at).toLowerCase()] = line.slice(at + 1).trim();
-		}
-		let rest = raw.subarray(split + 4);
-		if (parsed["transfer-encoding"] === "chunked") {
-			const parts: Buffer[] = [];
-			for (;;) {
-				const end = rest.indexOf("\r\n");
-				const size = Number.parseInt(rest.subarray(0, end).toString("latin1"), 16);
-				if (!(size > 0)) break;
-				parts.push(rest.subarray(end + 2, end + 2 + size));
-				rest = rest.subarray(end + 2 + size + 2);
-			}
-			rest = Buffer.concat(parts);
-		}
-		resolve({ status: Number(status.split(" ")[1]), headers: parsed, body: rest.toString("utf8") });
-	});
+	// A server may answer and then reset a connection whose body it won't read: what arrived is the answer.
+	socket.on("error", error => (chunks.length > 0 ? resolve(parseAnswer(Buffer.concat(chunks))) : reject(error)));
+	socket.on("end", () => resolve(parseAnswer(Buffer.concat(chunks))));
 	return promise;
+}
+
+function parseAnswer(raw: Buffer): Answer {
+	const split = raw.indexOf("\r\n\r\n");
+	const [status = "", ...lines] = raw.subarray(0, split).toString("latin1").split("\r\n");
+	const parsed: Record<string, string> = {};
+	for (const line of lines) {
+		const at = line.indexOf(":");
+		parsed[line.slice(0, at).toLowerCase()] = line.slice(at + 1).trim();
+	}
+	let rest = raw.subarray(split + 4);
+	if (parsed["transfer-encoding"] === "chunked") {
+		const parts: Buffer[] = [];
+		for (;;) {
+			const end = rest.indexOf("\r\n");
+			const size = Number.parseInt(rest.subarray(0, end).toString("latin1"), 16);
+			if (!(size > 0)) break;
+			parts.push(rest.subarray(end + 2, end + 2 + size));
+			rest = rest.subarray(end + 2 + size + 2);
+		}
+		rest = Buffer.concat(parts);
+	}
+	return { status: Number(status.split(" ")[1]), headers: parsed, body: rest.toString("utf8") };
 }
 
 const get = (console: RunningConsole, path: string, headers?: Record<string, string>): Promise<Answer> => send(console.port, "GET", path, headers);
@@ -205,8 +207,10 @@ describe("the console's guards", () => {
 		const console = serve();
 		const token = await tokenFromStopPage(console);
 		const before = stateFiles();
-		const answer = await haltForm(console, { token, scope: GUARD_SCOPE, by: APPROVER, reason: "x".repeat(17_000) });
-		expect(answer.status).toBe(413);
+		// The server answers 413 and may cut the connection while the body is still being sent; either way nothing gets through.
+		const answer = await haltForm(console, { token, scope: GUARD_SCOPE, by: APPROVER, reason: "x".repeat(17_000) }).catch((error: NodeJS.ErrnoException) => ({ status: 0, headers: {}, body: String(error.code) }));
+		expect([413, 0]).toContain(answer.status);
+		if (answer.status === 0) expect(["ECONNRESET", "EPIPE"]).toContain(answer.body);
 		expect(stateFiles()).toEqual(before);
 	});
 
@@ -378,16 +382,57 @@ describe("the console's rooms", () => {
 		}
 	});
 
-	test("pages and the stylesheet name no host at all: no address, and no link off the console", async () => {
-		const console = serve();
-		for (const path of [...ROOMS, "/console.css"]) {
-			const { body } = await get(console, path);
-			expect([path, body.match(/<script|@import|url\(|\bsrc=|\bstyle=|:\/\//i)?.[0]]).toEqual([path, undefined]);
-			for (const match of body.matchAll(/\b(?:href|action)="([^"]*)"/g)) expect([path, match[1]?.startsWith("/")]).toEqual([path, true]);
+	/** Every attribute a browser follows or loads from, on every tag, and every value it has. */
+	function addressesIn(page: string): { name: string; value: string }[] {
+		const found: { name: string; value: string }[] = [];
+		for (const tag of page.matchAll(/<[a-z][a-z0-9-]*\b([^>]*)>/gi)) {
+			for (const attribute of (tag[1] ?? "").matchAll(/([a-z:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi)) {
+				const name = (attribute[1] ?? "").toLowerCase();
+				if (["href", "src", "srcset", "action", "formaction", "poster", "data", "background", "ping", "xlink:href", "style"].includes(name)) found.push({ name, value: attribute[2] ?? attribute[3] ?? attribute[4] ?? "" });
+				if (name === "http-equiv") found.push({ name, value: /content\s*=\s*"([^"]*)"/i.exec(tag[1] ?? "")?.[1] ?? "" });
+			}
 		}
-		// The ledger shows recorded text; an address in it is replaced, and the JSON keeps it as recorded.
-		expect((await get(console, "/ledger")).body).toContain("⟨address not shown⟩");
-		expect((await get(console, "/api/ledger.json")).body).toContain("https://github.com/owner/repo/pull/7");
+		return found;
+	}
+
+	/** Whether a page names another host anywhere a browser follows or loads from. */
+	function namesAnotherHost(page: string): string[] {
+		return addressesIn(page)
+			.filter(({ name, value }) => (name === "http-equiv" ? /url\s*=/i.test(value) : name === "style" || !value.startsWith("/") || value.startsWith("//")))
+			.map(({ name, value }) => `${name}=${value}`);
+	}
+
+	test("no page names another host where a browser follows or loads from: every link and form is a path here", async () => {
+		const cp = { actor: "control-plane", lane: "lane-a", task: "t-1" } as const;
+		const addresses = '<a href="https://evil.example/">x</a> //evil.example data:text/html,hi mailto:a@evil.example';
+		const console = serve([
+			...EVENTS,
+			{ ...cp, type: "change.submitted", payload: { commit: "c2", pull_request: `https://evil.example/pull/9 ${addresses}` } },
+			{ type: "interruption.pending", actor: "control-plane", payload: { category: addresses, decision: addresses, options: [addresses], recommendation: addresses, evidence: { note: addresses } } },
+		]);
+		for (const path of [...ROOMS, "/task/t-1"]) {
+			const { body } = await get(console, path);
+			expect([path, namesAnotherHost(body)]).toEqual([path, []]);
+			expect([path, addressesIn(body).length > 0]).toEqual([path, true]);
+			expect([path, /<script|<iframe|<object|<embed|<base/i.test(body)]).toEqual([path, false]);
+		}
+		const css = (await get(console, "/console.css")).body;
+		expect([...css.matchAll(/url\(([^)]*)\)/gi)].map(match => match[1])).toEqual([]);
+		expect(css).not.toMatch(/@import/i);
+		// Recorded text is shown as recorded, escaped: an address in it is text, never a link.
+		const ledgerPage = (await get(console, "/ledger")).body;
+		expect(ledgerPage).toContain("https://github.com/owner/repo/pull/7");
+		expect(ledgerPage).toContain("&lt;a href=\\&quot;https://evil.example/\\&quot;&gt;");
+	});
+
+	test("a halt it was asked to show is shown in force, or as since lifted", async () => {
+		const console = serve();
+		const inForce = await get(console, "/stop?raised=17");
+		expect(inForce.body).toContain("(event 17): recorded as halt.raised. It is in force");
+		const lifted = await get(console, "/stop?raised=18");
+		expect(lifted.body).toContain("(event 18): recorded as halt.raised. It has since been lifted.");
+		expect(lifted.body).not.toContain("It is in force");
+		expect((await get(console, "/stop?raised=3")).body).not.toContain("recorded as halt.raised");
 	});
 
 	test("escapes every text the log and the checkout give it", async () => {
@@ -433,6 +478,25 @@ describe("the console's rooms", () => {
 		expect((await get(console, "/api/floor.json")).status).toBe(500);
 		const stop = await get(console, "/stop");
 		expect([stop.status, stop.body.includes("is not an SQLite database"), stop.body.includes('<input name="scope" required')]).toEqual([200, true, true]);
+		expect(stop.body).toContain("The event log can't be read (");
+		expect(stop.body).toContain("one may not be recordable until it can be written again");
+		expect(stop.body).not.toContain("still works");
+	});
+
+	test("a halt the roster or the log keeps from being recorded is refused with the reason, never a bare error", async () => {
+		const failing = startConsole({ ...context(), port: 0, openLog: () => { throw new Error("disk full"); } });
+		running = failing;
+		mkdirSync(stateDir, { recursive: true });
+		recordLog(logPath);
+		const token = await tokenFromStopPage(failing);
+		const noLog = await haltForm(failing, { token, scope: GUARD_SCOPE, by: APPROVER, reason: "" });
+		expect([noLog.status, noLog.body.includes("No halt raised: a halt is recorded in the event log, and the log can&#39;t be written: disk full")]).toEqual([400, true]);
+		await failing.stop();
+		const console = serve(null);
+		rmSync(join(root, "APPROVERS.md"));
+		const noRoster = await haltForm(console, { token: await tokenFromStopPage(console), scope: GUARD_SCOPE, by: APPROVER, reason: "" });
+		expect([noRoster.status, noRoster.body.includes("No halt raised: the approver roster can&#39;t be read")]).toEqual([400, true]);
+		expect(readLog(logPath).head).toBe(EVENTS.length);
 	});
 
 	test.skipIf(process.getuid?.() === 0)("a log it may not read is a fault too", async () => {
@@ -492,8 +556,36 @@ describe.skipIf(!dockerAvailable)("the console and a running sandbox", () => {
 		mkdirSync(workspace);
 	}, 600_000);
 
-	afterAll(() => {
-		Bun.spawnSync(["docker", "rm", "--force", `sf-sandbox-${taskId}`], { stdout: "ignore", stderr: "ignore" });
+	/** Docker, for cleaning up; returns whether the command succeeded and what it printed. */
+	function docker(...args: string[]): { ok: boolean; out: string } {
+		const result = Bun.spawnSync(["docker", ...args], { stdout: "pipe", stderr: "pipe" });
+		return { ok: result.exitCode === 0, out: result.stdout.toString().trim() };
+	}
+
+	/** Removes the task's sandbox and gateway, and waits until Docker no longer lists them: a network can't go while a container is on it. */
+	async function removeContainers(): Promise<void> {
+		const names = [`sf-sandbox-${taskId}`, `sf-gateway-${taskId}`];
+		for (const name of names) docker("rm", "--force", name);
+		const deadline = performance.now() + 60_000;
+		const listed = (): string[] => names.filter(name => docker("ps", "--all", "--quiet", "--filter", `name=^/${name}$`).out !== "");
+		while (listed().length > 0) {
+			if (performance.now() > deadline) throw new Error(`containers still there after removal: ${listed().join(", ")}`);
+			// Docker removes a --rm container in its own time and says nothing when it is done.
+			await Bun.sleep(200);
+		}
+	}
+
+	/** Removes the task's two networks, and fails the test if either is still there. */
+	function removeNetworks(): void {
+		for (const name of [`sf-task-${taskId}`, `sf-egress-${taskId}`]) {
+			if (docker("network", "inspect", name).ok) docker("network", "rm", name);
+			if (docker("network", "inspect", name).ok) throw new Error(`docker network ${name} was left behind`);
+		}
+	}
+
+	afterAll(async () => {
+		await removeContainers();
+		removeNetworks();
 		rmSync(shared, { recursive: true, force: true });
 	});
 
@@ -508,8 +600,10 @@ describe.skipIf(!dockerAvailable)("the console and a running sandbox", () => {
 	}
 
 	afterEach(async () => {
+		await removeContainers();
 		await network?.stop();
 		network = undefined;
+		removeNetworks();
 	});
 
 	test("the Stop page raises a halt before anything is recorded, creating the log", async () => {
@@ -528,7 +622,8 @@ describe.skipIf(!dockerAvailable)("the console and a running sandbox", () => {
 		expect([floorPage.status, floorPage.body.includes("The factory&#39;s state can&#39;t be read"), floorPage.body.includes("The Stop page still raises a halt.")]).toEqual([500, true, true]);
 		const page = await get(console, "/stop");
 		expect(page.status).toBe(200);
-		expect(page.body).toContain("The halt doesn't need it: raising one still works.");
+		expect(page.body).toContain("The checkout can't be read (");
+		expect(page.body).toContain("Raising a halt needs only the approver roster");
 		expect(page.body).toContain('<input name="scope" required');
 		const scope = `repo:sf-console-test/broken-${pid}`;
 		const answer = await haltForm(console, { token: await tokenFromStopPage(console), scope, by: APPROVER, reason: "checkout broken" });
@@ -628,8 +723,15 @@ describe.skipIf(chrome === undefined)("the Stop page in a real browser (headless
 			})()`);
 			expect(filled).toBe(true);
 			await until(() => readLog(logPath).events.some(event => event.type === "halt.raised" && event.actor === APPROVER && JSON.stringify(event.payload) === JSON.stringify({ reason: "from a browser", scope })), 30_000);
-			// With Docker the kill succeeds and the browser follows the redirect; without it, the page says the halt was recorded and the kill failed.
-			await until(async () => String(await page("document.body ? document.body.innerText : ''")).includes("recorded as halt.raised"), 30_000);
+			const raised = readLog(logPath).events.findLast(event => event.type === "halt.raised")?.seq;
+			if (dockerAvailable) {
+				// The kill succeeds, so the server redirects and the browser follows it.
+				await until(async () => (await page("location.search")) === `?raised=${raised}`, 30_000);
+				expect(String(await page("document.body.innerText"))).toContain("It is in force");
+			} else {
+				// The kill fails without Docker: the page says the halt was recorded and did not finish.
+				await until(async () => String(await page("document.body ? document.body.innerText : ''")).includes("But it did not finish"), 30_000);
+			}
 		} finally {
 			await browser.close();
 		}

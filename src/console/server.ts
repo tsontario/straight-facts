@@ -2,14 +2,15 @@ import { timingSafeEqual } from "node:crypto";
 import { join } from "node:path";
 import { loadApprovers } from "../control-plane/roster";
 import { EventLogError, NoEventLogError, type EventLog, type LoggedEvent } from "../event-log/event-log";
-import { HaltError, raiseHaltAsApprover } from "../halt/halt";
+import { raiseHaltAsApprover } from "../halt/halt";
 import { CheckoutError, loadCheckout } from "../read-model/checkout";
 import { readInput } from "../read-model/input";
 import { ReplayError } from "../read-model/log";
 import { desk, floor, halt, lane, ledger, ProjectionError, rules, task, type ReadModelInput } from "../read-model/projections";
 import type { LedgerFilter } from "../read-model/types";
 import type { Html } from "./html";
-import { deskPage, errorPage, faviconSvg, floorPage, lanePage, ledgerPage, missingLogPage, rulesPage, stopPage, taskPage, type Frame, type HaltResult, type Room } from "./render";
+import { deskPage, errorPage, faviconSvg, floorPage, lanePage, ledgerPage, missingLogPage, rulesPage, stopPage, taskPage, type FaultPart, type Frame, type HaltResult, type Room } from "./render";
+import { isRecord } from "../util/guards";
 
 /**
  * The console's server (decision 0005 §3): it serves the read model's projections as
@@ -76,7 +77,7 @@ class Refusal extends Error {
  * has been recorded; or a fault, a log or checkout that exists and can't be read, which is
  * never shown as "nothing recorded" (L-0003).
  */
-type State = { readonly kind: "read"; readonly read: ReadModelInput } | { readonly kind: "missing" } | { readonly kind: "fault"; readonly message: string };
+type State = { readonly kind: "read"; readonly read: ReadModelInput } | { readonly kind: "missing" } | { readonly kind: "fault"; readonly part: FaultPart; readonly message: string };
 
 export function startConsole(options: ConsoleOptions): RunningConsole {
 	const token = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("hex");
@@ -179,7 +180,8 @@ export function startConsole(options: ConsoleOptions): RunningConsole {
 		} catch (error) {
 			if (error instanceof NoEventLogError) return { kind: "missing" };
 			if (error instanceof ReplayError) throw new Refusal(400, error.message);
-			if (error instanceof EventLogError || error instanceof CheckoutError) return { kind: "fault", message: error.message };
+			if (error instanceof EventLogError) return { kind: "fault", part: "log", message: error.message };
+			if (error instanceof CheckoutError) return { kind: "fault", part: "checkout", message: error.message };
 			throw error;
 		}
 	}
@@ -194,15 +196,15 @@ export function startConsole(options: ConsoleOptions): RunningConsole {
 	}
 
 	/**
-	 * The Stop page. A halt works without the rest of the factory (L-0005): when the log or
-	 * the checkout can't be read, the page still offers the halt, with a scope typed in, and
-	 * says why it can't show what is in force. `?raised=<event>` shows the halt a POST just
-	 * recorded, which the POST redirects to.
+	 * The Stop page. A halt needs only the roster and a log it can write (L-0005): when the
+	 * checkout can't be read, the page still offers the halt, with a scope typed in; when the
+	 * log can't be read, it says a halt may not be recordable either. `?raised=<event>` shows
+	 * the halt a POST just recorded, which the POST redirects to.
 	 */
 	async function stop(url: URL, at: number | undefined, result?: HaltResult): Promise<Response> {
 		const status = result === undefined ? 200 : result.kind === "refused" ? 400 : 500;
 		const state = await readState(at);
-		if (state.kind === "fault") return html(stopPage(frameOf(state, at), { unread: state.message }, token, result), status);
+		if (state.kind === "fault") return html(stopPage(frameOf(state, at), { part: state.part, unread: state.message }, token, result), status);
 		let read: ReadModelInput;
 		if (state.kind === "missing") {
 			try {
@@ -210,19 +212,23 @@ export function startConsole(options: ConsoleOptions): RunningConsole {
 				read = { log: { events: [], at: 0, head: 0, chain: { ok: true, count: 0 } }, checkout: await loadCheckout(options.checkoutRoot), asOf: options.now() };
 			} catch (error) {
 				if (!(error instanceof CheckoutError)) throw error;
-				return html(stopPage({ floor: undefined, at, fault: error.message }, { unread: error.message }, token, result), status);
+				return html(stopPage({ floor: undefined, at, fault: error.message }, { part: "checkout", unread: error.message }, token, result), status);
 			}
 			return html(stopPage({ floor: undefined, at }, halt(read), token, result), status);
 		}
 		read = state.read;
+		const projection = halt(read);
 		const raised = eventParam(url, "raised");
 		const event = raised === undefined ? undefined : read.log.events.find(candidate => candidate.seq === raised && candidate.type === "halt.raised");
-		return html(stopPage(frameOf(state, at), halt(read), token, result ?? (event === undefined ? undefined : { kind: "raised", event })), status);
+		const scope = event !== undefined && isRecord(event.payload) ? event.payload.scope : undefined;
+		const shown: HaltResult | undefined = result ?? (event === undefined ? undefined : { kind: "raised", event, inForce: projection.inForce.some(entry => entry.scope === scope) });
+		return html(stopPage(frameOf(state, at), projection, token, shown), status);
 	}
 
 	/**
 	 * A halt from the Stop page: its own origin, its token, then the halt's own checks. A
 	 * raised halt is answered with a redirect to the Stop page, so reloading it sends nothing.
+	 * Whatever fails, the page says what it is known to have done, and nothing more.
 	 */
 	async function raise(request: Request): Promise<Response> {
 		if (request.headers.get("origin") !== origin) throw new Refusal(403, "a halt is accepted only from this console's own Stop page");
@@ -232,27 +238,40 @@ export function startConsole(options: ConsoleOptions): RunningConsole {
 		const scope = (form.get("scope") ?? "").trim();
 		const by = (form.get("by") ?? "").trim();
 		const reason = form.get("reason") ?? "";
+		const stopUrl = new URL(`${origin}/stop`);
+		const refuse = (message: string): Promise<Response> => stop(stopUrl, undefined, { kind: "refused", message });
 		// Only the roster, as the halt command reads it: a charter or budget file that fails to
 		// load must not keep a halt from being raised (L-0005).
-		const approvers = await loadApprovers(join(options.checkoutRoot, "APPROVERS.md"));
-		const log = options.openLog();
-		const before = log.head();
+		let approvers: ReadonlySet<string>;
+		try {
+			approvers = await loadApprovers(join(options.checkoutRoot, "APPROVERS.md"));
+		} catch (error) {
+			return refuse(`the approver roster can't be read, so no handle can be checked: ${messageOf(error)}`);
+		}
+		let log: EventLog;
+		let before: number;
+		try {
+			log = options.openLog();
+			before = log.head();
+		} catch (error) {
+			return refuse(`a halt is recorded in the event log, and the log can't be written: ${messageOf(error)}. When it can, raise the halt here or with bun src/halt/cli.ts`);
+		}
 		let failure: string | undefined;
 		try {
 			await raiseHaltAsApprover({ log, approvers, haltDir: options.haltDir }, scope, by, reason);
 		} catch (error) {
-			if (!(error instanceof HaltError)) throw error;
-			failure = error.message;
+			failure = messageOf(error);
 		}
 		// The halt this request recorded, if it got that far: raiseHalt records before it kills.
 		let recorded: LoggedEvent | undefined;
 		try {
 			recorded = [...log.read(before + 1)].find(event => event.type === "halt.raised" && event.actor === by);
+		} catch (error) {
+			return stop(stopUrl, undefined, { kind: "unknown", message: `${failure === undefined ? "" : `${failure}; and `}the log can't be read back: ${messageOf(error)}` });
 		} finally {
 			log.close();
 		}
-		const stopUrl = new URL(`${origin}/stop`);
-		if (recorded === undefined) return stop(stopUrl, undefined, { kind: "refused", message: failure ?? "nothing was recorded" });
+		if (recorded === undefined) return refuse(failure ?? "nothing was recorded");
 		if (failure !== undefined) return stop(stopUrl, undefined, { kind: "partial", event: recorded, message: failure });
 		return new Response(null, { status: 303, headers: { ...SECURITY_HEADERS, location: `/stop?raised=${recorded.seq}` } });
 	}
@@ -311,4 +330,8 @@ function ledgerFilter(url: URL, defaultLimit: number | undefined): LedgerFilter 
 
 function text(status: number, body: string): Response {
 	return new Response(body, { status, headers: { ...SECURITY_HEADERS, "content-type": "text/plain; charset=utf-8", ...(status === 405 ? { allow: "GET, POST" } : {}) } });
+}
+
+function messageOf(error: unknown): string {
+	return error instanceof Error ? error.message : String(error);
 }

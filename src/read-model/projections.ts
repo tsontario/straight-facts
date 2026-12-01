@@ -102,7 +102,12 @@ export function floor(input: ReadModelInput): FloorProjection {
 		...replay.halts.map(halt => ({ color: "red" as const, text: `halt in force: ${halt.scope}`, seq: halt.seq })),
 		...budgetReasons("the factory's", budget, window, true),
 		...desk.waitingOnYou.filter(slip => slip.kind === "interruption").map(slip => ({ color: "blue" as const, text: `interruption: ${slip.category}; no answer recorded`, seq: slip.seq })),
-		...lanes.filter(lane => lane.lamp.color !== "white").map(lane => ({ color: lane.lamp.color, text: `${lane.id}: ${LAMP_WORDS[lane.lamp.color]}` })),
+		// Each lit lane by the first of its own reasons that gives its colour, with that reason's event.
+		...lanes.flatMap(lane => {
+			if (lane.lamp.color === "white") return [];
+			const first = lane.lamp.reasons.find(reason => reason.color === lane.lamp.color);
+			return [{ color: lane.lamp.color, text: `${lane.id}: ${first?.text ?? LAMP_WORDS[lane.lamp.color]}`, ...(first?.seq === undefined ? {} : { seq: first.seq }) }];
+		}),
 	];
 	return {
 		version: PROJECTION_VERSION,

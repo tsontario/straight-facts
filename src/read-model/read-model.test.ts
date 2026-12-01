@@ -145,7 +145,7 @@ const laneC: LaneLine = {
 describe("the read model, rebuilt from a recorded log", () => {
 	test("the Floor: every lane's line, the factory's halt, budget, supervision and lamp", () => {
 		expect(floor(input())).toEqual({
-			version: 1,
+			version: 2,
 			room: "floor",
 			log: { at: 21, head: 21, atTime: eventTime(21), chain: chain21 },
 			asOf: AS_OF.toISOString(),
@@ -154,8 +154,8 @@ describe("the read model, rebuilt from a recorded log", () => {
 				reasons: [
 					{ color: "red", text: "halt in force: lane:lane-b", seq: 17 },
 					{ color: "blue", text: "interruption: image_pin_stale; no answer recorded", seq: 15 },
-					{ color: "blue", text: "lane-a: needs you" },
-					{ color: "red", text: "lane-b: stopped" },
+					{ color: "blue", text: "lane-a: t-1: approval requested on issue #41" },
+					{ color: "red", text: "lane-b: halt in force: lane:lane-b", seq: 17 },
 				],
 			},
 			// The factory halt was lifted by an approver; the lift by someone off the roster lifts nothing.
@@ -211,7 +211,7 @@ describe("the read model, rebuilt from a recorded log", () => {
 	test("a lane's screen: its line and its charter as written", () => {
 		const projection = lane(input(), "lane-a");
 		expect(projection).toEqual({
-			version: 1,
+			version: 2,
 			room: "lane",
 			log: { at: 21, head: 21, atTime: eventTime(21), chain: chain21 },
 			asOf: AS_OF.toISOString(),
@@ -231,7 +231,7 @@ describe("the read model, rebuilt from a recorded log", () => {
 
 	test("a task's traveler: what was recorded, each state with its event, sessions, spend and pull request", () => {
 		expect(task(input(), "t-1")).toEqual({
-			version: 1,
+			version: 2,
 			room: "task",
 			log: { at: 21, head: 21, atTime: eventTime(21), chain: chain21 },
 			asOf: AS_OF.toISOString(),
@@ -287,7 +287,7 @@ describe("the read model, rebuilt from a recorded log", () => {
 			{ type: "approval.granted", actor: APPROVER, lane: "lane-a", task: "t-2", payload: { request: "req-2", comment: 900, until: "2026-12-05" } },
 		];
 		expect(desk(input(undefined, granted))).toEqual({
-			version: 1,
+			version: 2,
 			room: "desk",
 			log: { at: 23, head: 23, atTime: eventTime(23), chain: { ok: true, count: 23 } },
 			waitingOnYou: [
@@ -331,7 +331,7 @@ describe("the read model, rebuilt from a recorded log", () => {
 
 	test("the Stop room: the halts in force, the scopes, and the sessions a halt would stop", () => {
 		expect(halt(input())).toEqual({
-			version: 1,
+			version: 2,
 			room: "halt",
 			log: { at: 21, head: 21, atTime: eventTime(21), chain: chain21 },
 			inForce: [{ scope: "lane:lane-b", by: APPROVER, reason: "beta misbehaves", seq: 17, ts: eventTime(17) }],

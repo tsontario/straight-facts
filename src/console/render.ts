@@ -51,9 +51,13 @@ export interface Frame {
  * redirect; one recorded whose kill or halt file then failed; or one the halt refused.
  */
 export type HaltResult =
-	| { readonly kind: "raised"; readonly event: LoggedEvent }
+	| { readonly kind: "raised"; readonly event: LoggedEvent; readonly inForce: boolean }
 	| { readonly kind: "partial"; readonly event: LoggedEvent; readonly message: string }
-	| { readonly kind: "refused"; readonly message: string };
+	| { readonly kind: "refused"; readonly message: string }
+	| { readonly kind: "unknown"; readonly message: string };
+
+/** Which part of the factory's state can't be read: the event log, or the checkout. */
+export type FaultPart = "log" | "checkout";
 
 const FACTCTL = "bun src/factctl/factctl.ts";
 /** Live rooms reload themselves; the brief's refresh, without script. */
@@ -256,13 +260,13 @@ export function rulesPage(frame: Frame, projection: RulesProjection): Html {
 	return layout(frame, "rules", "Rulebook", body, command(["rules"], undefined), false);
 }
 
-/** The Stop page, from the halt's projection; or, when the log or checkout can't be read, `unread` says why and the scope is typed in. */
-export function stopPage(frame: Frame, projection: HaltProjection | { readonly unread: string }, token: string, result: HaltResult | undefined): Html {
+/** The Stop page, from the halt's projection; or, when the log or checkout can't be read, which of them and why, with the scope typed in. */
+export function stopPage(frame: Frame, projection: HaltProjection | { readonly part: FaultPart; readonly unread: string }, token: string, result: HaltResult | undefined): Html {
 	const known = "inForce" in projection ? projection : undefined;
 	const body = html`
 		<div class="room-title"><h1>Stop</h1><span class="sub">${known === undefined ? "what is in force can't be read" : known.inForce.length === 0 ? "no halt in force" : html`${lampWith("red")} halted: ${known.inForce.map(halt => halt.scope).join(", ")}`}</span></div>
 		${result === undefined ? undefined : haltBanner(result)}
-		${known === undefined && "unread" in projection ? html`<div class="banner banner-bad">The read model can't read the factory's state (${projection.unread}). The halt doesn't need it: raising one still works.</div>` : undefined}
+		${known === undefined && "unread" in projection ? unreadBanner(projection.part, projection.unread) : undefined}
 		<article class="paper sheet stop">
 			<h2>Raise a halt</h2>
 			<p class="faint">A halt is recorded in the event log as halt.raised, written to the halt file every gateway reads, and every container in its scope is killed. It is the same halt as <span class="mono">factctl halt</span>.</p>
@@ -548,12 +552,21 @@ function firstReason(lamp: Lamp): Fragment {
 
 function haltBanner(result: HaltResult): Html {
 	if (result.kind === "refused") return html`<div class="banner banner-bad">No halt raised: ${result.message}</div>`;
+	if (result.kind === "unknown") return html`<div class="banner banner-bad">Whether a halt was recorded is not known: ${result.message}. <span class="mono">bun src/factctl/factctl.ts halt status</span> says what is in force.</div>`;
 	const payload = isRecord(result.event.payload) ? result.event.payload : {};
 	const scope = typeof payload.scope === "string" ? payload.scope : "";
 	const raised = html`Halt raised on <span class="mono">${scope}</span> by ${result.event.actor}, ${time(result.event.ts)} (event ${result.event.seq}): recorded as halt.raised.`;
-	return result.kind === "raised"
-		? html`<div class="banner banner-ok">${lampWith("red")} ${raised} See it under "In force now".</div>`
-		: html`<div class="banner banner-bad">${lampWith("red")} ${raised} But it did not finish: ${result.message}</div>`;
+	if (result.kind === "partial") return html`<div class="banner banner-bad">${lampWith("red")} ${raised} But it did not finish: ${result.message}</div>`;
+	return result.inForce
+		? html`<div class="banner banner-ok">${lampWith("red")} ${raised} It is in force: see "In force now".</div>`
+		: html`<div class="banner">${raised} It has since been lifted.</div>`;
+}
+
+/** Which part can't be read, and what that means for raising a halt. */
+function unreadBanner(part: FaultPart, reason: string): Html {
+	return part === "checkout"
+		? html`<div class="banner banner-bad">The checkout can't be read (${reason}). Raising a halt needs only the approver roster, <span class="mono">APPROVERS.md</span>, and the event log, so it still works while those can be read.</div>`
+		: html`<div class="banner banner-bad">The event log can't be read (${reason}). A halt is recorded in that log, so one may not be recordable until it can be written again; if a halt is refused, this page says why. Then raise it here or with <span class="mono">bun src/halt/cli.ts</span>.</div>`;
 }
 
 function eventLink(seq: number, taskId: string): Html {

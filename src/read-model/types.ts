@@ -12,7 +12,8 @@ import type { TaskState } from "../orchestrator/state";
  * `"not recorded"`, never 0 and never a guess (L-0003 §5).
  */
 
-export const PROJECTION_VERSION = 1;
+/** 2: the task projection's `recorded.deadline`, and each lit lane's own first reason on the Floor's lamp. */
+export const PROJECTION_VERSION = 2;
 
 export const NOT_RECORDED = "not recorded";
 export type NotRecorded = typeof NOT_RECORDED;
