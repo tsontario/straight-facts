@@ -28,14 +28,20 @@ import { forbiddenPaths, handBack, newOutsideImages, protectedCoreAt, taskBranch
  *    the workflow rule. A clean merge follows renames, so a task's edit to a file `main`
  *    moved lands at the new path, which the kind may not write;
  * 5. checks the halt again, pushes the merge to the branch, a fast-forward, and records
- *    `change.synced`; then, if the task's session is running, hands the merge back to the
- *    sandbox, as a lockfile rewrite is;
+ *    `change.synced`, with the branch head it merged `main` into; then, if the task's
+ *    session is running, hands the merge back to the sandbox, as a lockfile rewrite is;
  * 6. if the merge isn't clean, or its net change fails those checks, records
  *    `change.conflicted`, once per `main` commit and branch head, and leaves the branch
- *    alone. Resolving the conflict is an agent's (§5).
+ *    alone. Resolving the conflict is an agent's (§5): the orchestrator starts a
+ *    `conflict` session for it (decision 0007 §5).
+ *
+ * The orchestrator calls it for every task with an open pull request once `main` has moved,
+ * through the task's running session if it has one (`Session.catchUp`), and with no session
+ * otherwise; never while the task is gating or verifying (decision 0007 §5).
  *
  * A task's catch-ups run in its queue, with its submissions and deliveries: a catch-up
  * landing between a submission's fast-forward check and its push would make that push fail.
+ * The orchestrator keeps that queue across the task's sessions.
  */
 
 export interface CatchUpContext {
@@ -117,7 +123,7 @@ export async function catchUp(context: CatchUpContext): Promise<CatchUpOutcome> 
 
 	if (halted()) return { result: "halted" };
 	await context.publisher.push(clone, merge, name);
-	record("change.synced", { branch: name, commit: merge, main });
+	record("change.synced", { branch: name, commit: merge, main, head: branch });
 	if (context.handBack === undefined) return { result: "synced", main, commit: merge, workspace: "no_session" };
 	// Pushed, but a halt raised since keeps the sandbox from being handed anything.
 	if (halted()) return { result: "synced", main, commit: merge, workspace: "halted" };

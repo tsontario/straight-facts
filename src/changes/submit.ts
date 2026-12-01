@@ -7,6 +7,7 @@ import { FACTORY_BOT } from "../control-plane/identity";
 import { CodeownersError, protectedCore } from "../control-plane/codeowners";
 import { HaltState } from "../halt/halt";
 import { writesAllowed, type TaskKind } from "../tasks/taxonomy";
+import { isRecord } from "../util/guards";
 import type { ControlClone } from "./clone";
 import { GitError, GitOutputLimit } from "./git";
 import {
@@ -25,7 +26,7 @@ import {
 	rewriteLockfile,
 	unexpectedHeaders,
 } from "./checks";
-import type { Publisher } from "./publish";
+import { PullRequestEnded, type Publisher } from "./publish";
 import type { Scanner } from "./scan";
 
 /**
@@ -60,7 +61,12 @@ import type { Scanner } from "./scan";
  *    work doesn't fast-forward the branch, say because it has moved on GitHub, it hands
  *    the branch's head back instead, for the agent to merge, and refuses the work. Either
  *    way, if neither the work nor the branch contains `main`, it says so, pointing the
- *    agent to `update_from_main` (decision 0003 §3).
+ *    agent to `update_from_main` (decision 0003 §3);
+ * 8. refuses the work if the task's pull request was merged or closed: a task has one pull
+ *    request, and the factory opens no second (decision 0007 §5). It checks what the log
+ *    records before it exports the work, and asks the publisher what GitHub shows before
+ *    the push, since a merged pull request's branch is deleted and a push would bring it
+ *    back with no pull request; the publisher finds an end that comes even later.
  *
  * A halt covering the task stops it before it starts, before the push, and before the
  * pull request (decision 0002 §4). Every outcome is recorded with a fixed code; nothing
@@ -124,7 +130,8 @@ export type SubmitRefusal =
 	| "writes"
 	| "lockfile"
 	| "secret"
-	| "not_fast_forward";
+	| "not_fast_forward"
+	| "pull_request_ended";
 
 /** `behindMain`: the fetched `main` isn't in what was pushed, and the pull request can't merge until it is. */
 export type SubmitOutcome =
@@ -150,6 +157,20 @@ export function taskBranch(taskId: string): string {
 	return `sf/${taskId}`;
 }
 
+/** The task's pull request, if the control plane has recorded it merged or closed, from the log. */
+function endedPullRequest(log: EventLog, taskId: string): { readonly url: string; readonly state: "merged" | "closed" } | undefined {
+	for (const event of log.readTask(taskId)) {
+		if ((event.type !== "change.merged" && event.type !== "change.closed") || event.actor !== "control-plane" || !isRecord(event.payload) || typeof event.payload.pull_request !== "string") continue;
+		return { url: event.payload.pull_request, state: event.type === "change.merged" ? "merged" : "closed" };
+	}
+	return undefined;
+}
+
+/** What the agent is told when its task's pull request has ended. */
+function noSecondPullRequest(url: string, state: "merged" | "closed"): string {
+	return `this task's pull request, ${url}, was ${state}, and the factory doesn't open a second pull request for a task: the task is over, so stop here.`;
+}
+
 export async function submitWork(context: SubmitContext, submission: Submission): Promise<SubmitOutcome> {
 	const { task, clone, log } = context;
 	const record = (type: string, payload: JsonValue): void => {
@@ -172,6 +193,8 @@ export async function submitWork(context: SubmitContext, submission: Submission)
 	const media = [...embeddedMedia(title), ...embeddedMedia(body)];
 	if (media.length > 0) return refuse("media", `the pull request may not show images or other media, which GitHub would fetch: ${media.join(", ")}`);
 	if (halted()) return refuse("halted", "a halt covers this task");
+	const ended = endedPullRequest(log, task.taskId);
+	if (ended !== undefined) return refuse("pull_request_ended", noSecondPullRequest(ended.url, ended.state));
 
 	const dir = await mkdtemp(join(tmpdir(), "sf-submit-"));
 	try {
@@ -271,6 +294,8 @@ export async function submitWork(context: SubmitContext, submission: Submission)
 			return refuse("not_fast_forward", detail, { workspace });
 		}
 		const behindMain = !(await clone.isAncestor(main, head));
+		const gone = await context.publisher.endedPullRequest(branch);
+		if (gone !== undefined) return refuse("pull_request_ended", noSecondPullRequest(gone.url, gone.state));
 		if (halted()) return refuse("halted", "a halt covers this task");
 		await context.publisher.push(clone, head, branch);
 		record("change.pushed", { branch, commit: head });
@@ -279,7 +304,13 @@ export async function submitWork(context: SubmitContext, submission: Submission)
 		// The commit the control plane added must reach the sandbox before anything else can fail.
 		const workspace = head === incoming ? "unchanged" : await handBack(context, incoming, head, dir);
 		if (halted()) return refuse("halted", pushedOnly);
-		const pullRequest = await context.publisher.pullRequest(branch, title, body);
+		let pullRequest: string;
+		try {
+			pullRequest = await context.publisher.pullRequest(branch, title, body);
+		} catch (error) {
+			if (error instanceof PullRequestEnded) return refuse("pull_request_ended", `${noSecondPullRequest(error.url, error.state)} The work is on ${branch}, but no pull request was opened.`);
+			throw error;
+		}
 		const lockfileRewritten = head !== incoming;
 		record("change.submitted", { branch, commit: head, commits: commits.length, paths: paths.length, lockfile_rewritten: lockfileRewritten, workspace, pull_request: pullRequest });
 		return { ok: true, pullRequest, commit: head, lockfileRewritten, workspace, behindMain };

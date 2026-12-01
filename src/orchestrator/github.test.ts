@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { GitHubError, latestActionsRuns, pullRequestNumber } from "./github";
+import { GitHubError, latestActionsRuns, pullRequestNumber, pullRequestState } from "./github";
 
 test("reads only GitHub Actions' check runs, the newest of each name", () => {
 	const run = (id: number, name: string, conclusion: string | null, app = "github-actions") => ({ id, name, status: conclusion === null ? "in_progress" : "completed", conclusion, app: { slug: app } });
@@ -27,4 +27,14 @@ test("takes a pull request's number only from a link to the repository's own pul
 	for (const url of ["https://github.com/other/repo/pull/54", "https://github.com/tsontario/straight-facts/issues/54", "https://github.com/tsontario/straight-facts/pull/54/files", "https://example.invalid/pull/1"]) {
 		expect(() => pullRequestNumber("tsontario/straight-facts", url)).toThrow(GitHubError);
 	}
+});
+
+test("reads a pull request as merged once GitHub says so, else as open or closed", () => {
+	const sha = "f".repeat(40);
+	expect(pullRequestState({ state: "open", merged: false, merge_commit_sha: sha })).toEqual({ state: "open" });
+	expect(pullRequestState({ state: "closed", merged: true, merge_commit_sha: sha })).toEqual({ state: "merged", mergeCommit: sha });
+	expect(pullRequestState({ state: "closed", merged: true })).toEqual({ state: "merged", mergeCommit: null });
+	// A test merge commit of a closed, unmerged pull request isn't a merge.
+	expect(pullRequestState({ state: "closed", merged: false, merge_commit_sha: sha })).toEqual({ state: "closed" });
+	for (const found of [{ message: "Not Found" }, { state: "draft", merged: false }, null]) expect(() => pullRequestState(found)).toThrow(GitHubError);
 });

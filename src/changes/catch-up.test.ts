@@ -132,6 +132,7 @@ const publisher: Publisher = {
 	async pullRequest() {
 		return "https://example.invalid/pull/1";
 	},
+	endedPullRequest: async () => undefined,
 };
 
 /** What the sandbox, played by the work repository, does with a commit handed back: fast-forwards to it only if HEAD hasn't moved and the commit descends from it. */
@@ -183,7 +184,7 @@ test("a clean catch-up is pushed as the factory bot's merge, recorded, and hande
 	expect(remoteBranch()).toBe(outcome.commit);
 	expect(sh(remote, ["rev-list", "--parents", "-n", "1", outcome.commit]).split(" ")).toEqual([outcome.commit, head, theirs]);
 	expect(sh(remote, ["log", "-1", "--format=%an <%ae>|%cn <%ce>|%s", outcome.commit])).toBe(`${FACTORY_BOT.name} <${FACTORY_BOT.email}>|${FACTORY_BOT.name} <${FACTORY_BOT.email}>|Merge main into sf/t-1`);
-	expect(recorded("change.synced")).toEqual([{ branch: "sf/t-1", commit: outcome.commit, main: theirs }]);
+	expect(recorded("change.synced")).toEqual([{ branch: "sf/t-1", commit: outcome.commit, main: theirs, head }]);
 	// The sandbox's HEAD was the old head: its branch now has the merge.
 	expect(sh(work, ["rev-parse", "HEAD"])).toBe(outcome.commit);
 });
