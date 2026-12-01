@@ -709,6 +709,49 @@ describe("the orchestrator, with sessions of its own making", () => {
 				evidence: { unreadable_minutes: 10 },
 			},
 		]);
+		// The report clears, then is unreadable for ten minutes again: a new outage, told again.
+		unreadable = false;
+		await o.refreshImages();
+		unreadable = true;
+		clock = new Date(START.getTime() + 50 * 60_000);
+		await o.refreshImages();
+		clock = new Date(START.getTime() + 60 * 60_000);
+		await o.refreshImages();
+		expect(imageInterruptions()).toEqual([
+			["unreadable", "rescan.yml"],
+			["unreadable", "rescan.yml"],
+		]);
+	});
+
+	test("reads the report again while tasks are held for the images, and starts them once a later read clears them", async () => {
+		let reads = 0;
+		const o = orchestrator({
+			plane: {
+				...plane,
+				rescanReport: async () => {
+					reads += 1;
+					return report(reads === 1 ? ["CVE-1"] : []);
+				},
+			},
+			pollMs: 5,
+			imagesMs: 0,
+			approvalsMs: 60_000,
+		});
+		// The first read flags the images, so the task is held from the start; only the
+		// orchestrator's own reads while it waits can clear them.
+		await o.refreshImages();
+		task("t-a");
+		const running = o.run();
+		// The orchestrator reads on its own clock, so this waits on the clock, up to a bound.
+		for (let waited = 0; taskState(log, APPROVERS, "t-a")?.state !== "working"; waited += 10) {
+			if (waited > 5_000) throw new Error(`the held task never started; ${reads} reads`);
+			await Bun.sleep(10);
+		}
+		expect(reads).toBeGreaterThanOrEqual(2);
+		expect([...log.read()].filter(event => event.type === "images.cleared")).toHaveLength(1);
+		o.interrupt();
+		o.interrupt();
+		await running;
 	});
 
 	test("reads the rescan report only while a task waits to start, and goes on passing while a read is under way", async () => {

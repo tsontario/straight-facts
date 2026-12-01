@@ -499,14 +499,15 @@ export interface Interruption {
 
 /**
  * Records an interruption for the approver (L-0032), at most once per condition and image
- * digest among the interruptions after `since`, a sequence number; later occurrences are
+ * digest among the control plane's interruptions after `since`, a sequence number; later occurrences are
  * only recorded as events. The approval channel (decision 0002 §5) delivers pending
  * interruptions.
  */
 export function interruptOnce(log: EventLog, interruption: Interruption, since = 0): void {
 	for (const event of log.read(since + 1)) {
 		const prior = event.payload;
-		if (event.type !== "interruption.pending" || typeof prior !== "object" || prior === null || Array.isArray(prior)) continue;
+		// Only the control plane's are delivered (decision 0002 §5): anyone else's suppresses nothing.
+		if (event.type !== "interruption.pending" || event.actor !== "control-plane" || typeof prior !== "object" || prior === null || Array.isArray(prior)) continue;
 		if (prior.category === interruption.category && prior.reference === interruption.reference && prior.flag === interruption.flag) return;
 	}
 	const payload: Record<string, JsonValue> = {};

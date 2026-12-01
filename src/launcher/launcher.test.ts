@@ -194,14 +194,24 @@ describe("refusing a task before anything starts", () => {
 		}
 	});
 
-	test("interrupts again for the same image condition once the images were cleared in between", async () => {
+	test("interrupts again for the same image condition once the images were cleared in between, counting only the control plane's records", async () => {
 		const clean = cleanReport(references, new Date().toISOString());
 		const flagged = { ...clean, images: clean.images.map(image => ({ ...image, critical: image.image === "gateway" ? ["CVE-1"] : [] })) };
+		const forged = { category: "image_flagged", reference: references.gateway, flag: "critical" };
+		const ours = (): unknown[] => [...log.read()].filter(event => event.type === "interruption.pending" && event.actor === "control-plane").map(event => (isRecord(event.payload) ? event.payload.flag : undefined));
+		// Someone else's interruption, which the channel never delivers, doesn't stop the real one.
+		log.append({ type: "interruption.pending", actor: "@someone", payload: forged });
 		await launchTask(plane(flagged), spec).catch(() => {});
 		await launchTask(plane(flagged), spec).catch(() => {});
+		expect(ours()).toEqual(["critical"]);
+		// Someone else's clearance clears nothing.
+		log.append({ type: "images.cleared", actor: "@someone", payload: { sandbox: references.sandbox, gateway: references.gateway } });
+		await launchTask(plane(flagged), spec).catch(() => {});
+		expect(ours()).toEqual(["critical"]);
 		recordImagesCleared({ log, images: references });
+		log.append({ type: "interruption.pending", actor: "@someone", payload: forged });
 		await launchTask(plane(flagged), spec).catch(() => {});
-		expect(payloads(log, "interruption.pending").map(payload => (isRecord(payload) ? payload.flag : undefined))).toEqual(["critical", "critical"]);
+		expect(ours()).toEqual(["critical", "critical"]);
 	});
 
 	test("refuses a task whose rescan report can't be looked for, interrupting no one about any image", async () => {
