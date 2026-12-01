@@ -94,7 +94,7 @@ export function visionPage(frame: Frame, vision: VisionProjection): Html {
 	const closed = vision.lanes.filter(line => line.status === "closed");
 	const body = html`
 		<div class="room-title"><h1>Vision</h1><span class="sub">each lane by what its charter asks</span><span class="sub">as of ${time(vision.asOf)}</span></div>
-		<p class="lede">A criterion is <strong>in progress</strong> once work is linked to it: a merged pull request whose <code>Serves:</code> line names it, or that builds a step of a decision it names, or a task whose record serves it. It is <strong>built</strong> once every step of the decisions it names is merged. Neither surface says <strong>met</strong>: the approver attests that (L-0008 §4).</p>
+		<p class="lede">A criterion is <strong>in progress</strong> once work is linked to it: a merged pull request whose <code>Serves:</code> line names it, or that builds a decision step it cites, or a task whose record serves it. A criterion cites steps in a sentence such as <code>Built by [decision 0007](…) steps 1 and 2.</code>, or a whole decision by linking it. It is <strong>built</strong> once every step it cites is merged. Neither surface says <strong>met</strong>: the approver attests that (L-0008 §4).</p>
 		<p class="dim history">${history === NOT_RECORDED ? html`main's history: ${nr()}. The checkout is not a git checkout, so no merged pull request is known.` : html`Read from the checkout's <span class="mono">${history.ref}</span> at <span class="mono">${history.head.slice(0, 12)}</span>: ${history.commits} commits, ${history.pullRequests} merged pull requests. Never from GitHub.`}</p>
 		<section class="vision">${open.map(line => visionLane(frame, line, true))}</section>
 		${closed.length === 0 ? undefined : html`<h2 class="section-title">Closed lanes</h2><section class="vision">${closed.map(line => html`<details class="closed-lane"><summary>${lampWith(line.lamp.color)} <span class="mono">${line.id}</span> ${shown(line.title)} <span class="dim">· closed · ${progressText(line)}</span></summary>${visionLane(frame, line, false)}</details>`)}</section>`}
@@ -541,12 +541,12 @@ function criterionBlock(frame: Frame, criterion: CriterionProgress, whole: boole
 function decisionLine(decision: DecisionProgress): Html {
 	const steps = decision.steps;
 	return html`<div class="ev"><span class="ev-label">decision ${decision.decision}</span><div class="decision">
-		<span class="decision-title">${shown(decision.title)}</span>
+		<span class="decision-title">${shown(decision.title)}${decision.cited === "every step" ? undefined : html` · cites ${decision.cited.length === 1 ? "step" : "steps"} ${decision.cited.join(", ")}`}</span>
 		${
 			steps === NOT_RECORDED
 				? html`<span class="faint">build order ${nr()}</span>`
 				: html`<ol class="steps">${steps.map(
-						step => html`<li class="step${step.built ? " built" : ""}" title="${step.title}"><span class="pip" aria-hidden="true"></span><span class="step-n">step ${step.step}</span><span class="step-by">${step.built ? step.builtBy.map(by => `#${by.number}${by.step === String(step.step) ? "" : ` (${by.step})`}`).join(" ") : "not built"}</span></li>`,
+						step => html`<li class="step${step.built ? " built" : ""}" title="${step.title}"><span class="pip" aria-hidden="true"></span><span class="step-n">step ${step.step}</span><span class="step-by">${step.title === NOT_RECORDED ? "not in its build order" : step.built ? step.builtBy.map(by => `#${by.number}${by.step === String(step.step) ? "" : ` (${by.step})`}${by.carries === undefined ? "" : `, carrying #${by.carries}`}`).join(" ") : "not built"}</span></li>`,
 					)}</ol>`
 		}
 	</div></div>`;

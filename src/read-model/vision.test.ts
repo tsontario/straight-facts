@@ -6,7 +6,7 @@ import type { EventInput } from "../event-log/event-log";
 import { loadCheckout, type Checkout } from "./checkout";
 import { mergedPullRequests } from "./history";
 import { readLog } from "./log";
-import { flow, halt, lane, ProjectionError, task, vision, type ReadModelInput } from "./projections";
+import { flow, halt, lane, namedDecisions, ProjectionError, task, vision, type ReadModelInput } from "./projections";
 import { AS_OF, eventTime, recordLog, VISION_EVENTS, writeCheckout, writeVisionCheckout } from "./test-support";
 import { NOT_RECORDED, type CriterionProgress, type LaneLine, type MergedPullRequest } from "./types";
 
@@ -62,7 +62,12 @@ describe("main's history, as the checkout's git records it", () => {
 			malformed: ["Serves: lane-v two"],
 		});
 		// A body's line ending in CRLF still parses; an old title's step names what it builds.
-		expect(history.pullRequests.find(pr => pr.number === 4)?.builds).toEqual([{ decision: "0003", step: "2" }]);
+		// #4 also carried a closed #90's step, as lanes/carried.toml records it.
+		expect(history.pullRequests.find(pr => pr.number === 4)?.builds).toEqual([
+			{ decision: "0003", step: "2" },
+			{ decision: "0003", step: "9" },
+			{ decision: "0004", step: "1", carries: 90 },
+		]);
 		expect(history.pullRequests.find(pr => pr.number === 5)?.builds).toEqual([{ decision: "0004", step: "2a" }]);
 	});
 
@@ -91,6 +96,63 @@ describe("main's history, as the checkout's git records it", () => {
 	});
 });
 
+describe("the decisions a criterion names", () => {
+	const link = (decision: string): string => `[decision ${decision}](../docs/decisions/${decision}-x.md)`;
+	const named = (text: string) => Object.fromEntries(namedDecisions(text));
+
+	test("are its linked decisions, whole, without a Built by sentence; a section citation names none", () => {
+		expect(named(`Uses ${link("0002")} §5 and ${link("0003")}, and [decision 0004 §1](../docs/decisions/0004-x.md).`)).toEqual({ "0003": "every step" });
+	});
+
+	test("cite the steps written after a link: lists, ranges with a dash or a hyphen, and a step's part", () => {
+		expect(named(`Built by ${link("0007")} steps 1 and 2.`)).toEqual({ "0007": [1, 2] });
+		expect(named(`Built by ${link("0007")} step 3.`)).toEqual({ "0007": [3] });
+		expect(named(`Built by ${link("0007")} steps 1–2.`)).toEqual({ "0007": [1, 2] });
+		expect(named(`Built by ${link("0007")} steps 2-4.`)).toEqual({ "0007": [2, 3, 4] });
+		expect(named(`Built by ${link("0007")} steps 1, 2 and 4.`)).toEqual({ "0007": [1, 2, 4] });
+		expect(named(`Built by ${link("0002")} step 6b, and ${link("0003")}.`)).toEqual({ "0002": [6], "0003": "every step" });
+		// Two citations of one decision cite what either cites; a whole link cites every step.
+		expect(named(`Built by ${link("0007")} step 3 and ${link("0007")} step 1.`)).toEqual({ "0007": [1, 3] });
+		expect(named(`Built by ${link("0007")} step 3 and ${link("0007")}.`)).toEqual({ "0007": "every step" });
+	});
+
+	test("read the charters' Built by sentences as #59 writes them", () => {
+		const d7 = "[decision 0007](../docs/decisions/0007-orchestrator.md)";
+		expect(named(`**An orchestrator runs tasks.** It takes a task recorded with its lane, and records each step as an event. Built by ${d7} steps 1 and 2.`)).toEqual({ "0007": [1, 2] });
+		expect(named(`**A task is done only when it is verified.** Built by ${d7} step 3.`)).toEqual({ "0007": [3] });
+		expect(
+			named(
+				"**Pull requests stay mergeable.** [Decision 0003](../docs/decisions/0003-branch-sync.md) is built: a task pull request that falls behind `main` is caught up. The tests listed in its build order are required CI checks. Built by [decision 0003](../docs/decisions/0003-branch-sync.md) steps 1–4.",
+			),
+		).toEqual({ "0003": [1, 2, 3, 4] });
+		expect(
+			named(
+				[
+					"**Agents run on omp or Claude Code, behind one interface.** Built by [decision 0006](../docs/decisions/0006-agent-runtimes.md) steps 1, 2, 3 and 5, as follows:",
+					"   - omp runs behind one runtime interface.",
+					"   - Agents on either runtime share memory and messages only through [decision 0001](../docs/decisions/0001-memory-and-messaging.md)'s tools.",
+				].join("\n"),
+			),
+		).toEqual({ "0006": [1, 2, 3, 5] });
+		expect(
+			named(
+				"**The approver can stop the factory from either surface, and neither surface does anything else.** Neither surface lifts a halt. Those stay on the approval channel ([decision 0002](../docs/decisions/0002-containment-runtime.md) §5). Built by [decision 0005](../docs/decisions/0005-console.md) steps 1 and 2.",
+			),
+		).toEqual({ "0005": [1, 2] });
+	});
+
+	test("are only those of its Built by sentences when it has one: other links are context", () => {
+		// As lane-0002's criterion 6: decisions 0006 and 0001 linked as context, built by four steps of 0006.
+		const text = [
+			`**Agents run on omp or Claude Code, behind one interface.** ${link("0006")} is built:`,
+			`   - Agents share memory only through ${link("0001")}'s tools. Built by ${link("0006")} steps 1, 2, 3 and 5.`,
+			"   - Plan mode is not built, and this criterion doesn't wait for it.",
+		].join("\n");
+		expect(named(text)).toEqual({ "0006": [1, 2, 3, 5] });
+		expect(named(`**Lead.** Built by ${link("0007")} steps 1 and 2. Built by ${link("0003")} step 4. See ${link("0001")}.`)).toEqual({ "0007": [1, 2], "0003": [4] });
+	});
+});
+
 describe("each lane criterion, by the work linked to it", () => {
 	test("is not started, in progress or built, and never met", () => {
 		const read = input();
@@ -101,8 +163,12 @@ describe("each lane criterion, by the work linked to it", () => {
 			[3, "built", NOT_RECORDED],
 			[4, "in progress", NOT_RECORDED],
 			[5, "in progress", NOT_RECORDED],
+			// Built by the one step it cites, whatever its context links.
+			[6, "built", NOT_RECORDED],
+			// A cited step the build order lacks is never built.
+			[7, "in progress", NOT_RECORDED],
 		]);
-		expect(laneV(read)?.progress).toEqual({ notStarted: 1, inProgress: 3, built: 1, notRecorded: 0, met: NOT_RECORDED });
+		expect(laneV(read)?.progress).toEqual({ notStarted: 1, inProgress: 4, built: 2, notRecorded: 0, met: NOT_RECORDED });
 		// Nothing anywhere in the projection says met.
 		expect(JSON.stringify(vision(read))).not.toMatch(/"(status|met)":"met"/);
 	});
@@ -116,6 +182,7 @@ describe("each lane criterion, by the work linked to it", () => {
 			{
 				decision: "0003",
 				title: "The third decision",
+				cited: "every step",
 				steps: [
 					{ step: 1, title: "First", builtBy: [{ number: 2, step: "1" }], built: true },
 					{ step: 2, title: "Second", builtBy: [{ number: 4, step: "2" }], built: true },
@@ -123,12 +190,22 @@ describe("each lane criterion, by the work linked to it", () => {
 				built: true,
 			},
 		]);
+		expect(criterion(read, 6)?.decisions).toEqual([{ decision: "0004", title: "The fourth decision", cited: [2], steps: [{ step: 2, title: "Two", builtBy: [{ number: 5, step: "2a" }], built: true }], built: true }]);
+		expect(criterion(read, 6)?.pullRequests.map(pr => [pr.number, pr.via])).toEqual([[5, ["decision 0004 step 2a"]]]);
+		// A pull request naming step 9 doesn't build a step the build order lacks.
+		expect(criterion(read, 7)?.decisions[0]).toMatchObject({ cited: [2, 9], built: false, steps: [{ step: 2, built: true }, { step: 9, title: NOT_RECORDED, builtBy: [{ number: 4, step: "9" }], built: false }] });
+		// A pull request building a step the criterion doesn't cite is not its work.
+		expect(criterion(read, 7)?.pullRequests.map(pr => pr.number)).toEqual([4]);
 		expect(criterion(read, 3)?.pullRequests.map(pr => [pr.number, pr.via])).toEqual([
-			[4, ["decision 0003 step 2"]],
+			[4, ["decision 0003 step 2", "decision 0003 step 9"]],
 			[2, ["decision 0003 step 1"]],
 		]);
 		// A step built in part, as 2a, counts for its step; the decision isn't built until every step is.
-		expect(criterion(read, 4)?.decisions[0]).toMatchObject({ built: false, steps: [{ step: 1, built: false }, { step: 2, builtBy: [{ number: 5, step: "2a" }], built: true }, { step: 3, built: false }] });
+		expect(criterion(read, 4)?.decisions[0]).toMatchObject({ built: false, steps: [{ step: 1, builtBy: [{ number: 4, step: "1", carries: 90 }], built: true }, { step: 2, builtBy: [{ number: 5, step: "2a" }], built: true }, { step: 3, built: false }] });
+		expect(criterion(read, 4)?.pullRequests.map(pr => [pr.number, pr.via])).toEqual([
+			[5, ["decision 0004 step 2a"]],
+			[4, ["decision 0004 step 1, carrying #90"]],
+		]);
 		expect(criterion(read, 5)?.tasks.map(tag => [tag.id, tag.station, tag.verdicts])).toEqual([
 			["t-v1", "Assay", [{ verification: 1, outcome: "fail", seq: 19 }]],
 			["t-v2", "Dock", [{ verification: 1, outcome: "pass", seq: 32 }]],
@@ -141,11 +218,16 @@ describe("each lane criterion, by the work linked to it", () => {
 		const projection = vision(read);
 		expect(projection.unlinked).toEqual([{ number: 1, title: "Open lane-v", date: "2026-11-21T12:00:00.000Z" }]);
 		expect(projection.problems).toEqual([
+			{ pullRequest: 4, problem: "decision 0003 step 9: decision 0003 has no step 9" },
 			{ pullRequest: 3, problem: "Serves: lane-zz #1: no lane charter has the id lane-zz" },
 			{ pullRequest: 3, problem: "Serves: lane-v #9: lane-v has no criterion 9" },
 			{ pullRequest: 3, problem: "decision 0009 step 1: no decision 0009 in docs/decisions" },
 			{ pullRequest: 3, problem: "decision 0002 step 1: decision 0002 has no numbered build order" },
 			{ pullRequest: 3, problem: "ignored, as it doesn't parse: Serves: lane-v two" },
+			// lanes/carried.toml: malformed entries refused, and an unmerged pull request not credited.
+			{ pullRequest: 0, problem: "lanes/carried.toml entry 3 is refused: pr and carries must be pull request numbers" },
+			{ pullRequest: 5, problem: 'lanes/carried.toml entry 4 is refused: builds must list steps written "decision NNNN step N"' },
+			{ pullRequest: 77, problem: "lanes/carried.toml: #77 is not a pull request merged on main, so the steps it carries for #76 are not credited" },
 		]);
 		expect(projection.history).toMatchObject({ ref: "main", commits: 8, pullRequests: 5 });
 	});
@@ -164,8 +246,8 @@ describe("each lane criterion, by the work linked to it", () => {
 
 	test("without main's history, is not recorded unless a task serves it, and never built", () => {
 		const read: ReadModelInput = { ...input(), checkout: { ...checkout, history: NOT_RECORDED } };
-		expect(laneV(read)?.criteria.map(entry => entry.status)).toEqual([NOT_RECORDED, "in progress", NOT_RECORDED, NOT_RECORDED, "in progress"]);
-		expect(vision(read)).toMatchObject({ history: NOT_RECORDED, unlinked: [], problems: [] });
+		expect(laneV(read)?.criteria.map(entry => entry.status)).toEqual([NOT_RECORDED, "in progress", NOT_RECORDED, NOT_RECORDED, "in progress", NOT_RECORDED, NOT_RECORDED]);
+		expect(vision(read)).toMatchObject({ history: NOT_RECORDED, unlinked: [], problems: checkout.carriedProblems });
 	});
 
 	test("is the same on the Lane page and the Flow as on the Vision", () => {

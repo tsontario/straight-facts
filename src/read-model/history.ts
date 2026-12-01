@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { git, gitOk } from "../changes/git";
+import { isRecord } from "../util/guards";
 import { NOT_RECORDED, type MainHistory, type MergedPullRequest, type Recorded } from "./types";
 
 /**
@@ -90,4 +91,76 @@ export function mergedPullRequests(commits: readonly HistoryCommit[]): MergedPul
 		found.push({ number: Number(squash[2]), title, commit, date, serves: [...serves.values()], builds: [...builds.values()], malformed });
 	}
 	return found;
+}
+
+
+/** A merged pull request that carried a closed stacked pull request's step, as `lanes/carried.toml` records it. */
+export interface CarriedEntry {
+	readonly pr: number;
+	readonly carries: number;
+	readonly builds: readonly { readonly decision: string; readonly step: string }[];
+}
+
+/** A record the history can't take, with the pull request it names, 0 when it names none. */
+export interface CarriedProblem {
+	readonly pullRequest: number;
+	readonly problem: string;
+}
+
+export const CARRIED_FILE = "lanes/carried.toml";
+const CARRIED_KEYS = ["pr", "carries", "builds"];
+const BUILDS_ENTRY = /^decision (\d{4}) step (\d+[a-z]?)$/;
+
+/**
+ * `lanes/carried.toml`, read strictly: `[[carried]]` tables of `pr`, `carries` and `builds`,
+ * the steps the closed pull request `carries` built and `pr` merged in its place, written as
+ * `decision NNNN step N`. It records history from before a carrying pull request named both
+ * in its own `Builds:` lines. An entry that isn't so is refused, with the problem; so is a
+ * file that doesn't parse, and any key but `carried` is reported.
+ */
+export function parseCarried(source: string): { readonly entries: readonly CarriedEntry[]; readonly problems: readonly CarriedProblem[] } {
+	let root: unknown;
+	try {
+		root = Bun.TOML.parse(source);
+	} catch (error) {
+		return { entries: [], problems: [{ pullRequest: 0, problem: `${CARRIED_FILE} doesn't parse: ${error instanceof Error ? error.message : String(error)}` }] };
+	}
+	if (!isRecord(root)) return { entries: [], problems: [{ pullRequest: 0, problem: `${CARRIED_FILE} is not a table` }] };
+	const problems: CarriedProblem[] = Object.keys(root)
+		.filter(key => key !== "carried")
+		.map(key => ({ pullRequest: 0, problem: `${CARRIED_FILE} has a key of its own, ${key}, which is ignored` }));
+	const tables = root.carried ?? [];
+	if (!Array.isArray(tables)) return { entries: [], problems: [...problems, { pullRequest: 0, problem: `${CARRIED_FILE}: carried must be [[carried]] tables` }] };
+	const entries: CarriedEntry[] = [];
+	tables.forEach((table, index) => {
+		const pr = isRecord(table) && isPullNumber(table.pr) ? table.pr : 0;
+		const refuse = (problem: string): void => void problems.push({ pullRequest: pr, problem: `${CARRIED_FILE} entry ${index + 1} is refused: ${problem}` });
+		if (!isRecord(table)) return refuse("not a table");
+		const unknown = Object.keys(table).filter(key => !CARRIED_KEYS.includes(key));
+		if (unknown.length > 0) return refuse(`unknown key ${unknown.join(", ")}`);
+		if (!isPullNumber(table.pr) || !isPullNumber(table.carries)) return refuse("pr and carries must be pull request numbers");
+		const builds = Array.isArray(table.builds) ? table.builds.map(entry => (typeof entry === "string" ? BUILDS_ENTRY.exec(entry) : null)) : [];
+		if (builds.length === 0 || builds.some(match => match === null)) return refuse('builds must list steps written "decision NNNN step N"');
+		entries.push({ pr: table.pr, carries: table.carries, builds: builds.map(match => ({ decision: match?.[1] as string, step: (match?.[2] as string).toLowerCase() })) });
+	});
+	return { entries, problems };
+}
+
+/**
+ * The history with each carried step added to the merged pull request that carried it. An
+ * entry naming a pull request not on main's first-parent line is reported, not credited.
+ */
+export function withCarried(history: MainHistory, entries: readonly CarriedEntry[]): { readonly history: MainHistory; readonly problems: readonly CarriedProblem[] } {
+	const problems: CarriedProblem[] = entries
+		.filter(entry => !history.pullRequests.some(pr => pr.number === entry.pr))
+		.map(entry => ({ pullRequest: entry.pr, problem: `${CARRIED_FILE}: #${entry.pr} is not a pull request merged on ${history.ref}, so the steps it carries for #${entry.carries} are not credited` }));
+	const pullRequests = history.pullRequests.map(pr => {
+		const carried = entries.filter(entry => entry.pr === pr.number).flatMap(entry => entry.builds.map(build => ({ ...build, carries: entry.carries })));
+		return carried.length === 0 ? pr : { ...pr, builds: [...pr.builds, ...carried] };
+	});
+	return { history: { ...history, pullRequests }, problems };
+}
+
+function isPullNumber(value: unknown): value is number {
+	return typeof value === "number" && Number.isInteger(value) && value >= 1;
 }

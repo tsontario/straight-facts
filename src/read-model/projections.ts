@@ -117,9 +117,11 @@ const ENFORCED: readonly string[] = ["runtime", "ci", "review"];
 const VERIFIER_ID = /^(.+?)--v\d+(?:--r\d+)?$/;
 /**
  * A criterion names a decision by linking its record. A link to one of its sections, with
- * `§` in its text or just after it, cites a part of the decision rather than naming it.
+ * `§` in its text or just after it, cites a part of the decision rather than naming it. A
+ * link followed by `step N` or `steps …` (`1 and 2`, `1, 2 and 4`, `1–2`, `1-2`; `6b` is
+ * step 6) cites only those steps; without them, every step of its build order.
  */
-const DECISION_LINK = /\[([^\]]*)\]\([^)\s]*docs\/decisions\/(\d{4})-[\w.-]*\.md\)(\s*§)?/g;
+const DECISION_LINK = /\[([^\]]*)\]\([^)\s]*docs\/decisions\/(\d{4})-[\w.-]*\.md\)(\s*§)?(?:\s*steps?\s+(\d+[a-z]?(?:\s*(?:,\s*and|,|and|–|-)\s*\d+[a-z]?)*))?/g;
 const DAY_MS = 86_400_000;
 const NANO_PER_USD = 1_000_000_000;
 const TITLE_LIMIT = 80;
@@ -140,7 +142,7 @@ export function vision(input: ReadModelInput): VisionProjection {
 		history: history === NOT_RECORDED ? NOT_RECORDED : { ref: history.ref, head: history.head, commits: history.commits, pullRequests: pullRequests.length },
 		lanes,
 		unlinked: pullRequests.filter(pr => !linked.has(pr.number)).map(pr => ({ number: pr.number, title: pr.title, date: pr.date })),
-		problems: pullRequests.flatMap(pr => linkProblems(checkout, pr).map(problem => ({ pullRequest: pr.number, problem }))),
+		problems: [...pullRequests.flatMap(pr => linkProblems(checkout, pr).map(problem => ({ pullRequest: pr.number, problem }))), ...checkout.carriedProblems],
 	};
 }
 
@@ -445,12 +447,16 @@ function laneCriteria(checkout: Checkout, charter: CharterFile, tags: readonly T
 	const history = checkout.history;
 	const pullRequests = history === NOT_RECORDED ? [] : history.pullRequests;
 	return charterCriteria(charter.text).map(criterion => {
-		const named = [...new Set([...criterion.text.matchAll(DECISION_LINK)].filter(match => match[3] === undefined && !(match[1] ?? "").includes("§")).map(match => match[2] as string))];
-		const decisions = named.map(decision => decisionProgress(checkout, decision));
+		const named = namedDecisions(criterion.text);
+		const decisions = [...named].map(([decision, cited]) => decisionProgress(checkout, decision, cited));
+		const cites = (decision: string, step: string): boolean => {
+			const cited = named.get(decision);
+			return cited !== undefined && (cited === EVERY_STEP || cited.includes(Number.parseInt(step, 10)));
+		};
 		const linked = pullRequests.flatMap(pr => {
 			const via = [
 				...(pr.serves.some(link => link.lane === charter.id && link.criterion === criterion.number) ? ["Serves"] : []),
-				...pr.builds.filter(link => named.includes(link.decision)).map(link => `decision ${link.decision} step ${link.step}`),
+				...pr.builds.filter(link => cites(link.decision, link.step)).map(link => `decision ${link.decision} step ${link.step}${link.carries === undefined ? "" : `, carrying #${link.carries}`}`),
 			];
 			return via.length === 0 ? [] : [{ number: pr.number, title: pr.title, date: pr.date, via }];
 		});
@@ -474,18 +480,59 @@ function criteriaCount(criteria: readonly CriterionProgress[]): CriteriaCount {
 	return { notStarted: count("not started"), inProgress: count("in progress"), built: count("built"), notRecorded: count(NOT_RECORDED), met: NOT_RECORDED };
 }
 
-/** A decision's build order, each step with the merged pull requests that build it: `6a` and `6b` build step 6. */
-function decisionProgress(checkout: Checkout, decision: string): DecisionProgress {
+export const EVERY_STEP = "every step";
+
+/**
+ * The decisions a criterion's text names, each with the steps it cites, or `every step`.
+ * When a sentence of the criterion starts `Built by`, only the links in such sentences name
+ * what builds it, and its other links are context. Two links to one decision cite what
+ * either cites; a section citation names nothing.
+ */
+export function namedDecisions(text: string): ReadonlyMap<string, typeof EVERY_STEP | readonly number[]> {
+	const named = new Map<string, typeof EVERY_STEP | number[]>();
+	const builtBy = text
+		.split(/(?<=[.!?](?:\*\*)?)\s+|\n/)
+		.map(sentence => sentence.trim().replace(/^[-*+]\s+/, ""))
+		.filter(sentence => sentence.startsWith("Built by"));
+	for (const match of (builtBy.length > 0 ? builtBy.join("\n") : text).matchAll(DECISION_LINK)) {
+		if (match[3] !== undefined || (match[1] ?? "").includes("§")) continue;
+		const decision = match[2] as string;
+		const list = match[4];
+		const before = named.get(decision);
+		if (list === undefined || before === EVERY_STEP) {
+			named.set(decision, EVERY_STEP);
+			continue;
+		}
+		const steps = new Set(before ?? []);
+		for (const part of list.replaceAll("–", "-").split(/\s*(?:,\s*and|,|\band\b)\s*/)) {
+			const [from, to] = part.split(/\s*-\s*/).map(step => Number.parseInt(step, 10));
+			if (from === undefined || Number.isNaN(from)) continue;
+			for (let step = from; step <= (to === undefined || Number.isNaN(to) ? from : to); step += 1) steps.add(step);
+		}
+		named.set(decision, [...steps].sort((a, b) => a - b));
+	}
+	return named;
+}
+
+/**
+ * A decision's build order, or the steps of it a criterion cites, each with the merged pull
+ * requests that build it: `6a` and `6b` build step 6. A cited step the build order lacks is
+ * never built.
+ */
+function decisionProgress(checkout: Checkout, decision: string, cited: typeof EVERY_STEP | readonly number[]): DecisionProgress {
 	const file = checkout.decisions.find(candidate => decisionNumber(candidate) === decision);
-	const steps = file === undefined ? [] : buildSteps(file);
-	if (file === undefined || steps.length === 0) return { decision, title: file === undefined ? NOT_RECORDED : decisionTitle(file), steps: NOT_RECORDED, built: false };
+	const order = file === undefined ? [] : buildSteps(file);
+	if (file === undefined || order.length === 0) return { decision, title: file === undefined ? NOT_RECORDED : decisionTitle(file), cited, steps: NOT_RECORDED, built: false };
+	const steps: { readonly step: number; readonly title: Recorded<string> }[] = cited === EVERY_STEP ? order : cited.map(step => order.find(entry => entry.step === step) ?? { step, title: NOT_RECORDED });
 	const history = checkout.history;
 	const pullRequests = history === NOT_RECORDED ? [] : history.pullRequests;
 	const progress: StepProgress[] = steps.map(step => {
-		const builtBy = pullRequests.flatMap(pr => pr.builds.filter(link => link.decision === decision && Number.parseInt(link.step, 10) === step.step).map(link => ({ number: pr.number, step: link.step })));
-		return { step: step.step, title: step.title, builtBy, built: builtBy.length > 0 };
+		const builtBy = pullRequests.flatMap(pr =>
+			pr.builds.filter(link => link.decision === decision && Number.parseInt(link.step, 10) === step.step).map(link => ({ number: pr.number, step: link.step, ...(link.carries === undefined ? {} : { carries: link.carries }) })),
+		);
+		return { step: step.step, title: step.title, builtBy, built: step.title !== NOT_RECORDED && builtBy.length > 0 };
 	});
-	return { decision, title: decisionTitle(file), steps: progress, built: progress.every(step => step.built) };
+	return { decision, title: decisionTitle(file), cited, steps: progress, built: progress.length > 0 && progress.every(step => step.built) };
 }
 
 /** The numbered items at the start of a line in a decision's `## Build order` section. */

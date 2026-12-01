@@ -112,8 +112,11 @@ export interface MergedPullRequest {
 	readonly date: string;
 	/** Its `Serves:` lines, and old titles' `lane-NNNN, criterion N`. */
 	readonly serves: readonly { readonly lane: string; readonly criterion: number }[];
-	/** Its `Builds:` lines, and old titles' `decision NNNN step N`; a step as written, `6a` included. */
-	readonly builds: readonly { readonly decision: string; readonly step: string }[];
+	/**
+	 * Its `Builds:` lines, and old titles' `decision NNNN step N`; a step as written, `6a` included. With `carries`:
+	 * a step it carried for a closed stacked pull request, as `lanes/carried.toml` records it.
+	 */
+	readonly builds: readonly { readonly decision: string; readonly step: string; readonly carries?: number }[];
 	/** Lines that start `Serves:` or `Builds:` and don't parse: ignored. */
 	readonly malformed: readonly string[];
 }
@@ -147,19 +150,22 @@ export interface PullRequestEvidence {
 /** One step of a decision's build order, and the merged pull requests that build it. */
 export interface StepProgress {
 	readonly step: number;
-	readonly title: string;
+	/** Not recorded for a cited step the decision's build order doesn't have, which is never built. */
+	readonly title: Recorded<string>;
 	/** Each pull request, with the step as it names it: `6a` builds step 6. */
-	readonly builtBy: readonly { readonly number: number; readonly step: string }[];
+	readonly builtBy: readonly { readonly number: number; readonly step: string; readonly carries?: number }[];
 	readonly built: boolean;
 }
 
-/** A decision a criterion names, with its build order's steps. */
+/** A decision a criterion names, with the steps of its build order the criterion cites, or all of them. */
 export interface DecisionProgress {
 	readonly decision: string;
 	readonly title: Recorded<string>;
-	/** Not recorded when the checkout has no such decision, or it has no numbered build order. */
+	/** The steps the criterion cites (`Built by [decision 0007](…) steps 1 and 2.`), or `every step` when it links the decision whole. */
+	readonly cited: "every step" | readonly number[];
+	/** The cited steps; not recorded when the checkout has no such decision, or it has no numbered build order. */
 	readonly steps: Recorded<readonly StepProgress[]>;
-	/** Every step has a merged pull request that builds it; false when its steps aren't recorded. */
+	/** Every cited step has a merged pull request that builds it; false when its steps aren't recorded. */
 	readonly built: boolean;
 }
 

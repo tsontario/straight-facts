@@ -4,8 +4,8 @@ import { parseApprovers } from "../control-plane/roster";
 import { loadFactoryBudget, loadFactoryWindow, loadLaneCharters, type LaneCharter, type Window } from "../model-proxy/budgets";
 import type { Amount } from "../model-proxy/policy";
 import { isRecord } from "../util/guards";
-import { loadHistory } from "./history";
-import type { MainHistory, Recorded } from "./types";
+import { CARRIED_FILE, loadHistory, parseCarried, withCarried, type CarriedProblem } from "./history";
+import { NOT_RECORDED, type MainHistory, type Recorded } from "./types";
 
 /**
  * The declarative files in git that the read model reads (decision 0005 §1): the roster,
@@ -37,8 +37,10 @@ export interface Checkout {
 	readonly laws: readonly MarkdownFile[];
 	readonly amendments: readonly MarkdownFile[];
 	readonly decisions: readonly MarkdownFile[];
-	/** Not recorded when the checkout is not a git checkout. */
+	/** Not recorded when the checkout is not a git checkout. Its pull requests' builds include what `lanes/carried.toml` records they carried. */
 	readonly history: Recorded<MainHistory>;
+	/** What `lanes/carried.toml` holds that can't be credited: a malformed entry, or a pull request not merged on main. */
+	readonly carriedProblems: readonly CarriedProblem[];
 }
 
 /** The checkout this file is in. */
@@ -70,11 +72,22 @@ export async function loadCheckout(root: string = CHECKOUT_ROOT): Promise<Checko
 			laws: await markdownFiles(root, "laws", name => /^L-\d{4}-/.test(name)),
 			amendments: await markdownFiles(root, "amendments", name => /^\d{4}-/.test(name)),
 			decisions: await markdownFiles(root, "docs/decisions", name => /^\d{4}-/.test(name)),
-			history: await loadHistory(root),
+			...(await historyWithCarried(root)),
 		};
 	} catch (error) {
 		throw new CheckoutError(`cannot read the checkout at ${root}: ${error instanceof Error ? error.message : String(error)}`);
 	}
+}
+
+/** main's history, with what `lanes/carried.toml` records, if the checkout has it. */
+async function historyWithCarried(root: string): Promise<Pick<Checkout, "history" | "carriedProblems">> {
+	const history = await loadHistory(root);
+	const file = Bun.file(join(root, CARRIED_FILE));
+	if (!(await file.exists())) return { history, carriedProblems: [] };
+	const carried = parseCarried(await file.text());
+	if (history === NOT_RECORDED) return { history, carriedProblems: carried.problems };
+	const applied = withCarried(history, carried.entries);
+	return { history: applied.history, carriedProblems: [...carried.problems, ...applied.problems] };
 }
 
 async function markdownFiles(root: string, dir: string, include: (name: string) => boolean): Promise<MarkdownFile[]> {

@@ -215,7 +215,9 @@ function criterionText(criterion: CriterionProgress, indent: string): string {
 		...criterion.decisions.map(
 			decision =>
 				`${indent}   decision ${decision.decision} (${decision.title}): ${
-					decision.steps === NOT_RECORDED ? `build order ${NOT_RECORDED}` : decision.steps.map(step => `step ${step.step} ${step.built ? `built by ${step.builtBy.map(by => `#${by.number}`).join(" ")}` : "not built"}`).join("; ")
+					decision.steps === NOT_RECORDED
+						? `build order ${NOT_RECORDED}`
+						: `${decision.cited === "every step" ? "every step" : `cites steps ${decision.cited.join(", ")}`}: ${decision.steps.map(step => `step ${step.step} ${step.title === NOT_RECORDED ? "not in its build order" : step.built ? `built by ${step.builtBy.map(by => `#${by.number}${by.carries === undefined ? "" : `, carrying #${by.carries}`}`).join(" ")}` : "not built"}`).join("; ")}`
 				}`,
 		),
 		...criterion.pullRequests.map(pr => `${indent}   merged #${pr.number} ${pr.date.slice(0, 10)} ${pr.title} (via ${pr.via.join(", ")})`),
