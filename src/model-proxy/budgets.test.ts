@@ -15,8 +15,11 @@ describe("the wall-clock windows in the charters and the factory budget", () => 
 		rmSync(dir, { recursive: true, force: true });
 	});
 
-	const charter = (name: string, id: string, opened: string, weeks: string): void => {
-		writeFileSync(join(dir, name), `---\nid: ${id}\nstatus: open\nopened: ${opened}\nbudget:\n  money_usd: 600\n  tokens: 60000000\n${weeks === "" ? "" : `  wall_clock_weeks: ${weeks}\n`}---\n\n## Goal\n`);
+	const charter = (name: string, id: string, opened: string, weeks: string, priority = "2"): void => {
+		writeFileSync(
+			join(dir, name),
+			`---\nid: ${id}\nstatus: open\n${priority === "" ? "" : `priority: ${priority}\n`}opened: ${opened}\nbudget:\n  money_usd: 600\n  tokens: 60000000\n${weeks === "" ? "" : `  wall_clock_weeks: ${weeks}\n`}---\n\n## Goal\n`,
+		);
 	};
 
 	test("are read from a lane's opened date and its wall_clock_weeks, closing that many weeks later, at the start of the day in UTC", async () => {
@@ -58,5 +61,15 @@ describe("the wall-clock windows in the charters and the factory budget", () => 
 		expect(await loadFactoryWindow()).toBeDefined();
 		const lanes = await loadLaneCharters();
 		expect(lanes.get("lane-0002")?.window).toBeDefined();
+	});
+
+	test("give each lane's priority, and a charter without a whole priority from 1 is refused", async () => {
+		charter("0002-a.md", "lane-0002", "2026-11-29", "6", "3");
+		expect((await loadLaneCharters(dir)).get("lane-0002")?.priority).toBe(3);
+		for (const priority of ["", "0", "1.5", '"1"']) {
+			charter("0002-a.md", "lane-0002", "2026-11-29", "6", priority);
+			expect(((await loadLaneCharters(dir).catch((error: unknown) => error)) as Error).message).toBe(`${join(dir, "0002-a.md")}: priority must be a whole number from 1`);
+		}
+		expect([...(await loadLaneCharters()).values()].map(lane => lane.priority)).toEqual([1, 2, 3]);
 	});
 });

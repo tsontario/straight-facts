@@ -27,6 +27,6 @@ A self-contained interruption (clause 3) can be resolved without the human havin
 ## Enforcement
 
 - **In force:** none (advisory).
-- **Built, not yet in force at runtime:** the approvals channel (`src/approvals/`) delivers each pending interruption once, as an issue in the private approvals repository, and reports each halt in force there. `request_approval` refuses a request without the decision, the options, a recommendation and the evidence (clause 3). No orchestrator starts sessions through the launcher yet.
+- **Built, not yet in force at runtime:** the approvals channel (`src/approvals/`), which the orchestrator runs, delivers each pending interruption once, as an issue in the private approvals repository, and reports each halt in force there. `request_approval` refuses a request without the decision, the options, a recommendation and the evidence (clause 3). The orchestrator's first budget hold of a lane's tasks, or of the factory's, is delivered as an interruption with the remaining budget and the held tasks as evidence (clause 2.3).
 - **Planned:**
   - The channel accepts only the categories in clause 2.

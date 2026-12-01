@@ -10,7 +10,7 @@ import type { ControlClone } from "../changes/clone";
 import type { Publisher } from "../changes/publish";
 import type { Scanner } from "../changes/scan";
 import { taskBranch } from "../changes/submit";
-import { handBackToSandbox, submitWorkTool, taskQueue, updateFromMainTool } from "../changes/tool";
+import { handBackToSandbox, submitWorkTool, taskQueue, updateFromMainTool, type TaskQueue } from "../changes/tool";
 import type { JsonValue } from "../event-log/canonical-json";
 import type { EventLog } from "../event-log/event-log";
 import { scopeCovers } from "../gateway/halt";
@@ -39,18 +39,22 @@ import { assessImages, type ImageAssessment, type ScanSummary } from "./rescan";
  *    a runtime that takes its tools over MCP, the session's host tools are registered with
  *    the token for the MCP endpoint, and the gateway serves the tool route (decision 0006
  *    §2); for any other, neither;
- * 4. fills the task's empty workspace with its branch at the base commit, from a sandbox
- *    fed a bundle of the base, since the control plane never runs git in a workspace
- *    (§5); then starts the session's sandbox, which runs the task's agent runtime, omp in
- *    RPC mode (§1, §2, decision 0006 §1);
+ * 4. fills the task's empty workspace, since the control plane never runs git in a
+ *    workspace (§5), from a sandbox fed a bundle: for a `work` session, the task's first,
+ *    its branch at the base commit; for any later session, the branch's head as fetched
+ *    from `sf/<task>` on the fixed remote, which must still contain the base, with `main`
+ *    at `refs/sf/main` (decision 0003 §5), or the base if the branch isn't there yet. Then
+ *    it starts the session's sandbox, which runs the task's agent runtime, omp in RPC mode
+ *    (§1, §2, decision 0006 §1);
  * 5. once the agent is up, checks the halt once more, so a halt raised while the sandbox
  *    was starting, which its kill may have missed, still stops it; then gives the agent
  *    its host tools, through its session: `submit_work` and `update_from_main` (§5,
  *    decision 0003 §3), and `request_approval`; and offers a clean catch-up of its branch
  *    with `main`, in the same queue as its submissions (decision 0003 §4);
- * 6. records `sandbox.started` and `sandbox.stopped`, with the wall time sandbox spend is
- *    computed from (L-0027 §6), and kills the task at its deadline, retrying until it is
- *    gone.
+ * 6. records `sandbox.started`, with the session's purpose and minutes, and
+ *    `sandbox.stopped`, with the wall time sandbox spend is computed from (L-0027 §6), and
+ *    kills the task at its deadline, the launch's start plus the session's minutes,
+ *    retrying until it is gone.
  *
  * The launcher is the only module that uses an agent runtime (`runtimes/`); what it does
  * with a session is the same whichever runtime runs it. The task token goes to the
@@ -80,6 +84,13 @@ export interface ControlPlane {
 	readonly approvals: IssueApi;
 }
 
+/**
+ * Why a session of a task was started (decision 0007 §3): `work`, its first, from the
+ * task's base; `rework`, after a failing gate or verdict; `conflict`, after a conflicted
+ * catch-up; `retry`, after a session was lost or failed to launch.
+ */
+export type SessionPurpose = "work" | "rework" | "conflict" | "retry";
+
 export interface TaskSpec {
 	readonly taskId: string;
 	readonly laneId: string;
@@ -93,8 +104,15 @@ export interface TaskSpec {
 	/** A model in the price policy, which the model proxy enforces. */
 	readonly model: string;
 	readonly budget: Amount;
-	/** When the control plane kills the task. */
-	readonly deadline: Date;
+	/** Why the session is started: a `work` session fills its workspace from the base, any other from the task's branch. */
+	readonly purpose: SessionPurpose;
+	/** The minutes the session may run: the control plane kills it this long after the launch starts. */
+	readonly minutes: number;
+	/**
+	 * The task's queue, in which its submissions, deliveries of main and catch-ups run one at
+	 * a time; the orchestrator keeps one per task, across its sessions. A fresh one by default.
+	 */
+	readonly queue?: TaskQueue;
 }
 
 /** Why a session ended: the agent exited, it was stopped, its deadline came, or a halt covered it. */
@@ -119,6 +137,8 @@ export interface Session<S extends AgentSession = AgentSession> {
 	 * `main` has moved belongs to the orchestrator (decision 0003 §4, build step 4).
 	 */
 	catchUp(): Promise<CatchUpOutcome>;
+	/** What the workspace was filled from: the base, or the task's branch at `head`, with `main` at `refs/sf/main`. */
+	readonly filled: { readonly from: "base"; readonly head: string } | { readonly from: "branch"; readonly head: string; readonly main: string };
 	/** Settles once the sandbox has exited and the task is cleaned up, with why it ended. */
 	readonly ended: Promise<StopReason>;
 }
@@ -165,8 +185,9 @@ export function launchTask<S extends AgentSession>(plane: ControlPlane, spec: Ta
 export async function launchTask(plane: ControlPlane, spec: TaskSpec, runtime: AgentRuntime = omp): Promise<Session> {
 	validateTask(spec);
 	if (!MODEL.test(spec.model)) throw new LaunchError(`not a model id: ${JSON.stringify(spec.model)}`);
-	if (spec.deadline.getTime() <= Date.now()) throw new LaunchError("the task's deadline has passed");
-	if (spec.deadline.getTime() - Date.now() > MAX_DEADLINE_MS) throw new LaunchError("a task's deadline must be within 24 days");
+	if (!(spec.minutes > 0)) throw new LaunchError("the session has no minutes to run");
+	if (spec.minutes * 60_000 > MAX_DEADLINE_MS) throw new LaunchError("a session's minutes must be within 24 days");
+	const deadline = new Date(Date.now() + spec.minutes * 60_000);
 	if (!SHA.test(spec.base)) throw new LaunchError(`not a commit: ${JSON.stringify(spec.base)}`);
 	if (!isEmptyDirectory(spec.workspace)) throw new LaunchError("the task's workspace must be an empty directory");
 	const target = { lane: spec.laneId, repo: spec.repo };
@@ -193,14 +214,15 @@ export async function launchTask(plane: ControlPlane, spec: TaskSpec, runtime: A
 	// The rescan can take a while: the halt and the deadline may have come meanwhile.
 	const halted = await writeHaltFile({ log: plane.log, approvers: plane.approvers, haltDir: plane.haltDir });
 	if (halted.some(scope => scopeCovers(scope, target))) throw refuse("halted", {}, haltMessage);
-	if (spec.deadline.getTime() <= Date.now()) throw refuse("deadline", {}, "the task's deadline passed while it was being launched");
+	if (deadline.getTime() <= Date.now()) throw refuse("deadline", {}, "the task's deadline passed while it was being launched");
 	const clone = await plane.clone(spec.repo);
 	const main = await clone.fetchBranch("main", `refs/sf/remote-main/${spec.taskId}`);
 	if (main === undefined || !(await clone.isAncestor(spec.base, main).catch(() => false))) throw new LaunchError(`${spec.base} is not on ${spec.repo}'s main`);
+	const filled = await workspaceSource(spec, clone, main);
 
 	const task = { taskId: spec.taskId, laneId: spec.laneId, repo: spec.repo, base: spec.base, kind: spec.kind };
 	// A task's submissions, deliveries of main and catch-ups run one at a time.
-	const queue = taskQueue();
+	const queue = spec.queue ?? taskQueue();
 	// The session's tools, made once. A runtime that takes them over MCP gets them from the MCP
 	// endpoint, which serves these for the task's token until it is unregistered, through its
 	// gateway's tool route; only such a runtime's gateway serves that route (decision 0006 §2).
@@ -225,7 +247,7 @@ export async function launchTask(plane: ControlPlane, spec: TaskSpec, runtime: A
 			model: { proxy: plane.proxyUrl, token },
 			tools: mcp,
 		});
-		await provisionWorkspace(plane, spec, clone, network.name);
+		await provisionWorkspace(plane, spec, clone, network.name, filled, deadline);
 		proc = startSandbox(plane.images.sandbox, {
 			taskId: spec.taskId,
 			laneId: spec.laneId,
@@ -253,12 +275,12 @@ export async function launchTask(plane: ControlPlane, spec: TaskSpec, runtime: A
 		if (reason === "exited") reason = why;
 		void killUntilExited(spec.taskId, sandbox.exited, () => record("sandbox.kill_failed", { reason: why }));
 	};
-	const deadline = setTimeout(() => kill("deadline"), Math.max(0, spec.deadline.getTime() - Date.now()));
+	const deadlineTimer = setTimeout(() => kill("deadline"), Math.max(0, deadline.getTime() - Date.now()));
 	let approvalPolls: ReturnType<typeof setInterval> | undefined;
 	const ended = sandbox.exited.then(async code => {
 		exited = true;
 		const why = reason;
-		clearTimeout(deadline);
+		clearTimeout(deadlineTimer);
 		clearInterval(approvalPolls);
 		plane.proxy.unregisterTask(token);
 		await taskNetwork.stop();
@@ -282,7 +304,14 @@ export async function launchTask(plane: ControlPlane, spec: TaskSpec, runtime: A
 	};
 
 	try {
-		record("sandbox.started", { model: spec.model, sandbox: plane.images.sandbox, gateway: plane.images.gateway, deadline: spec.deadline.toISOString() });
+		record("sandbox.started", {
+			model: spec.model,
+			sandbox: plane.images.sandbox,
+			gateway: plane.images.gateway,
+			purpose: spec.purpose,
+			minutes: spec.minutes,
+			deadline: deadline.toISOString(),
+		});
 		await withTimeout(rpc.ready(), READY_TIMEOUT_MS, `${runtime.name} did not start in time`);
 	} catch (error) {
 		// The session failing by itself, its output ending, means the agent exited on its own,
@@ -331,37 +360,63 @@ export async function launchTask(plane: ControlPlane, spec: TaskSpec, runtime: A
 					...(exited ? {} : { handBack: (file: string, ref: string, head: string) => handBackToSandbox(spec.taskId, file, ref, head) }),
 				}),
 			),
+		filled,
 		ended,
 	};
 }
 
 /**
- * Fills the task's empty workspace with its branch at the base commit. A sandbox does it,
- * under the same limits as the session's, from a bundle of the base it reads on stdin;
- * the control plane runs no git in the workspace (decision 0002 §5).
+ * What a session's workspace is filled from: for a `work` session, the base; for any
+ * other, the task's branch as fetched from the fixed remote, if it is there, with `main`
+ * (decision 0003 §5). Throws `LaunchError` if the branch no longer contains the base.
  */
-async function provisionWorkspace(plane: ControlPlane, spec: TaskSpec, clone: ControlClone, network: string): Promise<void> {
+async function workspaceSource(spec: TaskSpec, clone: ControlClone, main: string): Promise<Session["filled"]> {
+	if (spec.purpose === "work") return { from: "base", head: spec.base };
 	const branch = taskBranch(spec.taskId);
+	const head = await clone.fetchBranch(branch, `refs/sf/remote/${spec.taskId}`);
+	// A session that never pushed leaves no branch: the next starts from the base again.
+	if (head === undefined) return { from: "base", head: spec.base };
+	if (!(await clone.isAncestor(spec.base, head).catch(() => false))) throw new LaunchError(`${branch} no longer contains the task's base ${spec.base}`);
+	return { from: "branch", head, main };
+}
+
+/**
+ * Fills the task's empty workspace with its branch at `filled.head`, and, when that is
+ * the branch's pushed head, `main` at `refs/sf/main`. A sandbox does it, under the same
+ * limits as the session's, from a bundle it reads on stdin; the control plane runs no git
+ * in the workspace (decision 0002 §5).
+ */
+async function provisionWorkspace(plane: ControlPlane, spec: TaskSpec, clone: ControlClone, network: string, filled: Session["filled"], deadline: Date): Promise<void> {
+	const branch = taskBranch(spec.taskId);
+	const mainRef = `refs/sf/provision/${spec.taskId}/main`;
 	const dir = await mkdtemp(join(tmpdir(), "sf-base-"));
 	try {
 		const bundle = join(dir, "base.bundle");
-		await clone.run(["update-ref", `refs/heads/${branch}`, spec.base]);
-		await clone.bundle(`refs/heads/${branch}`, bundle);
+		await clone.run(["update-ref", `refs/heads/${branch}`, filled.head]);
+		if (filled.from === "branch") await clone.run(["update-ref", mainRef, filled.main]);
+		await clone.run(["bundle", "create", "--quiet", bundle, `refs/heads/${branch}`, ...(filled.from === "branch" ? [mainRef] : [])]);
 		await clone.run(["update-ref", "-d", `refs/heads/${branch}`]);
+		if (filled.from === "branch") await clone.run(["update-ref", "-d", mainRef]);
+		const fill = [
+			"cat > /tmp/base.bundle",
+			`git clone --quiet --branch '${branch}' /tmp/base.bundle /workspace`,
+			...(filled.from === "branch" ? [`git -C /workspace fetch --quiet --no-tags /tmp/base.bundle '${mainRef}:refs/sf/main'`] : []),
+			"git -C /workspace remote remove origin",
+		].join(" && ");
 		const proc = startSandbox(plane.images.sandbox, {
 			taskId: spec.taskId,
 			laneId: spec.laneId,
 			repo: spec.repo,
 			network,
 			workspace: spec.workspace,
-			command: ["sh", "-c", `cat > /tmp/base.bundle && git clone --quiet --branch '${branch}' /tmp/base.bundle /workspace && git -C /workspace remote remove origin`],
+			command: ["sh", "-c", fill],
 			readOnly: spec.kind.network.readOnly,
 		});
 		const stderr = new Response(proc.stderr).text();
 		void new Response(proc.stdout).text();
 		proc.stdin.write(await Bun.file(bundle).bytes());
 		await proc.stdin.end();
-		const timeout = Math.min(PROVISION_TIMEOUT_MS, Math.max(0, spec.deadline.getTime() - Date.now()));
+		const timeout = Math.min(PROVISION_TIMEOUT_MS, Math.max(0, deadline.getTime() - Date.now()));
 		const code = await withTimeout(proc.exited, timeout, "filling the workspace took too long").catch(async (error: unknown) => {
 			await killUntilExited(spec.taskId, proc.exited, () => {});
 			throw error;
@@ -421,7 +476,7 @@ function tail(stream: ReadableStream<Uint8Array>, limit: number): () => string {
 	return () => kept;
 }
 
-interface Interruption {
+export interface Interruption {
 	/** What the interruption is about, which with `reference` and `flag` makes it one condition. */
 	readonly category: string;
 	readonly reference: string;
@@ -434,7 +489,7 @@ interface Interruption {
  * digest; later occurrences are only recorded as events. The approval channel (decision
  * 0002 §5) delivers pending interruptions.
  */
-function interruptOnce(log: EventLog, interruption: Interruption): void {
+export function interruptOnce(log: EventLog, interruption: Interruption): void {
 	for (const event of log.read()) {
 		const prior = event.payload;
 		if (event.type !== "interruption.pending" || typeof prior !== "object" || prior === null || Array.isArray(prior)) continue;

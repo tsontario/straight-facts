@@ -44,9 +44,9 @@ const taskToml = (fields: Readonly<Record<string, unknown>> = {}, budget?: { mon
 /** Charters: lane-0002 open, lane-0001 closed, with `lane` replacing parts of lane-0002's. */
 function charters(lane: Partial<LaneCharter> = {}): ReadonlyMap<string, LaneCharter> {
 	return new Map([
-		["lane-0001", { open: false, budget: LARGE, window: LANE_WINDOW }],
-		["lane-0002", { open: true, budget: LANE_BUDGET, window: LANE_WINDOW, ...lane }],
-		["lane-0003", { open: true, budget: LARGE, window: LANE_WINDOW }],
+		["lane-0001", { open: false, priority: 1, budget: LARGE, window: LANE_WINDOW }],
+		["lane-0002", { open: true, priority: 2, budget: LANE_BUDGET, window: LANE_WINDOW, ...lane }],
+		["lane-0003", { open: true, priority: 3, budget: LARGE, window: LANE_WINDOW }],
 	]);
 }
 
@@ -126,7 +126,7 @@ describe("recording a task", () => {
 	test("refuses a task id recorded before, whoever recorded it, but not one only refused before", async () => {
 		log.append({ type: "task.recorded", actor: "@someone", task: "t-reused", lane: "lane-0002", payload: {} });
 		expect(await attempt(taskToml({ id: "t-reused" }))).toEqual({ code: "reused_id", added: [["task.refused", "control-plane", "t-reused", "lane-0002", { code: "reused_id" }]] });
-		// Checking alone refuses it, before the hand-run command would start its model proxy.
+		// Checking alone refuses it, as well as recording.
 		expect(((await checkTask(plane, parseTaskFile(taskToml({ id: "t-reused" })), options).catch((error: unknown) => error)) as TaskRefused).code).toBe("reused_id");
 		await attempt(taskToml({ id: "t-fresh", kind: "anything" }));
 		expect((await attempt(taskToml({ id: "t-fresh" }))).code).toBeUndefined();

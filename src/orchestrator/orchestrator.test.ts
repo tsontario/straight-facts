@@ -1,0 +1,609 @@
+import { afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { JsonValue } from "../event-log/canonical-json";
+import { EventLog, type LoggedEvent } from "../event-log/event-log";
+import { LaunchRefused, type ControlPlane, type RefusalCode, type Session, type StopReason, type TaskSpec } from "../launcher/launcher";
+import type { LaneCharter, Window } from "../model-proxy/budgets";
+import type { Amount } from "../model-proxy/policy";
+import { loadTaxonomy, type Taxonomy } from "../tasks/taxonomy";
+import { isRecord } from "../util/guards";
+import { Orchestrator, type OrchestratorOptions } from "./orchestrator";
+import { FOLLOW_UP } from "./session";
+import { taskState } from "./state";
+
+const NANO = 1_000_000_000;
+const APPROVERS: ReadonlySet<string> = new Set(["@approver"]);
+const REPO = "tsontario/straight-facts";
+const BASE = "a".repeat(40);
+const START = new Date("2026-12-01T00:00:00Z");
+/** Open from before the tests' clock to long after it. */
+const OPEN: Window = { start: new Date("2026-11-01T00:00:00Z"), weeks: 52 };
+const LARGE: Amount = { nanoUsd: 1_000_000 * NANO, tokens: 1_000_000_000 };
+const unused = (): never => {
+	throw new Error("not used by the orchestrator's own tests");
+};
+
+let taxonomy: Taxonomy;
+beforeAll(async () => {
+	taxonomy = await loadTaxonomy();
+});
+
+/** How a fake session's agent behaves once prompted. */
+type Agent = "hang" | "submit" | "idle" | "broke";
+
+/** A session that records what the launcher would, and ends when the test or a stop says. */
+interface FakeSession extends Session {
+	readonly spec: TaskSpec;
+	readonly prompts: string[];
+	exit(why: StopReason): void;
+}
+
+describe("the orchestrator, with sessions of its own making", () => {
+	let dir: string;
+	let log: EventLog;
+	let clock: Date;
+	let plane: ControlPlane;
+	/** Every launch asked for, in order. */
+	let launches: TaskSpec[];
+	/** The latest session of each task. */
+	let sessions: Map<string, FakeSession>;
+	/** What each task's agent does; `hang` by default. */
+	let agents: Map<string, Agent>;
+	/** Launches that fail, by task: with an error, or refused with a code. */
+	let failing: Map<string, RefusalCode | undefined>;
+	let removed: string[];
+
+	beforeEach(() => {
+		dir = mkdtempSync(join(tmpdir(), "sf-orchestrator-"));
+		clock = START;
+		log = EventLog.open(join(dir, "events.sqlite"), { now: () => clock });
+		launches = [];
+		sessions = new Map();
+		agents = new Map();
+		failing = new Map();
+		removed = [];
+		plane = {
+			log,
+			approvers: APPROVERS,
+			haltDir: join(dir, "halt"),
+			proxy: { registerTask: unused, unregisterTask: unused, raiseTaskBudget: unused },
+			proxyUrl: "http://host.docker.internal:1",
+			images: { sandbox: "ghcr.io/x/sandbox@sha256:aa", gateway: "ghcr.io/x/gateway@sha256:bb" },
+			rescanReport: unused,
+			clone: unused,
+			publisher: { push: unused, pullRequest: unused },
+			scanner: { commits: unused, text: unused },
+			approvals: { open: unused, commentsSince: unused, comment: unused, issue: unused, reply: unused, close: unused },
+		};
+	});
+
+	afterEach(() => {
+		log.close();
+		rmSync(dir, { recursive: true, force: true });
+	});
+
+	const lanes = (changes: Readonly<Record<string, Partial<LaneCharter>>> = {}): ReadonlyMap<string, LaneCharter> =>
+		new Map([
+			["lane-0001", { open: false, priority: 1, budget: LARGE, window: OPEN, ...changes["lane-0001"] }],
+			["lane-0002", { open: true, priority: 2, budget: LARGE, window: OPEN, ...changes["lane-0002"] }],
+			["lane-0003", { open: true, priority: 3, budget: LARGE, window: OPEN, ...changes["lane-0003"] }],
+		]);
+
+	const record = (type: string, task: string | undefined, payload: JsonValue, lane = "lane-0002", actor = "control-plane"): LoggedEvent =>
+		log.append({ type, actor, payload, ...(task === undefined ? {} : { task, lane }) });
+
+	function fake(spec: TaskSpec): FakeSession {
+		const ended = Promise.withResolvers<StopReason>();
+		let done = false;
+		const prompts: string[] = [];
+		const exit = (why: StopReason): void => {
+			if (done) return;
+			done = true;
+			record("sandbox.stopped", spec.taskId, { reason: why, exit_code: 0, wall_ms: 0 }, spec.laneId);
+			ended.resolve(why);
+		};
+		const prompt = async (message: string): Promise<{ status: "completed" }> => {
+			prompts.push(message);
+			const agent = agents.get(spec.taskId) ?? "hang";
+			if (agent === "hang") await new Promise<never>(() => {});
+			if (agent === "submit") record("change.submitted", spec.taskId, { commit: "c".repeat(40), pull_request: `https://example.invalid/pull/${spec.taskId}` }, spec.laneId);
+			if (agent === "broke") record("model.refused", spec.taskId, { code: "over_budget", count: 1 }, spec.laneId);
+			return { status: "completed" };
+		};
+		record("sandbox.started", spec.taskId, { purpose: spec.purpose, minutes: spec.minutes }, spec.laneId);
+		return {
+			spec,
+			prompts,
+			exit,
+			rpc: { ready: async () => {}, setHostTools: async () => {}, prompt, followUp: async () => {}, idle: async () => {}, close: async () => {} },
+			prompt,
+			stop: async () => {
+				exit("stopped");
+				return ended.promise;
+			},
+			checkApprovals: async () => {},
+			catchUp: unused,
+			filled: { from: "base", head: spec.base },
+			ended: ended.promise,
+		};
+	}
+
+	/** Resolves once the task's next launch has its session, or has failed. */
+	const waiters = new Map<string, () => void>();
+	const launched = (task: string): Promise<void> => new Promise(resolve => waiters.set(task, resolve));
+
+	function orchestrator(options: Partial<OrchestratorOptions> = {}): Orchestrator {
+		return new Orchestrator({
+			plane,
+			lanes: lanes(),
+			factory: { budget: LARGE, window: OPEN },
+			limits: { sessions: 3, sessionsPerLane: 2 },
+			taxonomy,
+			workspaces: join(dir, "workspaces"),
+			now: () => clock,
+			removeContainers: async task => void removed.push(task),
+			launch: async spec => {
+				launches.push(spec);
+				try {
+					if (failing.has(spec.taskId)) {
+						const code = failing.get(spec.taskId);
+						throw code === undefined ? new Error("the runtime didn't start") : new LaunchRefused(code, "refused");
+					}
+					const session = fake(spec);
+					sessions.set(spec.taskId, session);
+					return session;
+				} finally {
+					waiters.get(spec.taskId)?.();
+				}
+			},
+			...options,
+		});
+	}
+
+	/** Records a task as an approver would: a docs task, with `budget` dollars and tokens, and `minutes`. */
+	function task(id: string, lane = "lane-0002", budget = { money_usd: 2, tokens: 2_000_000 }, minutes = 10): void {
+		record(
+			"task.recorded",
+			id,
+			{ repo: REPO, kind: "docs", base: BASE, model: "some-model", budget, deadline_minutes: minutes, acceptance: ["it is done"], instructions: "Do it.\n" },
+			lane,
+			"@approver",
+		);
+	}
+
+	/** Lets every session end and its records land: everything after a fake session ends is promise callbacks. */
+	const settle = (): Promise<void> => new Promise(resolve => setImmediate(resolve));
+	/** Starts the queue's next sessions and waits until each listed task's launch has its session. */
+	async function pass(o: Orchestrator, ...starting: string[]): Promise<void> {
+		const ready = starting.map(launched);
+		o.pass();
+		await Promise.all(ready);
+		await settle();
+	}
+	async function end(id: string, why: StopReason = "exited"): Promise<void> {
+		sessions.get(id)?.exit(why);
+		await settle();
+		await settle();
+	}
+	/** Ends a running session as submitted: the control plane records the submission, then the sandbox stops. */
+	async function submit(id: string): Promise<void> {
+		record("change.submitted", id, { commit: "c".repeat(40), pull_request: `https://example.invalid/pull/${id}` }, sessions.get(id)?.spec.laneId);
+		await end(id, "stopped");
+	}
+
+	const ofTask = (id: string, type: string): Record<string, JsonValue>[] =>
+		[...log.readTask(id)].filter(event => event.type === type && event.actor === "control-plane" && isRecord(event.payload)).map(event => event.payload as Record<string, JsonValue>);
+	const started = (): string[] => [...log.read()].filter(event => event.type === "task.session_started").map(event => event.task ?? "");
+	const state = (id: string): unknown => taskState(log, APPROVERS, id);
+
+	test("runs a task's session: started with its number, purpose and minutes, ended submitted, the task left awaiting its gates", async () => {
+		task("t-a");
+		agents.set("t-a", "submit");
+		const o = orchestrator();
+		await pass(o, "t-a");
+		await settle();
+		expect(ofTask("t-a", "task.session_started")).toEqual([{ role: "doer", session: 1, purpose: "work", minutes: 10 }]);
+		expect(launches.map(spec => [spec.taskId, spec.laneId, spec.repo, spec.base, spec.model, spec.purpose, spec.minutes, spec.budget, spec.kind.name])).toEqual([
+			["t-a", "lane-0002", REPO, BASE, "some-model", "work", 10, { nanoUsd: 2 * NANO, tokens: 2_000_000 }, "docs"],
+		]);
+		// The prompt is the task's, and the agent submitted at once: no follow-up.
+		expect(sessions.get("t-a")?.prompts).toHaveLength(1);
+		expect(sessions.get("t-a")?.prompts[0]).toEndWith("## Instructions\n\nDo it.\n\n## Acceptance criteria\n\n1. it is done");
+		expect(ofTask("t-a", "task.session_ended")).toEqual([{ role: "doer", session: 1, reason: "submitted", pull_request: "https://example.invalid/pull/t-a", minutes: 0, follow_ups: 0 }]);
+		expect(state("t-a")).toEqual({ state: "submitted" });
+		expect(o.running).toEqual([]);
+		// Nothing more starts for it.
+		o.pass();
+		expect(started()).toEqual(["t-a"]);
+	});
+
+	test("closes a task whose agent stops without submitting after one follow-up, or whose last call was refused over budget", async () => {
+		task("t-quiet");
+		task("t-broke");
+		agents.set("t-quiet", "idle");
+		agents.set("t-broke", "broke");
+		const o = orchestrator();
+		await pass(o, "t-quiet", "t-broke");
+		await settle();
+		expect(sessions.get("t-quiet")?.prompts.filter(prompt => prompt === FOLLOW_UP)).toHaveLength(1);
+		expect(ofTask("t-quiet", "task.session_ended").map(payload => [payload.reason, payload.follow_ups])).toEqual([["no_submission", 1]]);
+		expect(state("t-quiet")).toEqual({ state: "closed", outcome: "not_done", reason: "no_submission" });
+		expect(state("t-broke")).toEqual({ state: "closed", outcome: "not_done", reason: "budget" });
+	});
+
+	test("holds a task under a halt, and starts it once the halt is lifted", async () => {
+		task("t-a");
+		record("halt.raised", undefined, { scope: "lane:lane-0002", reason: "test" }, undefined, "@approver");
+		const o = orchestrator();
+		o.pass();
+		o.pass();
+		expect(started()).toEqual([]);
+		expect(ofTask("t-a", "task.held")).toEqual([{ code: "halted" }]);
+		expect(state("t-a")).toEqual({ state: "held", code: "halted" });
+		// A halt of the repository holds it too; one lifted by someone not on the roster lifts nothing.
+		record("halt.raised", undefined, { scope: `repo:${REPO}`, reason: "test" }, undefined, "@approver");
+		record("halt.lifted", undefined, { scope: "lane:lane-0002" }, undefined, "@approver");
+		record("halt.lifted", undefined, { scope: `repo:${REPO}` }, undefined, "@someone");
+		o.pass();
+		expect(started()).toEqual([]);
+		record("halt.lifted", undefined, { scope: `repo:${REPO}` }, undefined, "@approver");
+		await pass(o, "t-a");
+		expect(launches.map(spec => spec.taskId)).toEqual(["t-a"]);
+		expect(ofTask("t-a", "task.held")).toEqual([{ code: "halted" }]);
+		expect(state("t-a")).toEqual({ state: "working" });
+	});
+
+	test("ends a session a halt stopped as halted, and closes its task rather than resume it", async () => {
+		task("t-a");
+		const o = orchestrator();
+		await pass(o, "t-a");
+		record("halt.raised", undefined, { scope: "factory", reason: "test" }, undefined, "@approver");
+		await end("t-a", "halted");
+		expect(ofTask("t-a", "task.session_ended").map(payload => payload.reason)).toEqual(["halted"]);
+		expect(state("t-a")).toEqual({ state: "closed", outcome: "not_done", reason: "halted" });
+	});
+
+	test("holds a task its lane's spent budget can't fund, and one the factory's can't, interrupting once per budget", async () => {
+		const spend = (task: string, lane: string, usd: number): void => {
+			record("model.reserved", task, { reservation: `r-${task}`, reserved_nano_usd: usd * NANO, reserved_tokens: 1 }, lane);
+		};
+		task("t-lane");
+		task("t-lane-2");
+		task("t-factory", "lane-0003");
+		// Lane-0002 has $10 and has spent $9; the factory has $20 and has spent $19.
+		spend("spender", "lane-0002", 9);
+		spend("other", "lane-0003", 10);
+		const o = orchestrator({ lanes: lanes({ "lane-0002": { budget: { nanoUsd: 10 * NANO, tokens: LARGE.tokens } } }), factory: { budget: { nanoUsd: 20 * NANO, tokens: LARGE.tokens }, window: OPEN } });
+		o.pass();
+		o.pass();
+		expect(started()).toEqual([]);
+		expect(ofTask("t-lane", "task.held")).toEqual([{ code: "lane_budget" }]);
+		expect(ofTask("t-lane-2", "task.held")).toEqual([{ code: "lane_budget" }]);
+		expect(ofTask("t-factory", "task.held")).toEqual([{ code: "factory_budget" }]);
+		const interruptions = [...log.read()].filter(event => event.type === "interruption.pending").map(event => event.payload);
+		expect(structuredClone(interruptions)).toEqual([
+			{
+				category: "budget_hold",
+				reference: "lane:lane-0002",
+				decision: expect.stringContaining("lane-0002's budget"),
+				options: expect.any(Array),
+				recommendation: expect.any(String),
+				evidence: { remaining: { money_usd: 1, tokens: LARGE.tokens - 1 }, held: ["t-lane"] },
+			},
+			{
+				category: "budget_hold",
+				reference: "factory",
+				decision: expect.stringContaining("the factory's budget"),
+				options: expect.any(Array),
+				recommendation: expect.any(String),
+				evidence: { remaining: { money_usd: 1, tokens: LARGE.tokens - 2 }, held: ["t-factory"] },
+			},
+		]);
+		// Once an approver raises the budgets, which the next orchestrator reads when it starts, they go.
+		const raised = orchestrator();
+		await pass(raised, "t-lane", "t-lane-2", "t-factory");
+		expect(launches.map(spec => spec.taskId)).toEqual(["t-lane", "t-lane-2", "t-factory"]);
+	});
+
+	test("counts the unspent budgets of running sessions: a task that fits what is spent waits until a running one ends", async () => {
+		// $5 in the lane: a $3 task runs; a second $3 task would fit the spend alone, but not beside it.
+		task("t-first", "lane-0002", { money_usd: 3, tokens: 1000 });
+		task("t-second", "lane-0002", { money_usd: 3, tokens: 1000 });
+		const o = orchestrator({ lanes: lanes({ "lane-0002": { budget: { nanoUsd: 5 * NANO, tokens: LARGE.tokens } } }) });
+		await pass(o, "t-first");
+		expect(launches.map(spec => spec.taskId)).toEqual(["t-first"]);
+		expect(ofTask("t-second", "task.held")).toEqual([{ code: "lane_budget" }]);
+		// What the first task spends counts once, not twice: $1 spent leaves it $2 unspent.
+		record("model.reserved", "t-first", { reservation: "r-1", reserved_nano_usd: 1 * NANO, reserved_tokens: 10 });
+		o.pass();
+		expect(started()).toEqual(["t-first"]);
+		await submit("t-first");
+		await pass(o, "t-second");
+		expect(launches.map(spec => spec.taskId)).toEqual(["t-first", "t-second"]);
+		// Its own budget plus an approved raise is what the session registers.
+		task("t-raised", "lane-0003", { money_usd: 1, tokens: 1000 });
+		record("reserved.taken", "t-raised", { request: "q", comment: 1, approver: "@approver", action: { kind: "budget_raise", money_usd: 2, tokens: 500 } }, "lane-0003");
+		await pass(o, "t-raised");
+		expect(launches.at(-1)?.budget).toEqual({ nanoUsd: 3 * NANO, tokens: 1500 });
+	});
+
+	test("counts every lane's running sessions against the factory's budget, and a running session's spend once", async () => {
+		// $6 in the factory: a $3 task runs in lane-0003, and its spend so far moves from what it may spend to what is spent.
+		task("t-running", "lane-0003", { money_usd: 3, tokens: 1000 });
+		const o = orchestrator({ factory: { budget: { nanoUsd: 6 * NANO, tokens: LARGE.tokens }, window: OPEN } });
+		await pass(o, "t-running");
+		record("model.reserved", "t-running", { reservation: "r-1", reserved_nano_usd: 1 * NANO, reserved_tokens: 10 }, "lane-0003");
+		// $6 less $1 spent and $2 unspent leaves $3: a $3 task of another lane fits, and then not a cent is left.
+		task("t-fits", "lane-0002", { money_usd: 3, tokens: 1000 });
+		await pass(o, "t-fits");
+		expect(launches.map(spec => spec.taskId)).toEqual(["t-running", "t-fits"]);
+		task("t-over", "lane-0002", { money_usd: 0.01, tokens: 1 });
+		o.pass();
+		expect(started()).toEqual(["t-running", "t-fits"]);
+		expect(ofTask("t-over", "task.held")).toEqual([{ code: "factory_budget" }]);
+	});
+
+	test("closes queued tasks and stops running ones once their lane's or the factory's window has closed", async () => {
+		const laneEnds: Window = { start: new Date("2026-11-30T00:00:00Z"), weeks: 1 };
+		task("t-running");
+		task("t-queued");
+		task("t-other", "lane-0003");
+		const o = orchestrator({ lanes: lanes({ "lane-0002": { window: laneEnds } }), limits: { sessions: 3, sessionsPerLane: 1 } });
+		await pass(o, "t-running", "t-other");
+		expect([...o.running].sort()).toEqual(["t-other", "t-running"]);
+		clock = new Date("2026-12-07T00:00:00Z");
+		o.pass();
+		await settle();
+		await settle();
+		expect(ofTask("t-running", "task.session_ended").map(payload => payload.reason)).toEqual(["lane_window"]);
+		expect(ofTask("t-running", "sandbox.stopped").map(payload => payload.reason)).toEqual(["stopped"]);
+		expect(state("t-running")).toEqual({ state: "closed", outcome: "not_done", reason: "lane_window" });
+		expect(state("t-queued")).toEqual({ state: "closed", outcome: "not_done", reason: "lane_window" });
+		expect(o.running).toEqual(["t-other"]);
+		// The factory's window closes every lane's.
+		const factory = orchestrator({ factory: { budget: LARGE, window: laneEnds } });
+		task("t-late", "lane-0003");
+		factory.pass();
+		await settle();
+		expect(state("t-late")).toEqual({ state: "closed", outcome: "not_done", reason: "factory_window" });
+		expect(launches.map(spec => spec.taskId).sort()).toEqual(["t-other", "t-running"]);
+	});
+
+	test("runs only tasks an approver recorded with deadline minutes: not another's record, nor an older hand run's", async () => {
+		const payload = { repo: REPO, kind: "docs", base: BASE, model: "m", budget: { money_usd: 1, tokens: 1 }, deadline_minutes: 5, acceptance: ["x"], instructions: "x" };
+		record("task.recorded", "t-someone", payload, "lane-0002", "@someone");
+		const { deadline_minutes: _, ...older } = payload;
+		record("task.recorded", "t-hand", { ...older, deadline: "2026-11-30T12:00:00.000Z" }, "lane-0002", "@approver");
+		task("t-real");
+		const o = orchestrator();
+		await pass(o, "t-real");
+		expect(launches.map(spec => spec.taskId)).toEqual(["t-real"]);
+		expect([...log.read()].filter(event => event.task === "t-hand" || event.task === "t-someone").map(event => event.type)).toEqual(["task.recorded", "task.recorded"]);
+	});
+
+	test("closes a task whose lane has no open charter, or whose kind is no longer declared", () => {
+		task("t-closed-lane", "lane-0001");
+		task("t-gone-lane", "lane-0009");
+		record("task.recorded", "t-kind", { repo: REPO, kind: "no-such-kind", base: BASE, model: "m", budget: { money_usd: 1, tokens: 1 }, deadline_minutes: 5, acceptance: ["x"], instructions: "x" }, "lane-0002", "@approver");
+		orchestrator().pass();
+		expect(state("t-closed-lane")).toEqual({ state: "closed", outcome: "not_done", reason: "no_lane" });
+		expect(state("t-gone-lane")).toEqual({ state: "closed", outcome: "not_done", reason: "no_lane" });
+		expect(state("t-kind")).toEqual({ state: "closed", outcome: "not_done", reason: "undeclared_kind" });
+		expect(started()).toEqual([]);
+	});
+
+	test("starts the highest-priority lane's oldest task first, and keeps to the limits on sessions and sessions per lane", async () => {
+		task("t-low-1", "lane-0003");
+		task("t-low-2", "lane-0003");
+		task("t-high-1");
+		task("t-high-2");
+		task("t-high-3");
+		const o = orchestrator();
+		await pass(o, "t-high-1", "t-high-2", "t-low-1");
+		// Two of lane-0002's, its limit, then lane-0003's oldest: three in all.
+		expect(started()).toEqual(["t-high-1", "t-high-2", "t-low-1"]);
+		expect(state("t-high-3")).toEqual({ state: "queued" });
+		expect(state("t-low-2")).toEqual({ state: "queued" });
+		// A lane-0003 session ending frees a slot, but lane-0002 is at its limit: lane-0003's next goes.
+		await submit("t-low-1");
+		await pass(o, "t-low-2");
+		expect(started()).toEqual(["t-high-1", "t-high-2", "t-low-1", "t-low-2"]);
+		// A lane-0002 session ending lets lane-0002's third start.
+		await submit("t-high-1");
+		await pass(o, "t-high-3");
+		expect(started().at(-1)).toBe("t-high-3");
+		expect([...o.running].sort()).toEqual(["t-high-2", "t-high-3", "t-low-2"]);
+	});
+
+	test("gives a second session only the minutes the first left, and closes a task with none left as deadline", async () => {
+		task("t-a", "lane-0002", undefined, 10);
+		const o = orchestrator();
+		await pass(o, "t-a");
+		// The runtime exits by itself four minutes in: a failure, retried with the six minutes left.
+		clock = new Date(START.getTime() + 4 * 60_000);
+		await end("t-a");
+		expect(ofTask("t-a", "task.session_ended").map(payload => [payload.reason, payload.minutes])).toEqual([["failed", 4]]);
+		// Time queued between the sessions uses none.
+		clock = new Date(START.getTime() + 30 * 60_000);
+		await pass(o, "t-a");
+		expect(ofTask("t-a", "task.session_started")).toEqual([
+			{ role: "doer", session: 1, purpose: "work", minutes: 10 },
+			{ role: "doer", session: 2, purpose: "retry", minutes: 6 },
+		]);
+		expect(launches.map(spec => [spec.purpose, spec.minutes])).toEqual([
+			["work", 10],
+			["retry", 6],
+		]);
+		expect(sessions.get("t-a")?.prompts[0]).toContain("This is session 2 of the task, a retry session.");
+		// Both sessions share the task's one queue of submissions, deliveries and catch-ups.
+		expect(launches[0]?.queue).toBeFunction();
+		expect(launches[1]?.queue).toBe(launches[0]?.queue);
+		// The second uses its six and fails too: a retry is left, but no minutes.
+		clock = new Date(START.getTime() + 36 * 60_000);
+		await end("t-a");
+		expect(ofTask("t-a", "task.session_ended").map(payload => [payload.reason, payload.minutes])).toEqual([
+			["failed", 4],
+			["failed", 6],
+		]);
+		expect(state("t-a")).toEqual({ state: "queued" });
+		o.pass();
+		expect(state("t-a")).toEqual({ state: "closed", outcome: "not_done", reason: "deadline" });
+		expect(started()).toEqual(["t-a", "t-a"]);
+	});
+
+	test("closes a task whose launch the launcher refused for a halt or the deadline, without retrying it", async () => {
+		task("t-halted");
+		task("t-late");
+		task("t-flagged");
+		failing.set("t-halted", "halted");
+		failing.set("t-late", "deadline");
+		failing.set("t-flagged", "image_flagged");
+		const o = orchestrator({ limits: { sessions: 3, sessionsPerLane: 3 } });
+		await pass(o, "t-halted", "t-late", "t-flagged");
+		await settle();
+		expect(state("t-halted")).toEqual({ state: "closed", outcome: "not_done", reason: "halted" });
+		expect(state("t-late")).toEqual({ state: "closed", outcome: "not_done", reason: "deadline" });
+		// A flagged image is the launch failing: retried.
+		expect(ofTask("t-flagged", "task.session_ended").map(payload => payload.reason)).toEqual(["failed"]);
+		expect(state("t-flagged")).toEqual({ state: "queued" });
+	});
+
+	test("retries a session whose launch failed, at most twice, then closes the task as failed", async () => {
+		task("t-a");
+		failing.set("t-a", undefined);
+		const o = orchestrator();
+		for (let attempt = 0; attempt < 3; attempt += 1) {
+			const next = launched("t-a");
+			o.pass();
+			await next;
+			await settle();
+			await settle();
+		}
+		expect(ofTask("t-a", "task.session_started").map(payload => payload.purpose)).toEqual(["work", "retry", "retry"]);
+		expect(ofTask("t-a", "task.session_ended").map(payload => [payload.reason, payload.minutes])).toEqual([
+			["failed", 0],
+			["failed", 0],
+			["failed", 0],
+		]);
+		expect(state("t-a")).toEqual({ state: "closed", outcome: "not_done", reason: "failed" });
+		o.pass();
+		expect(started()).toHaveLength(3);
+	});
+
+	test("restarts after a crash: records each lost session, charging its minutes only to its last own event, and retries its task", async () => {
+		// A session the crashed orchestrator ran: its sandbox started, then two model calls.
+		task("t-lost", "lane-0002", undefined, 10);
+		record("task.session_started", "t-lost", { role: "doer", session: 1, purpose: "work", minutes: 10 });
+		record("sandbox.started", "t-lost", {});
+		clock = new Date(START.getTime() + 2 * 60_000);
+		record("model.reserved", "t-lost", { reservation: "r", reserved_nano_usd: 1, reserved_tokens: 1 });
+		clock = new Date(START.getTime() + 3 * 60_000);
+		record("model.call", "t-lost", { reservation: "r", cost_nano_usd: 1, tokens: 1 });
+		// During the outage, the approver tries the id again, and an approver's reply and the
+		// control plane's catch-up name the task: none of it is the session's own.
+		clock = new Date(START.getTime() + 20 * 60_000);
+		record("task.refused", "t-lost", { code: "reused_id" });
+		record("change.synced", "t-lost", { commit: "d".repeat(40) });
+		// A session the log shows ended is not lost.
+		task("t-done");
+		record("task.session_started", "t-done", { role: "doer", session: 1, purpose: "work", minutes: 10 });
+		record("change.submitted", "t-done", { commit: "c".repeat(40), pull_request: "https://example.invalid/pull/1" });
+		record("task.session_ended", "t-done", { role: "doer", session: 1, reason: "submitted", pull_request: "https://example.invalid/pull/1", minutes: 1, follow_ups: 0 });
+		// The restart, after a pause.
+		clock = new Date(START.getTime() + 30 * 60_000);
+		const o = orchestrator();
+		const before = [...log.read()].length;
+		await o.recover();
+		expect(removed).toEqual(["t-lost"]);
+		expect([...log.read()].slice(before).map(event => [event.task, event.type, event.payload])).toEqual([
+			["t-lost", "sandbox.stopped", { reason: "lost", exit_code: null, wall_ms: 30 * 60_000 }],
+			["t-lost", "task.session_ended", { role: "doer", session: 1, reason: "lost", pull_request: null, minutes: 3, follow_ups: 0 }],
+		]);
+		expect(state("t-lost")).toEqual({ state: "queued" });
+		await pass(o, "t-lost");
+		expect(launches.map(spec => [spec.taskId, spec.purpose, spec.minutes])).toEqual([["t-lost", "retry", 7]]);
+	});
+
+	test("restarts a lost session that never made a call with no minutes charged, and leaves one that submitted submitted", async () => {
+		task("t-silent");
+		record("task.session_started", "t-silent", { role: "doer", session: 1, purpose: "work", minutes: 10 });
+		record("sandbox.started", "t-silent", {});
+		task("t-submitted");
+		record("task.session_started", "t-submitted", { role: "doer", session: 1, purpose: "work", minutes: 10 });
+		record("sandbox.started", "t-submitted", {});
+		clock = new Date(START.getTime() + 5 * 60_000);
+		record("change.submitted", "t-submitted", { commit: "c".repeat(40), pull_request: "https://example.invalid/pull/9" });
+		// A session whose sandbox stopped before the crash is charged to its stop.
+		task("t-stopped");
+		record("task.session_started", "t-stopped", { role: "doer", session: 1, purpose: "work", minutes: 10 });
+		record("sandbox.started", "t-stopped", {});
+		clock = new Date(START.getTime() + 6 * 60_000);
+		record("sandbox.stopped", "t-stopped", { reason: "exited", exit_code: 1, wall_ms: 60_000 });
+		clock = new Date(START.getTime() + 60 * 60_000);
+		await orchestrator().recover();
+		const ended = (id: string): unknown[] => ofTask(id, "task.session_ended").map(payload => [payload.reason, payload.minutes, payload.pull_request]);
+		expect(ended("t-silent")).toEqual([["lost", 0, null]]);
+		expect(ended("t-submitted")).toEqual([["lost", 5, "https://example.invalid/pull/9"]]);
+		expect(ended("t-stopped")).toEqual([["lost", 1, null]]);
+		expect(ofTask("t-stopped", "sandbox.stopped")).toHaveLength(1);
+		expect(state("t-silent")).toEqual({ state: "queued" });
+		expect(state("t-submitted")).toEqual({ state: "submitted" });
+	});
+
+	test("closes a lost task as failed once its two retries are spent", async () => {
+		task("t-a");
+		for (const [number, purpose] of [
+			[1, "work"],
+			[2, "retry"],
+			[3, "retry"],
+		] as const) {
+			record("task.session_started", "t-a", { role: "doer", session: number, purpose, minutes: 1 });
+			if (number < 3) record("task.session_ended", "t-a", { role: "doer", session: number, reason: "failed", pull_request: null, minutes: 0, follow_ups: 0 });
+		}
+		await orchestrator().recover();
+		expect(state("t-a")).toEqual({ state: "closed", outcome: "not_done", reason: "failed" });
+	});
+
+	test("stops starting sessions at the first interrupt and lets the running end; stops them at the second, each ending interrupted", async () => {
+		task("t-running");
+		task("t-waiting", "lane-0002");
+		const o = orchestrator({ limits: { sessions: 1, sessionsPerLane: 1 } });
+		await pass(o, "t-running");
+		let drained = false;
+		void o.drained.then(() => (drained = true));
+		expect(o.interrupt()).toBe("stopping");
+		o.pass();
+		await end("t-running", "exited");
+		o.pass();
+		// The session ended by itself and its task is queued for a retry, but nothing starts.
+		expect(started()).toEqual(["t-running"]);
+		expect(state("t-waiting")).toEqual({ state: "queued" });
+		expect(drained).toBe(true);
+
+		// The second interrupt stops a running session, even one whose launch is under way.
+		task("t-launching", "lane-0003");
+		const gate = Promise.withResolvers<void>();
+		const slow = orchestrator({
+			launch: async spec => {
+				launches.push(spec);
+				await gate.promise;
+				const session = fake(spec);
+				sessions.set(spec.taskId, session);
+				return session;
+			},
+		});
+		slow.pass();
+		await settle();
+		expect(slow.running).toContain("t-launching");
+		expect(slow.interrupt()).toBe("stopping");
+		expect(slow.interrupt()).toBe("stopped");
+		gate.resolve();
+		await slow.drained;
+		await settle();
+		expect(ofTask("t-launching", "task.session_ended").map(payload => payload.reason)).toEqual(["interrupted"]);
+		expect(ofTask("t-launching", "sandbox.stopped").map(payload => payload.reason)).toEqual(["stopped"]);
+		expect(state("t-launching")).toEqual({ state: "closed", outcome: "not_done", reason: "interrupted" });
+	});
+});

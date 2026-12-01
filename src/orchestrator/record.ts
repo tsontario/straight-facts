@@ -16,8 +16,7 @@ import { taskBudget, type TaskFile } from "./task-file";
  * Recording a task (decision 0007 §2): `checkTask` refuses a task the laws or the record
  * forbid, recording only `task.refused` with a code; `recordTask` records the rest as
  * `task.recorded`, under an approver's roster handle. `record` does both, for
- * `bun src/orchestrator/cli.ts record`; the hand-run command, `src/launcher/run.ts`,
- * runs the same two before and after starting its model proxy.
+ * `bun src/orchestrator/cli.ts record`.
  *
  * `checkTask` refuses, in this order, a task with:
  *
@@ -38,12 +37,11 @@ import { taskBudget, type TaskFile } from "./task-file";
  * - anything the pinned scanner finds in the file (`secret`, L-0038);
  * - a base not on `main` (`base_not_on_main`).
  *
- * The windows and budgets come after the existing checks, so a task those refused keeps
- * its code, and before the scanner and `git`, the only checks that run anything.
  * - Limit: what remains of a budget counts spend only, not the unspent budgets of tasks
  *   recorded and not yet run, so tasks recorded together can together promise more than
- *   remains. The orchestrator's check before each session start (decision 0007 §6) counts
- *   those; until it runs, the model proxy refuses each call over a budget.
+ *   remains. The orchestrator's check before each session start (decision 0007 §6,
+ *   `src/orchestrator/orchestrator.ts`) counts the unspent budgets of the sessions
+ *   running, and holds a task that doesn't fit.
  */
 
 export type TaskRefusalCode =
@@ -122,8 +120,8 @@ export async function checkTask(plane: CheckPlane, task: TaskFile, options: Chec
 	if (!options.models.has(task.model)) throw refuse("unknown_model", `${task.model} is not a model in the price policy`);
 	if (new HaltState(plane.log, plane.approvers).refresh().covers({ lane: task.lane, repo: options.repo })) throw refuse("halted", `a halt covers lane ${task.lane} or ${options.repo}`);
 	const now = options.now ?? new Date();
-	if (!isOpen(lane.window, now)) throw refuse("lane_window", `${task.lane}'s wall-clock window ${closing(lane.window)} (L-0027 §1)`);
-	if (!isOpen(options.factory.window, now)) throw refuse("factory_window", `the factory's wall-clock window ${closing(options.factory.window)} (L-0027 §1)`);
+	if (!windowOpen(lane.window, now)) throw refuse("lane_window", `${task.lane}'s wall-clock window ${closing(lane.window)} (L-0027 §1)`);
+	if (!windowOpen(options.factory.window, now)) throw refuse("factory_window", `the factory's wall-clock window ${closing(options.factory.window)} (L-0027 §1)`);
 	const ledger = Ledger.fromLog(plane.log);
 	const wanted = taskBudget(task);
 	if (!fits(wanted, lane.budget, ledger.spent({ lane: task.lane }))) throw refuse("lane_budget", `the task's budget doesn't fit what remains of ${task.lane}'s (L-0027 §3)`);
@@ -176,12 +174,21 @@ export async function record(plane: CheckPlane, task: TaskFile, options: CheckOp
 	return checked;
 }
 
+/** What the control plane reads from this checkout to check and run tasks. */
+export interface Policies {
+	readonly plane: CheckPlane;
+	readonly taxonomy: Taxonomy;
+	readonly lanes: ReadonlyMap<string, LaneCharter>;
+	readonly factory: CheckOptions["factory"];
+	readonly models: ReadonlySet<string>;
+}
+
 /**
- * What checking a task reads, from this checkout and the state directory: the roster,
- * the taxonomy, the charters, the factory's budget and window, the price policy, the
- * pinned scanner, and the control plane's clones under `<state>/clones`.
+ * What checking a task, or running one, reads, from this checkout and the state
+ * directory: the roster, the taxonomy, the charters, the factory's budget and window, the
+ * price policy, the pinned scanner, and the control plane's clones under `<state>/clones`.
  */
-export async function loadChecks(log: EventLog, by: string, repo: string): Promise<{ readonly plane: CheckPlane; readonly options: CheckOptions }> {
+export async function loadPolicies(log: EventLog): Promise<Policies> {
 	const [approvers, taxonomy, lanes, budget, window, policy, scanner] = await Promise.all([
 		loadApprovers(),
 		loadTaxonomy(),
@@ -192,7 +199,13 @@ export async function loadChecks(log: EventLog, by: string, repo: string): Promi
 		betterleaks(),
 	]);
 	const clone = (name: string): Promise<ControlClone> => ControlClone.open(join(STATE_DIR, "clones", `${name}.git`), `https://github.com/${name}.git`);
-	return { plane: { log, approvers, scanner, clone }, options: { by, repo, taxonomy, lanes, factory: { budget, window }, models: new Set(policy.models.keys()) } };
+	return { plane: { log, approvers, scanner, clone }, taxonomy, lanes, factory: { budget, window }, models: new Set(policy.models.keys()) };
+}
+
+/** What checking a task reads (`loadPolicies`), with the operator and the repository. */
+export async function loadChecks(log: EventLog, by: string, repo: string): Promise<{ readonly plane: CheckPlane; readonly options: CheckOptions }> {
+	const { plane, ...policies } = await loadPolicies(log);
+	return { plane, options: { by, repo, ...policies } };
 }
 
 /** Records a refusal of the task, with its code only, and returns it to throw. */
@@ -217,7 +230,7 @@ function refuseReused(log: EventLog, task: TaskFile): TaskRefused {
 }
 
 /** Whether a window is known and has not closed at `now`. */
-function isOpen(window: Window | undefined, now: Date): boolean {
+export function windowOpen(window: Window | undefined, now: Date): boolean {
 	return window !== undefined && now.getTime() < windowEnd(window).getTime();
 }
 

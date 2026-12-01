@@ -50,6 +50,8 @@ export async function loadFactoryWindow(lanesDir: string = LANES_DIR): Promise<W
 export interface LaneCharter {
 	/** Whether its `status` is `open`; any other status counts as closed. */
 	readonly open: boolean;
+	/** Its `priority`, a whole number from 1, the highest: the orchestrator starts a higher-priority lane's tasks first (decision 0007 §3). */
+	readonly priority: number;
 	readonly budget: Amount;
 	/**
 	 * `opened` plus `budget.wall_clock_weeks`. Undefined when either is missing or
@@ -69,7 +71,8 @@ export async function loadLaneCharters(lanesDir: string = LANES_DIR): Promise<Re
 		if (!isRecord(front) || typeof front.id !== "string") throw new BudgetError(`${path}: front matter needs an id`);
 		if (charters.has(front.id)) throw new BudgetError(`${path}: lane ${front.id} is declared twice`);
 		const window = windowFrom(front.opened, isRecord(front.budget) ? front.budget.wall_clock_weeks : undefined);
-		charters.set(front.id, { open: front.status === "open", budget: budgetFrom(front.budget, path), window });
+		if (typeof front.priority !== "number" || !Number.isSafeInteger(front.priority) || front.priority < 1) throw new BudgetError(`${path}: priority must be a whole number from 1`);
+		charters.set(front.id, { open: front.status === "open", priority: front.priority, budget: budgetFrom(front.budget, path), window });
 	}
 	return charters;
 }

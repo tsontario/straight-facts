@@ -1,0 +1,9 @@
+# The orchestrator's limits (decision 0007 §3). Protected core (L-0001).
+#
+# At most `sessions` sessions run at a time, verifier sessions included, and at most
+# `sessions_per_lane` of them in one lane. A verifier's run sandbox takes no slot of its
+# own. The orchestrator reads this file when it starts, and refuses to start unless both
+# are whole numbers from 1, and `sessions_per_lane` is at most `sessions`.
+
+sessions = 3
+sessions_per_lane = 2

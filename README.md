@@ -22,15 +22,15 @@ scripts/as-factory.sh git push -u origin my-branch
 scripts/as-factory.sh gh pr create --fill
 ```
 
-## Running a task by hand
+## Running tasks
 
-Until the orchestrator exists, an approver runs one recorded task at a time through the containment, with a real model:
+The orchestrator runs every recorded task through the containment, with a real model. An approver starts it in a terminal, where it asks for the keychain's password, and records tasks from another:
 
 ```sh
-bun src/approvals/cli.ts watch                       # in another terminal: the approvals channel
-bun src/launcher/run.ts task.toml --by @your-handle  # records the task, runs it, prints the outcome
+bun src/orchestrator/cli.ts start                                # runs until Ctrl-C; also runs the approvals channel
+bun src/orchestrator/cli.ts record task.toml --by @your-handle --follow  # records the task, follows it, prints the outcome
 ```
 
-The task file states the task's id, lane, kind, base, model, deadline, budget, acceptance criteria and instructions; [`src/orchestrator/task-file.ts`](src/orchestrator/task-file.ts) describes its format and how large a budget one model call needs, and [`src/orchestrator/record.ts`](src/orchestrator/record.ts) what the command refuses. The command checks the task first; only then does the model proxy start and ask for the keychain's password. It prints the outcome, the pull request, the task's spend and its refusals; the event log records the run. Ctrl-C stops the task's session and records the run as interrupted; a second Ctrl-C exits at once.
+The task file states the task's id, lane, kind, base, model, deadline minutes, budget, acceptance criteria and instructions; [`src/orchestrator/task-file.ts`](src/orchestrator/task-file.ts) describes its format and how large a budget one model call needs, and [`src/orchestrator/record.ts`](src/orchestrator/record.ts) what `record` refuses. `--follow` says when each of the task's sessions starts and ends, and once the task has submitted or closed, prints the outcome, the pull request, the task's spend and its refusals; the event log records each step. Ctrl-C in the orchestrator's terminal stops it starting sessions and waits for the running ones; a second Ctrl-C stops them.
 
 The commands an operator runs, and where the factory keeps its state, are in [docs/operations.md](docs/operations.md).

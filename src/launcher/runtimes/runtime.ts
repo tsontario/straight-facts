@@ -6,7 +6,7 @@ import type { HostTool } from "../host-tool";
  * tools reach the agent. omp is the only one (`omp/`).
  *
  * Only the launcher uses a runtime. Everything else, the sandbox, gateway, halt, budgets,
- * the control plane's tools and the run command, stays runtime-neutral, and a test fails
+ * the control plane's tools and the orchestrator, stays runtime-neutral, and a test fails
  * any other import of `src/launcher/runtimes/` (boundary.test.ts).
  */
 export interface AgentRuntime<S extends AgentSession = AgentSession> {

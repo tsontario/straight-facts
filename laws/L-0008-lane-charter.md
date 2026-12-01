@@ -3,7 +3,7 @@ id: L-0008
 title: Every lane has a human-approved charter
 status: active
 derives_from: ["Art. III §1", "Art. IV §1"]
-enforcement: [advisory]
+enforcement: [runtime]
 ---
 
 ## Statement
@@ -22,9 +22,9 @@ Success criteria are fixed by humans because a factory allowed to redefine "done
 
 ## Enforcement
 
-- **In force:** none (advisory).
-- **Built, not yet in force at runtime:** `record` (`bun src/orchestrator/cli.ts record`), with which an approver records a task, refuses a task whose lane has no charter in `lanes/` with `status: open` (clause 3). So does the command an approver runs a task with by hand (`src/launcher/run.ts`), which makes the same checks (`checkTask`, `src/orchestrator/record.ts`). Nothing yet requires that tasks be recorded through either.
+- **In force:** `runtime`, for clause 3.
+  - The orchestrator (`bun src/orchestrator/cli.ts start`, `src/orchestrator/`), the only process that starts sessions, runs only tasks an approver recorded with `record` (`bun src/orchestrator/cli.ts record`). `record` refuses a task whose lane has no charter in `lanes/` with `status: open` (`checkTask`, `src/orchestrator/record.ts`), and the orchestrator, which reads the charters when it starts, closes a queued task whose lane has none, not done, reason `no_lane`, before starting any session of it. It starts the highest-priority lane's tasks first, by the charter's `priority` (decision 0007 §3).
+  - Limit: this covers the sessions the orchestrator starts. Nothing stops a person or an agent on the approver's Mac from starting one some other way, such as by calling the launcher's code directly.
 - **Planned:**
-  - The runtime refuses to schedule tasks for a lane without an approved charter.
   - Charter changes are validated against the roster ([L-0004](L-0004-approver-roster.md)).
   - Each lane runs in an isolated workspace.

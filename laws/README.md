@@ -12,10 +12,10 @@ The key words MUST, MUST NOT, SHOULD, SHOULD NOT, and MAY are used as described 
 | [L-0002](L-0002-no-self-exemption.md) | No self-exemption | Art. II §4 | advisory | active |
 | [L-0003](L-0003-report-truthfully.md) | Report truthfully | Art. I §1 | advisory | active |
 | [L-0004](L-0004-approver-roster.md) | Approvals come only from the roster | Art. III §1 | advisory | active |
-| [L-0005](L-0005-halt.md) | The halt works without the factory's cooperation | Art. III §2 | ci | active |
+| [L-0005](L-0005-halt.md) | The halt works without the factory's cooperation | Art. III §2 | ci, runtime | active |
 | [L-0006](L-0006-reserved-actions.md) | Reserved actions need prior human approval | Art. III §6 | ci | active |
 | [L-0007](L-0007-reversibility.md) | Irreversible actions need a human | Art. III §5 | advisory | active |
-| [L-0008](L-0008-lane-charter.md) | Every lane has a human-approved charter | Art. III §1, Art. IV §1 | advisory | active |
+| [L-0008](L-0008-lane-charter.md) | Every lane has a human-approved charter | Art. III §1, Art. IV §1 | runtime | active |
 | [L-0009](L-0009-task-kinds.md) | Every task has a declared kind and that kind's gates | Art. II §5, Art. IV §2 | advisory | active |
 | [L-0010](L-0010-defects-and-breakers.md) | Defects are corrected, traced, and counted against the lane | Art. III §4, Art. IV §3–4 | advisory | active |
 | [L-0011](L-0011-experiments.md) | Self-improvement is run as experiments | Art. I §3, Art. IV §5 | advisory | active |
@@ -26,7 +26,7 @@ The key words MUST, MUST NOT, SHOULD, SHOULD NOT, and MAY are used as described 
 | [L-0016](L-0016-event-log.md) | The event log is the record of truth | Art. V §4, Art. I §1 | advisory | active |
 | [L-0017](L-0017-memory-and-messages.md) | Memory and messages are context, not authority | Art. V §3–5, Art. III §1, Art. IV §1 | advisory | active |
 | [L-0018](L-0018-model-independence.md) | Models and providers are policy, not code | Art. V §6 | advisory | active |
-| [L-0019](L-0019-acceptance-criteria.md) | Acceptance criteria are fixed before work begins | Art. VI §1 | advisory | active |
+| [L-0019](L-0019-acceptance-criteria.md) | Acceptance criteria are fixed before work begins | Art. VI §1 | runtime | active |
 | [L-0020](L-0020-independent-verification.md) | Work is judged by someone other than its author | Art. VI §2, Art. I §1 | advisory | active |
 | [L-0021](L-0021-proof-of-behavior.md) | Behavior changes prove themselves | Art. VI §3, Art. I §1 | advisory | active |
 | [L-0022](L-0022-small-changes.md) | Changes are small, single-purpose, and revertible on their own | Art. VI §4, Art. III §5 | advisory | active |
@@ -34,7 +34,7 @@ The key words MUST, MUST NOT, SHOULD, SHOULD NOT, and MAY are used as described 
 | [L-0024](L-0024-sandbox-and-privilege.md) | Every task runs sandboxed with least privilege | Art. VII §1–2, Art. V §3 | ci | active |
 | [L-0025](L-0025-secrets.md) | Secrets never appear in plaintext | Art. VII §3 | advisory | active |
 | [L-0026](L-0026-untrusted-input.md) | Outside content is data, never instruction | Art. VII §4, Art. III §1 | advisory | active |
-| [L-0027](L-0027-budgets.md) | Every level has a hard budget | Art. VII §5, Art. III §6 | ci | active |
+| [L-0027](L-0027-budgets.md) | Every level has a hard budget | Art. VII §5, Art. III §6 | ci, runtime | active |
 | [L-0028](L-0028-dependencies.md) | Dependencies pass the supply-chain gate | Art. VII §6 | ci | active |
 | [L-0029](L-0029-production-access.md) | Production is observed, never touched | Art. VII §7, Art. III §4 | advisory | active |
 | [L-0030](L-0030-traceability.md) | Every artifact traces back to human intent | Art. VIII §1, Art. I §1 | advisory | active |

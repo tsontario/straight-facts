@@ -92,7 +92,8 @@ describe("refusing a task before anything starts", () => {
 			workspace,
 			model: "some-model",
 			budget: LARGE,
-			deadline: new Date(Date.now() + 3_600_000),
+			purpose: "work",
+			minutes: 60,
 		};
 	});
 
@@ -147,9 +148,9 @@ describe("refusing a task before anything starts", () => {
 
 	test("refuses a task whose deadline passes while the rescan report is fetched", async () => {
 		const base = plane(cleanReport(references, new Date().toISOString()));
-		// A slow fetch outlasts a near deadline; this waits on the clock, which deadlines are.
+		// A slow fetch outlasts a session of few minutes; this waits on the clock, which deadlines are.
 		const slow: ControlPlane = { ...base, rescanReport: async () => (await Bun.sleep(150), base.rescanReport()) };
-		const refused = await launchTask(slow, { ...spec, deadline: new Date(Date.now() + 50) }).catch((error: unknown) => error);
+		const refused = await launchTask(slow, { ...spec, minutes: 50 / 60_000 }).catch((error: unknown) => error);
 		expect(refused).toBeInstanceOf(LaunchRefused);
 		expect((refused as LaunchRefused).code).toBe("deadline");
 		expect(registered).toEqual([]);
@@ -194,12 +195,13 @@ describe("refusing a task before anything starts", () => {
 	});
 
 	test("refuses a malformed task before checking anything", async () => {
-		const tooFar = new Date(Date.now() + 25 * 86_400_000);
+		const tooFar = 25 * 24 * 60;
 		writeFileSync(join(dir, "full"), "");
 		const malformed = [
 			{ ...spec, model: "anthropic/x" },
-			{ ...spec, deadline: new Date(Date.now() - 1) },
-			{ ...spec, deadline: tooFar },
+			{ ...spec, minutes: 0 },
+			{ ...spec, minutes: Number.NaN },
+			{ ...spec, minutes: tooFar },
 			{ ...spec, base: "main" },
 			{ ...spec, base: "A".repeat(40) },
 			// The task's branch is what fills its workspace: one that holds anything, or isn't there, won't do.
@@ -424,9 +426,9 @@ describe.skipIf(!dockerAvailable)("a session started by the launcher", () => {
 		if (dir) rmSync(dir, { recursive: true, force: true });
 	});
 
-	function spec(taskId: string, deadline: Date, base = plain): TaskSpec {
+	function spec(taskId: string, base = plain, minutes = 10): TaskSpec {
 		const workspace = mkdtempSync(join(dir ?? tmpdir(), "ws-"));
-		return { taskId, laneId: "lane-0001", repo: "tsontario/straight-facts", kind: KIND, base, workspace, model, budget: LARGE, deadline };
+		return { taskId, laneId: "lane-0001", repo: "tsontario/straight-facts", kind: KIND, base, workspace, model, budget: LARGE, purpose: "work", minutes };
 	}
 
 	/** Runs a shell command inside the sandbox through omp's RPC `bash` command. */
@@ -452,7 +454,7 @@ describe.skipIf(!dockerAvailable)("a session started by the launcher", () => {
 		const taskId = `launch-${process.pid}`;
 		// A profile that reads the npm registry through its endpoint, and allows nothing else.
 		const kind: TaskKind = { ...KIND, network: { name: "package-registries", hosts: [], methods: [], readOnly: ["registry.npmjs.org"] } };
-		const session = await launchTask(plane, { ...spec(taskId, new Date(Date.now() + 600_000), hostile), kind });
+		const session = await launchTask(plane, { ...spec(taskId, hostile), kind });
 		try {
 			// The workspace holds the task's branch at its base, and nothing else of git's.
 			expect(await inSandbox(session, "git -C /workspace symbolic-ref --short HEAD; git -C /workspace rev-parse HEAD; git -C /workspace remote; git -C /workspace status --porcelain")).toBe(`sf/${taskId}\n${hostile}\n`);
@@ -538,7 +540,7 @@ describe.skipIf(!dockerAvailable)("a session started by the launcher", () => {
 				};
 			},
 		};
-		const session = await launchTask(plane, spec(taskId, new Date(Date.now() + 600_000)), mcpRuntime);
+		const session = await launchTask(plane, spec(taskId), mcpRuntime);
 		try {
 			const list = [
 				"const r = await fetch('http://gateway:4081/tools', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }) });",
@@ -557,7 +559,7 @@ describe.skipIf(!dockerAvailable)("a session started by the launcher", () => {
 
 	test("refuses a task whose workspace the sandbox can't fill, and leaves nothing behind", async () => {
 		const taskId = `unfillable-${process.pid}`;
-		const task = spec(taskId, new Date(Date.now() + 600_000));
+		const task = spec(taskId);
 		chmodSync(task.workspace, 0o555);
 		const failed = await launchTask(plane, task).catch((error: unknown) => error);
 		expect(failed).toBeInstanceOf(LaunchError);
@@ -579,7 +581,7 @@ describe.skipIf(!dockerAvailable)("a session started by the launcher", () => {
 		// rescan fetch takes part of the task's time; the kill must still come at the deadline.
 		const slow: ControlPlane = { ...plane, rescanReport: async () => (await Bun.sleep(6_000), plane.rescanReport()) };
 		const deadline = new Date(Date.now() + 15_000);
-		const session = await launchTask(slow, spec(taskId, deadline));
+		const session = await launchTask(slow, spec(taskId, plain, 0.25));
 		expect(await session.ended).toBe("deadline");
 		expect(Date.now() - deadline.getTime()).toBeLessThan(5_000);
 		const stopped = [...(log?.read() ?? [])].filter(event => event.type === "sandbox.stopped" && event.task === taskId).map(event => event.payload);
@@ -606,7 +608,7 @@ describe.skipIf(!dockerAvailable)("a session started by the launcher", () => {
 				raiseTaskBudget: (task, add) => plane.proxy.raiseTaskBudget(task, add),
 			},
 		};
-		const refused = await launchTask(halting, { ...spec(taskId, new Date(Date.now() + 600_000)), repo }).catch((error: unknown) => error);
+		const refused = await launchTask(halting, { ...spec(taskId), repo }).catch((error: unknown) => error);
 		expect(refused).toBeInstanceOf(LaunchRefused);
 		expect((refused as LaunchRefused).code).toBe("halted");
 		expect(recorded("sandbox.stopped", taskId)).toEqual([{ reason: "halted", exit_code: expect.any(Number), wall_ms: expect.any(Number) }]);
@@ -617,7 +619,7 @@ describe.skipIf(!dockerAvailable)("a session started by the launcher", () => {
 	test("records a session omp could not start as exited, and cleans it up", async () => {
 		const taskId = `unknown-model-${process.pid}`;
 		// A model id omp doesn't know: omp exits before it is ready.
-		const failed = await launchTask(plane, { ...spec(taskId, new Date(Date.now() + 600_000)), model: "no-such-model" }).catch((error: unknown) => error);
+		const failed = await launchTask(plane, { ...spec(taskId), model: "no-such-model" }).catch((error: unknown) => error);
 		expect(failed).toBeInstanceOf(LaunchError);
 		expect(recorded("sandbox.stopped", taskId)).toEqual([{ reason: "exited", exit_code: expect.any(Number), wall_ms: expect.any(Number) }]);
 		expect(Bun.spawnSync(["docker", "ps", "-aq", "--filter", `label=straight-facts.task=${taskId}`]).stdout.toString().trim()).toBe("");
@@ -625,7 +627,7 @@ describe.skipIf(!dockerAvailable)("a session started by the launcher", () => {
 
 	test("takes the agent's work through submit_work, refusing what the decision refuses, and runs none of the workspace's git hooks or fsmonitor", async () => {
 		const taskId = `submit-${process.pid}`;
-		const task = spec(taskId, new Date(Date.now() + 600_000));
+		const task = spec(taskId);
 		const pullRequests: string[] = [];
 		const publisher: Publisher = {
 			async push(target, commit, branch) {
@@ -689,7 +691,7 @@ describe.skipIf(!dockerAvailable)("a session started by the launcher", () => {
 	test("delivers main through update_from_main, which the agent merges and submits, running none of the workspace's git hooks or fsmonitor", async () => {
 		const taskId = `update-${process.pid}`;
 		// Based on main's head, so the delivery brings only the commit this test adds.
-		const task = spec(taskId, new Date(Date.now() + 600_000), hostile);
+		const task = spec(taskId, hostile);
 		const publisher: Publisher = {
 			async push(target, commit, branch) {
 				await target.run(["push", "--quiet", target.remote, `${commit}:refs/heads/${branch}`]);
@@ -750,10 +752,56 @@ describe.skipIf(!dockerAvailable)("a session started by the launcher", () => {
 		expect(recorded("change.refused", taskId)).toEqual([]);
 	}, 300_000);
 
+	test("fills a later session's workspace from the task's branch, with main at refs/sf/main, and refuses a branch that lost the base", async () => {
+		const taskId = `resume-${process.pid}`;
+		// An earlier session's work on the task's branch, pushed on top of the base.
+		const earlier = mkdtempSync(join(dir ?? tmpdir(), "earlier-"));
+		sh(dir ?? tmpdir(), ["clone", "--quiet", remote, earlier]);
+		sh(earlier, ["checkout", "--quiet", "--detach", plain]);
+		writeFileSync(join(earlier, "work.txt"), "earlier work\n");
+		sh(earlier, ["add", "--all"]);
+		sh(earlier, ["commit", "--quiet", "-m", "earlier work"]);
+		sh(earlier, ["push", "--quiet", "origin", `HEAD:refs/heads/sf/${taskId}`]);
+		const head = sh(earlier, ["rev-parse", "HEAD"]);
+		const main = sh(remote, ["rev-parse", "refs/heads/main"]);
+
+		// A work session starts from the base, whatever the branch holds.
+		const first = await launchTask(plane, spec(taskId));
+		try {
+			expect(first.filled).toEqual({ from: "base", head: plain });
+			expect(await inSandbox(first, "git -C /workspace rev-parse HEAD; git -C /workspace rev-parse --verify --quiet refs/sf/main; true")).toBe(`${plain}\n`);
+		} finally {
+			await first.stop();
+		}
+		const session = await launchTask(plane, { ...spec(taskId), purpose: "retry" });
+		try {
+			expect(session.filled).toEqual({ from: "branch", head, main });
+			const state = "git -C /workspace symbolic-ref --short HEAD; git -C /workspace rev-parse HEAD refs/sf/main; git -C /workspace remote; git -C /workspace status --porcelain";
+			expect(await inSandbox(session, state)).toBe(`sf/${taskId}\n${head}\n${main}\n`);
+		} finally {
+			expect(await session.stop()).toBe("stopped");
+		}
+		expect(recorded("sandbox.started", taskId).map(payload => (isRecord(payload) ? [payload.purpose, payload.minutes] : []))).toEqual([
+			["work", 10],
+			["retry", 10],
+		]);
+
+		// A branch that no longer contains the base is refused before anything starts.
+		const lost = `lost-${process.pid}`;
+		sh(earlier, ["checkout", "--quiet", "--orphan", "unrelated"]);
+		sh(earlier, ["commit", "--quiet", "-m", "unrelated"]);
+		sh(earlier, ["push", "--quiet", "origin", `HEAD:refs/heads/sf/${lost}`]);
+		const refused = await launchTask(plane, { ...spec(lost), purpose: "retry" }).catch((error: unknown) => error);
+		expect(refused).toBeInstanceOf(LaunchError);
+		expect((refused as Error).message).toBe(`sf/${lost} no longer contains the task's base ${plain}`);
+		expect(recorded("sandbox.started", lost)).toEqual([]);
+		expect(Bun.spawnSync(["docker", "ps", "-aq", "--filter", `label=straight-facts.task=${lost}`]).stdout.toString().trim()).toBe("");
+	}, 300_000);
+
 	test("carries out a reserved action only once an approver approves it on the channel: a budget raise, and a network widening", async () => {
 		const taskId = `approve-${process.pid}`;
 		// Requests are scanned, with the real pinned scanner.
-		const session = await launchTask({ ...plane, scanner: await betterleaks() }, spec(taskId, new Date(Date.now() + 600_000)));
+		const session = await launchTask({ ...plane, scanner: await betterleaks() }, spec(taskId));
 		const sync = () =>
 			syncChannel({
 				log: plane.log,

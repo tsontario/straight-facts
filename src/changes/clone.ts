@@ -78,11 +78,6 @@ export class ControlClone {
 		return result.code === 0;
 	}
 
-	/** Writes a bundle of `ref` and everything it reaches to `file`. */
-	async bundle(ref: string, file: string): Promise<void> {
-		await this.run(["bundle", "create", "--quiet", file, ref]);
-	}
-
 	/** Fetches a bundle's `HEAD` into `ref` and returns its commit. The bundle is a file the control plane wrote. */
 	async fetchBundle(file: string, ref: string): Promise<string> {
 		await this.#fetching(() => this.run(["fetch", "--quiet", "--no-tags", file, `+HEAD:${ref}`], { allowFile: true }));
