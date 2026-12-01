@@ -24,16 +24,16 @@ Today no task has run through that containment: every agent session is started b
    - Each run is in the event log, with its spend, its refusals and its pull request.
    - At least five real tasks on this repository have run this way: docs and test tasks first, then build tasks from this lane or another open one. Each pull request is reviewed and verified as any other ([L-0020](../laws/L-0020-independent-verification.md)).
    - The orchestrator (criterion 2) automates what this command does.
-2. **An orchestrator runs tasks.** It takes a task recorded with its lane, kind, base commit and acceptance criteria, starts its session through the launcher, and records each step as an event.
+2. **An orchestrator runs tasks.** It takes a task recorded with its lane, kind, base commit and acceptance criteria, starts its session through the launcher, and records each step as an event. Built by [decision 0007](../docs/decisions/0007-orchestrator.md) steps 1 and 2.
    - It refuses a task that has no acceptance criteria ([L-0019](../laws/L-0019-acceptance-criteria.md) §1), has an undeclared kind ([L-0009](../laws/L-0009-task-kinds.md) §1), or belongs to no lane ([L-0008](../laws/L-0008-lane-charter.md) §3).
    - A required CI test runs a task end to end with a scripted model.
-3. **A task is done only when it is verified.**
+3. **A task is done only when it is verified.** Built by [decision 0007](../docs/decisions/0007-orchestrator.md) step 3.
    - Its output must pass its kind's gates. The runtime, not the doer, then starts an independent verifier on a different model, which gets the task, its criteria, the output and the evidence, but not the doer's context ([L-0020](../laws/L-0020-independent-verification.md)).
    - The task counts as done only when the verifier confirms every criterion (L-0019 §5).
    - A required CI test shows that a failing gate or a failing verdict keeps a task from being done.
-4. **Pull requests stay mergeable.** [Decision 0003](../docs/decisions/0003-branch-sync.md) is built: a task pull request that falls behind `main` is caught up, or handed to a resumed session to resolve. The tests listed in its build order are required CI checks.
-5. **Tasks start only within their limits.** The orchestrator starts no task that a halt covers ([L-0005](../laws/L-0005-halt.md)), or whose lane or factory budget is spent ([L-0027](../laws/L-0027-budgets.md)). A required CI test shows each refusal.
-6. **Agents run on omp or Claude Code, behind one interface.** [Decision 0006](../docs/decisions/0006-agent-runtimes.md) is built:
+4. **Pull requests stay mergeable.** [Decision 0003](../docs/decisions/0003-branch-sync.md) is built: a task pull request that falls behind `main` is caught up, or handed to a resumed session to resolve. The tests listed in its build order are required CI checks. Built by [decision 0003](../docs/decisions/0003-branch-sync.md) steps 1–4.
+5. **Tasks start only within their limits.** The orchestrator starts no task that a halt covers ([L-0005](../laws/L-0005-halt.md)), or whose lane or factory budget is spent ([L-0027](../laws/L-0027-budgets.md)). A required CI test shows each refusal. Built by [decision 0007](../docs/decisions/0007-orchestrator.md) steps 1 and 2.
+6. **Agents run on omp or Claude Code, behind one interface.** Built by [decision 0006](../docs/decisions/0006-agent-runtimes.md) steps 1, 2, 3 and 5, as follows:
    - omp runs behind one runtime interface. A required CI test fails any import of a runtime module from outside `src/launcher/launcher.ts` and `src/launcher/runtimes/` (decision 0006 §1).
    - Once A-0006 (Constitution Art. V §1, #47) is approved, Claude Code runs behind the same interface and takes the same tasks, and a required CI test runs a task end to end on each runtime with a scripted model. If A-0006 is rejected or withdrawn, Claude Code is not built, and this criterion is met without it.
    - A task can run on the approver's plan only once the law and Constitution amendments that decision 0006 names for plan mode are approved. Until they are, plan mode is not built, and this criterion doesn't wait for it.
