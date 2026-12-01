@@ -448,7 +448,7 @@ Appended each time `submitWork` refuses a submission, whatever the reason; a ref
 - `lockfile`: a changed package file still names the sandbox's gateway.
 - `secret`: the scanner found a secret or personal data in the commits' changes or file names, in their messages, identities or headers, or in the pull request's title or body.
 - `not_fast_forward`: the task's branch exists and is not an ancestor of the commit to push.
-- `pull_request_ended`: the task's pull request was merged or closed, and the factory opens no second pull request for a task: the log records a `change.merged` or `change.closed` by `control-plane` for the task, checked before the work is exported; or the publisher, after the push, found the branch's pull requests on GitHub all merged or closed (the work is then on the branch, with no pull request opened).
+- `pull_request_ended`: the task's pull request was merged or closed, and the factory opens no second pull request for a task. It is checked three times. First, before the work is exported: the log records a `change.merged` or `change.closed` by `control-plane` for the task. Second, just before the push: the publisher finds the branch's pull requests on GitHub all merged or closed, so a merged pull request's deleted branch isn't brought back. Third, after the push: the publisher finds the same when it would open or update the pull request; the work is then on the branch, with no pull request opened. Only pull requests from the factory's own repository count: a fork's pull request whose branch has the same name is left out.
 
 ### `change.pushed`
 

@@ -22,6 +22,13 @@ export interface Publisher {
 	 * a task has one pull request, and the factory opens no second (decision 0007 §5).
 	 */
 	pullRequest(branch: string, title: string, body: string): Promise<string>;
+	/** The branch's pull request, if GitHub shows it merged or closed and the branch has none open: asked before a push, which would otherwise bring back a merged pull request's deleted branch. */
+	endedPullRequest(branch: string): Promise<EndedPullRequest | undefined>;
+}
+
+export interface EndedPullRequest {
+	readonly url: string;
+	readonly state: "merged" | "closed";
 }
 
 export class PublishError extends Error {
@@ -60,20 +67,42 @@ export function factoryPublisher(run: (command: readonly string[]) => Promise<st
 			try {
 				const bodyFile = join(dir, "body.md");
 				await Bun.write(bodyFile, body);
-				const listed: unknown = JSON.parse(await run(["gh", "pr", "list", "--repo", SOURCE_REPO, "--head", branch, "--state", "all", "--json", "number,url,state"]));
-				const found = (Array.isArray(listed) ? listed : []).filter(isRecord);
-				const open = found.find(pull => pull.state === "OPEN");
-				if (open && typeof open.number === "number" && typeof open.url === "string") {
+				const { open, ended } = await branchPullRequests(run, branch);
+				if (open !== undefined) {
 					await run(["gh", "api", "-X", "PATCH", `repos/${SOURCE_REPO}/pulls/${open.number}`, "-f", `title=${title}`, "-F", `body=@${bodyFile}`]);
 					return open.url;
 				}
-				const ended = found.find(pull => typeof pull.url === "string");
-				if (ended && typeof ended.url === "string") throw new PullRequestEnded(ended.url, ended.state === "MERGED" ? "merged" : "closed");
+				if (ended !== undefined) throw new PullRequestEnded(ended.url, ended.state);
 				return (await run(["gh", "pr", "create", "--repo", SOURCE_REPO, "--head", branch, "--base", "main", "--title", title, "--body-file", bodyFile])).trim();
 			} finally {
 				await rm(dir, { recursive: true, force: true });
 			}
 		},
+		async endedPullRequest(branch) {
+			const { open, ended } = await branchPullRequests(run, branch);
+			return open === undefined ? ended : undefined;
+		},
+	};
+}
+
+/**
+ * The branch's pull requests in the factory's repository: the newest open one, and the
+ * newest merged or closed one. `gh pr list --head` also lists pull requests from forks
+ * whose branch has the same name, which anyone can open: those are left out.
+ */
+async function branchPullRequests(
+	run: (command: readonly string[]) => Promise<string>,
+	branch: string,
+): Promise<{ readonly open: { readonly number: number; readonly url: string } | undefined; readonly ended: EndedPullRequest | undefined }> {
+	const listed: unknown = JSON.parse(await run(["gh", "pr", "list", "--repo", SOURCE_REPO, "--head", branch, "--state", "all", "--json", "number,url,state,isCrossRepository"]));
+	const ours = (Array.isArray(listed) ? listed : []).flatMap(pull =>
+		isRecord(pull) && pull.isCrossRepository === false && typeof pull.number === "number" && typeof pull.url === "string" ? [{ number: pull.number, url: pull.url, state: pull.state }] : [],
+	);
+	const open = ours.find(pull => pull.state === "OPEN");
+	const ended = ours.find(pull => pull.state !== "OPEN");
+	return {
+		open: open === undefined ? undefined : { number: open.number, url: open.url },
+		ended: ended === undefined ? undefined : { url: ended.url, state: ended.state === "MERGED" ? "merged" : "closed" },
 	};
 }
 

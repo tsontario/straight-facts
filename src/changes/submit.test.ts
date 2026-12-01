@@ -6,7 +6,7 @@ import { FACTORY_BOT } from "../control-plane/identity";
 import { EventLog } from "../event-log/event-log";
 import { kindOf, parseTaxonomy, type TaskKind } from "../tasks/taxonomy";
 import { ControlClone } from "./clone";
-import { PullRequestEnded, type Publisher } from "./publish";
+import { PullRequestEnded, type EndedPullRequest, type Publisher } from "./publish";
 import { betterleaks, type Scanner } from "./scan";
 import { submitWork, taskBranch, type ExportResult, type HandBackResult, type Submission, type SubmitContext } from "./submit";
 
@@ -63,6 +63,8 @@ let remote: string;
 let work: string;
 let base: string;
 let pushed: string[];
+/** The branches the publisher was asked about before a push. */
+let asked: string[];
 let pullRequests: { branch: string; title: string; body: string }[];
 
 beforeAll(async () => {
@@ -88,6 +90,7 @@ beforeEach(() => {
 	base = sh(work, ["rev-parse", "HEAD"]);
 	sh(work, ["checkout", "--quiet", "-b", "task"]);
 	pushed = [];
+	asked = [];
 	pullRequests = [];
 });
 
@@ -119,7 +122,9 @@ interface Options {
 	readonly onExport?: () => void;
 	/** Runs when the control plane hands a commit back to the sandbox. */
 	readonly onHandBack?: () => void;
-	/** The branch's pull request GitHub shows merged or closed: the publisher opens no second. */
+	/** The branch's pull request GitHub shows merged or closed when asked before the push. */
+	readonly endedBefore?: EndedPullRequest;
+	/** The branch's pull request GitHub shows merged or closed only after the push: the publisher opens no second. */
 	readonly ended?: PullRequestEnded;
 }
 
@@ -137,6 +142,10 @@ async function submit(kind: TaskKind, options: Options = {}) {
 			if (options.ended !== undefined) throw options.ended;
 			pullRequests.push({ branch, title, body });
 			return `https://example.invalid/pull/${pullRequests.length}`;
+		},
+		async endedPullRequest(branch) {
+			asked.push(branch);
+			return options.endedBefore;
 		},
 	};
 	// The sandbox's side, played by the work repository: its commits since the base, as a bundle.
@@ -558,7 +567,18 @@ test("refuses a submission to a task whose pull request the control plane record
 	expect(refusals()).toEqual([{ code: "pull_request_ended" }]);
 });
 
-test("refuses a submission whose branch's pull request the publisher finds closed on GitHub, opening no second", async () => {
+test("refuses a submission whose branch's pull request the publisher finds merged before the push, pushing nothing, which would bring back the merged pull request's deleted branch", async () => {
+	commit({ "a.ts": "1\n" });
+	expect(await submit(kindOf(KINDS, "feature"), { endedBefore: { url: "https://example.invalid/pull/1", state: "merged" } })).toEqual({
+		ok: false,
+		code: "pull_request_ended",
+		detail: "this task's pull request, https://example.invalid/pull/1, was merged, and the factory doesn't open a second pull request for a task: the task is over, so stop here.",
+	});
+	expect([asked, pushed, pullRequests]).toEqual([["sf/t-1"], [], []]);
+	expect([...log.read()].filter(event => event.type.startsWith("change.")).map(event => [event.type, event.payload])).toEqual([["change.refused", { code: "pull_request_ended" }]]);
+});
+
+test("refuses a submission whose branch's pull request the publisher finds closed on GitHub only after the push, opening no second", async () => {
 	const head = commit({ "a.ts": "1\n" });
 	expect(await submit(kindOf(KINDS, "feature"), { ended: new PullRequestEnded("https://example.invalid/pull/1", "closed") })).toEqual({
 		ok: false,

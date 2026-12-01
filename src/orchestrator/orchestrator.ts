@@ -144,8 +144,9 @@ import { verifierModel, type VerifierPolicy } from "./verifier-policy";
  * task's running doer or verifier session is stopped, ending `closed`, and its gate wait
  * ends; a catch-up under way finishes. Nothing more is decided for a task with a pull
  * request, no session, verification, gate wait, closure or `task.verified`, until a read
- * of the pull request made since the task's last step ended finds it open; a session that
- * ends without submitting has it read before the task is closed. A task that closes
+ * of the pull request made since the task's last step ended finds it open (one GitHub
+ * couldn't answer is made again after `mainPollMs`); a session that ends without
+ * submitting has it read before the task is closed. A task that closes
  * `not_done` with a pull request records it in its `task.closed`, gets no more catch-ups,
  * and its pull request, unless merged or closed, gets a comment with the reason's fixed
  * text (`closingComment`), recorded as `change.commented`; the pull request stays open.
@@ -268,6 +269,8 @@ export class Orchestrator {
 	readonly #confirming = new Set<string>();
 	/** The tasks whose pull request such a read found open since their last step ended: the next step may start. */
 	readonly #confirmed = new Set<string>();
+	/** After such a read GitHub couldn't answer, when it is tried again, by task; epoch milliseconds. */
+	readonly #confirmAfter = new Map<string, number>();
 	readonly #drained = Promise.withResolvers<void>();
 	#stopping = false;
 	/** Whether the latest rescan report read fails to clear the images; until one is read, not. */
@@ -356,7 +359,7 @@ export class Orchestrator {
 			if (!this.#confirmed.has(task.id)) {
 				const pr = pullRequest(plane, task.id);
 				if (pr !== null) {
-					if (!this.#stopping) this.#confirm(task, pr);
+					if (!this.#stopping && now.getTime() >= (this.#confirmAfter.get(task.id) ?? Number.NEGATIVE_INFINITY)) this.#confirm(task, pr);
 					continue;
 				}
 			}
@@ -574,18 +577,31 @@ export class Orchestrator {
 	/**
 	 * Reads the task's pull request before its next step (decision 0007 §5): GitHub may have
 	 * merged or closed it since its last step ended. Nothing of the task's starts meanwhile;
-	 * once the read finds it open, the next pass may take the step.
+	 * once the read finds it open, a pass takes the step. A read GitHub couldn't answer is
+	 * made again only after `mainPollMs`, so an outage doesn't have the orchestrator asking
+	 * GitHub over and over.
 	 */
 	#confirm(task: RecordedTask, pr: string): void {
 		this.#confirming.add(task.id);
 		void this.#readPullRequest(task, pr)
 			.then(found => {
-				if (found?.state === "open") this.#confirmed.add(task.id);
+				if (found === undefined) {
+					this.#confirmAfter.set(task.id, this.#now().getTime() + (this.#options.mainPollMs ?? MAIN_POLL_MS));
+					return false;
+				}
+				this.#confirmAfter.delete(task.id);
+				if (found.state !== "open") return false;
+				this.#confirmed.add(task.id);
+				return true;
 			})
-			.finally(() => {
+			.catch((error: unknown) => {
+				this.#options.say?.(`task ${task.id}: ${error instanceof Error ? error.message : String(error)}`);
+				return false;
+			})
+			.then(open => {
 				this.#confirming.delete(task.id);
 				this.#settle();
-				this.#onSessionEnd();
+				if (open) this.#onSessionEnd();
 			});
 	}
 

@@ -193,6 +193,7 @@ describe.skipIf(!dockerAvailable)("tasks run by the orchestrator through the con
 				if (!pullRequests.has(branch)) pullRequests.set(branch, `https://example.invalid/pull/${pullRequests.size + 1}`);
 				return pullRequests.get(branch) ?? "";
 			},
+			endedPullRequest: async () => undefined,
 		};
 		const scanner = await betterleaks();
 		const taxonomy = await loadTaxonomy();

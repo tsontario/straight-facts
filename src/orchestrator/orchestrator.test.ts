@@ -81,6 +81,8 @@ describe("the orchestrator, with sessions of its own making", () => {
 	let refusedClosings: number;
 	/** While set, every read of a pull request's state begun waits for it. */
 	let slowState: Promise<void> | undefined;
+	/** While set, every read of a pull request's state fails, as when GitHub is down, once the event loop has turned. */
+	let unreadable: boolean;
 	/** Every orchestrator a test made, stopped after it. */
 	let made: Orchestrator[];
 
@@ -99,6 +101,7 @@ describe("the orchestrator, with sessions of its own making", () => {
 		stateReads = [];
 		refusedClosings = 0;
 		slowState = undefined;
+		unreadable = false;
 		sessionCatchUps = [];
 		checkReads = [];
 		made = [];
@@ -111,7 +114,7 @@ describe("the orchestrator, with sessions of its own making", () => {
 			images: { sandbox: "ghcr.io/x/sandbox@sha256:aa", gateway: "ghcr.io/x/gateway@sha256:bb" },
 			rescanReport: unused,
 			clone: unused,
-			publisher: { push: unused, pullRequest: unused },
+			publisher: { push: unused, pullRequest: unused, endedPullRequest: unused },
 			scanner: { commits: unused, text: async text => !text.includes("SECRET-MARKER") },
 			approvals: { open: unused, commentsSince: unused, comment: unused, issue: unused, reply: unused, close: unused },
 		};
@@ -202,6 +205,11 @@ describe("the orchestrator, with sessions of its own making", () => {
 			state: async pullRequest => {
 				stateReads.push(pullRequest);
 				await slowState;
+				if (unreadable) {
+					// A turn of the event loop first, as a real request takes, so a loop of reads shows as many reads rather than hanging the test.
+					await settle();
+					throw new Error("GitHub answered HTTP 502");
+				}
 				return pullStates.get(pullRequest) ?? { state: "open" };
 			},
 			comment: async (pullRequest, body) => {
@@ -1425,6 +1433,32 @@ describe("the orchestrator, with sessions of its own making", () => {
 		expect([checkReads, verifications(), stateReads]).toEqual([[], [], [PR]]);
 	});
 
+	test("asks GitHub for a task's pull request before its next step again only after a minute when it can't answer, rather than over and over", async () => {
+		task("t-outage");
+		record("task.session_started", "t-outage", { role: "doer", session: 1, purpose: "work", minutes: 10 });
+		record("change.submitted", "t-outage", { commit: HEAD_1, pull_request: PR });
+		record("task.session_ended", "t-outage", { role: "doer", session: 1, reason: "submitted", pull_request: PR, minutes: 1, follow_ups: 0 });
+		unreadable = true;
+		const hour = 60 * 60_000;
+		const o = orchestrator({ pollMs: hour, mainPollMs: 60_000, approvalsMs: hour, imagesMs: hour });
+		const running = o.run();
+		// The watch's read and the one before the task's gate wait fail. Nothing asks again, however many turns the event loop takes.
+		for (let turn = 0; turn < 1000 && stateReads.length < 2; turn += 1) await settle();
+		for (let turn = 0; turn < 50; turn += 1) await settle();
+		o.pass();
+		for (let turn = 0; turn < 5; turn += 1) await settle();
+		expect([stateReads.length, checkReads]).toEqual([2, []]);
+		// A minute on, GitHub answers: the read is made again, and the gate wait starts.
+		unreadable = false;
+		clock = new Date(START.getTime() + 60_000);
+		o.pass();
+		for (let turn = 0; turn < 1000 && checkReads.length === 0; turn += 1) await settle();
+		expect(checkReads).not.toEqual([]);
+		expect(stateReads).toHaveLength(3);
+		o.interrupt();
+		await running;
+	});
+
 	test("reads the pull request again after each step: one closed while a rework session ran, which failed, gets no retry", async () => {
 		task("t-retry-gone");
 		let runs = 0;
@@ -1538,6 +1572,7 @@ describe("the orchestrator, with sessions of its own making", () => {
 					await target.run(["push", "--quiet", target.remote, `${commit}:refs/heads/${branch}`]);
 				},
 				pullRequest: unused,
+				endedPullRequest: unused,
 			},
 		};
 	}

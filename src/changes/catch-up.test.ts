@@ -132,6 +132,7 @@ const publisher: Publisher = {
 	async pullRequest() {
 		return "https://example.invalid/pull/1";
 	},
+	endedPullRequest: async () => undefined,
 };
 
 /** What the sandbox, played by the work repository, does with a commit handed back: fast-forwards to it only if HEAD hasn't moved and the commit descends from it. */

@@ -64,8 +64,9 @@ import type { Scanner } from "./scan";
  *    agent to `update_from_main` (decision 0003 §3);
  * 8. refuses the work if the task's pull request was merged or closed: a task has one pull
  *    request, and the factory opens no second (decision 0007 §5). It checks what the log
- *    records before it exports the work; the publisher finds an end the log doesn't
- *    record yet, after the push.
+ *    records before it exports the work, and asks the publisher what GitHub shows before
+ *    the push, since a merged pull request's branch is deleted and a push would bring it
+ *    back with no pull request; the publisher finds an end that comes even later.
  *
  * A halt covering the task stops it before it starts, before the push, and before the
  * pull request (decision 0002 §4). Every outcome is recorded with a fixed code; nothing
@@ -293,6 +294,8 @@ export async function submitWork(context: SubmitContext, submission: Submission)
 			return refuse("not_fast_forward", detail, { workspace });
 		}
 		const behindMain = !(await clone.isAncestor(main, head));
+		const gone = await context.publisher.endedPullRequest(branch);
+		if (gone !== undefined) return refuse("pull_request_ended", noSecondPullRequest(gone.url, gone.state));
 		if (halted()) return refuse("halted", "a halt covers this task");
 		await context.publisher.push(clone, head, branch);
 		record("change.pushed", { branch, commit: head });
