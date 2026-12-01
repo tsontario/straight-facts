@@ -254,8 +254,11 @@ export class OmpRpc implements AgentSession {
 			this.#change();
 		}
 		if (frame.type === "host_tool_call" && id !== undefined) {
-			// Only the model calls host tools, during a turn. A call while no prompt of ours is
-			// pending and no turn runs came from something else writing to omp's stdout.
+			// Only the model calls host tools, during a turn, so a call while no prompt of ours is
+			// pending and no turn runs is refused. This only narrows the window, it is no boundary:
+			// whatever can write omp's stdout can forge an `agent_start` first, and call ids aren't
+			// checked against omp's. The boundary is that no doer code runs where omp's stdout is
+			// reachable: the verifier's omp starts in /srv, reading nothing of the workspace's.
 			if (!this.#running && this.#prompts.size === 0) this.#send({ type: "host_tool_result", id, isError: true, result: { content: [{ type: "text", text: "no turn is running" }] } });
 			else this.#call(id, typeof frame.toolName === "string" ? frame.toolName : "", frame.arguments);
 			return;

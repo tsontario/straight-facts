@@ -153,12 +153,12 @@ Decision 0007 §4. Each is appended by the orchestrator, [`src/orchestrator/orch
 
 ### `gate.result`
 
-Appended once a task's doer session has submitted, for each `ci` gate of the task's kind and net change (`gatesFor()`), when GitHub Actions' check run of the same name on the branch's head has concluded, or the fixed wait (an hour) has passed. The task's state becomes `gating`. The gates are read again after a halt held the wait, or after the orchestrator restarts, so a head can have several results per gate; the latest counts.
+Appended once a task's doer session has submitted, for each `ci` gate of the task's kind and net change (`gatesFor()`), when GitHub Actions' check run of the same name on the branch's head has concluded, or the fixed wait (an hour, from when the wait began) has passed. If the gates themselves can't be worked out within the wait, the branch or its head being gone, say, one result is appended for the gate `gate-list`, `timed_out`, and the task's gates fail as for a timed-out gate. The task's state becomes `gating`. The gates are read again after a halt held the wait, or after the orchestrator restarts, so a head can have several results per gate; the latest counts.
 
 | Field | Present | Holds |
 | --- | --- | --- |
 | `head` | always | The commit judged: the branch's head. |
-| `gate` | always | The gate's id from `tasks/taxonomy.toml`. |
+| `gate` | always | The gate's id from `tasks/taxonomy.toml`, or `gate-list` when the gates couldn't be worked out. |
 | `result` | always | `passed` for the conclusion `success`; `failed` for any other conclusion; `timed_out` if no check run concluded within the wait. |
 | `conclusion` | always | GitHub's conclusion, or `null` when `timed_out`. |
 

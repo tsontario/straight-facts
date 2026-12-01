@@ -6,12 +6,13 @@ import type { JsonValue } from "../event-log/canonical-json";
 import { EventLog, type LoggedEvent } from "../event-log/event-log";
 import { LaunchRefused, type ControlPlane, type RefusalCode, type Session, type StopReason, type TaskSpec } from "../launcher/launcher";
 import { RescanUnreadable, type ScanSummary } from "../launcher/rescan";
+import type { RunResult } from "../launcher/run-sandbox";
 import type { LaneCharter, Window } from "../model-proxy/budgets";
 import { loadPricePolicy, type Amount } from "../model-proxy/policy";
 import { loadTaxonomy, type Gate, type Taxonomy } from "../tasks/taxonomy";
 import { isRecord } from "../util/guards";
 import type { CheckRun, PullRequests } from "./github";
-import { Orchestrator, VERIFIER_FOLLOW_UP, type OrchestratorOptions } from "./orchestrator";
+import { GATE_LIST, Orchestrator, VERIFIER_FOLLOW_UP, type OrchestratorOptions } from "./orchestrator";
 import { FOLLOW_UP } from "./session";
 import { taskState } from "./state";
 import { verbatimBlocks } from "./verdict";
@@ -188,7 +189,7 @@ describe("the orchestrator, with sessions of its own making", () => {
 			taxonomy,
 			workspaces: join(dir, "workspaces"),
 			now: () => clock,
-			removeContainers: async task => void removed.push(task),
+			removeContainers: async (task, match) => void removed.push(match === undefined ? task : `${task}*`),
 			launch: async spec => {
 				launches.push(spec);
 				try {
@@ -1221,7 +1222,7 @@ describe("the orchestrator, with sessions of its own making", () => {
 		expect(state("t-silent")).toEqual({ state: "closed", outcome: "not_done", reason: "verifier_no_verdict" });
 	});
 
-	test("restarts after a crash: a lost verification's sandboxes are removed and recorded stopped, and it starts again on the same head", async () => {
+	test("restarts after a crash: a lost verification's sandboxes, and every run's by its id's prefix, are removed and recorded stopped, and it starts again on the same head", async () => {
 		task("t-lost");
 		record("task.session_started", "t-lost", { role: "doer", session: 1, purpose: "work", minutes: 10 });
 		record("change.submitted", "t-lost", { commit: HEAD_1, pull_request: PR });
@@ -1233,7 +1234,8 @@ describe("the orchestrator, with sessions of its own making", () => {
 		clock = new Date(clock.getTime() + 120_000);
 		const o = orchestrator();
 		await o.recover();
-		expect(removed).toEqual(["t-lost--v1", "t-lost--v1--r1"]);
+		// The runs' by prefix: a run's gateway and networks exist before its `sandbox.started` is recorded.
+		expect(removed).toEqual(["t-lost--v1", "t-lost--v1--r*"]);
 		expect(ofTask("t-lost--v1", "sandbox.stopped")).toEqual([{ reason: "lost", exit_code: null, wall_ms: 120_000 }]);
 		expect(ofTask("t-lost--v1--r1", "sandbox.stopped")).toEqual([{ reason: "lost", exit_code: null, wall_ms: 120_000 }]);
 		expect(ofTask("t-lost", "verification.ended")).toEqual([{ verification: 1, session: "t-lost--v1", reason: "lost", minutes: 0, run_minutes: 0, runs: 0 }]);
@@ -1244,5 +1246,108 @@ describe("the orchestrator, with sessions of its own making", () => {
 		clock = new Date(clock.getTime() + 61_000);
 		await until(o, () => verifications().length === 1);
 		expect(verifications().map(spec => [spec.taskId, spec.verifier?.head])).toEqual([["t-lost--v2", HEAD_1]]);
+	});
+
+	test("a retry of a rework session whose launch failed is told what failed, and still counts as the rework", async () => {
+		task("t-rr");
+		agents.set("t-rr", submitting(HEAD_1));
+		passingChecks(HEAD_1);
+		// The verifier fails the head; the rework's launch then fails once.
+		agents.set("t-rr--v1", async spec => {
+			await judging(["not_met"], "failed", "RR-REASON")(spec);
+			failing.set("t-rr", undefined);
+		});
+		const o = orchestrator();
+		await until(o, () => ofTask("t-rr", "task.session_ended").length === 2);
+		expect(ofTask("t-rr", "task.session_ended").map(payload => payload.reason)).toEqual(["submitted", "failed"]);
+		failing.delete("t-rr");
+		clock = new Date(clock.getTime() + 61_000);
+		await until(o, () => doerSessions("t-rr").length === 3 && (sessions.get("t-rr")?.prompts.length ?? 0) > 0);
+		expect(doerSessions("t-rr").map(session => session.purpose)).toEqual(["work", "rework", "retry"]);
+		const note = sessions.get("t-rr")?.prompts[0] ?? "";
+		expect(note).toContain("a retry session");
+		expect(note).toContain("What follows is the verifier's");
+		expect(verbatimBlocks(note)).toContain("RR-REASON criterion 1");
+		expect(note).toContain("This session retries the task's only rework session");
+	});
+
+	test("ends a gate wait whose gates can't be worked out once the wait has passed, as a timed-out gate, and starts the rework", async () => {
+		task("t-gl");
+		agents.set("t-gl", submitting(HEAD_1));
+		let asked = 0;
+		const o = orchestrator({
+			gatesOf: () => {
+				asked += 1;
+				return Promise.reject(new Error("sf/t-gl is gone"));
+			},
+			gateWaitMs: 60_000,
+		});
+		// Asked again and again within the wait, with nothing recorded.
+		await until(o, () => asked >= 5);
+		expect(ofTask("t-gl", "gate.result")).toEqual([]);
+		clock = new Date(clock.getTime() + 61_000);
+		await until(o, () => ofTask("t-gl", "gate.result").length === 1);
+		expect(ofTask("t-gl", "gate.result")).toEqual([{ head: HEAD_1, gate: GATE_LIST, result: "timed_out", conclusion: null }]);
+		await until(o, () => doerSessions("t-gl").length === 2);
+		expect(doerSessions("t-gl")[1]?.purpose).toBe("rework");
+		await until(o, () => (sessions.get("t-gl")?.prompts.length ?? 0) > 0);
+		expect(sessions.get("t-gl")?.prompts[0]).toContain(`- ${GATE_LIST}: timed_out`);
+		expect(verifications()).toEqual([]);
+	});
+
+	test("counts a running verifier's cap against its lane's budget: a task that fits only without it is held", async () => {
+		const cap = verifierPolicy.budget.nanoUsd;
+		task("t-cap");
+		agents.set("t-cap", submitting(HEAD_1));
+		passingChecks(HEAD_1);
+		// The lane funds the verifier's cap and a dollar more: not the next task's $2 while the verifier runs.
+		const o = orchestrator({ lanes: lanes({ "lane-0002": { budget: { nanoUsd: cap + NANO, tokens: LARGE.tokens } } }) });
+		await until(o, () => sessions.has("t-cap--v1"));
+		task("t-next");
+		o.pass();
+		await settle();
+		expect(ofTask("t-next", "task.held")).toEqual([{ code: "lane_budget" }]);
+		expect(doerSessions("t-next")).toEqual([]);
+	});
+
+	test("holds a verification the factory's budget can't fund, at the verifier's cap, and starts none", async () => {
+		expect(verifierPolicy.budget.nanoUsd).toBeGreaterThan(4 * NANO);
+		task("t-fpoor");
+		agents.set("t-fpoor", submitting(HEAD_1));
+		passingChecks(HEAD_1);
+		const o = orchestrator({ factory: { budget: { nanoUsd: 4 * NANO, tokens: LARGE.tokens }, window: OPEN } });
+		await until(o, () => ofTask("t-fpoor", "task.held").length === 1);
+		expect(ofTask("t-fpoor", "task.held")).toEqual([{ code: "factory_budget" }]);
+		o.pass();
+		expect(verifications()).toEqual([]);
+		expect(ofTask("t-fpoor", "verification.started")).toEqual([]);
+	});
+
+	test("stops a run under way when its verification ends", async () => {
+		task("t-run");
+		agents.set("t-run", submitting(HEAD_1));
+		passingChecks(HEAD_1);
+		const signals: AbortSignal[] = [];
+		const stopped: RunResult = { exitCode: null, timedOut: false, stopped: "aborted", output: "", outputBytes: 0, cut: false, wallMs: 0, cleanedUp: true };
+		// The verifier starts a run, doesn't wait for it, and records its verdict.
+		agents.set("t-run--v1", async spec => {
+			const run = spec.verifier?.tools.find(tool => tool.name === "run");
+			if (run === undefined) throw new Error("no run");
+			void run.run({ command: "sleep 1000" }, new AbortController().signal).catch(() => {});
+			await judging(["met"], "passed", "RUN")(spec);
+		});
+		const o = orchestrator({
+			runSandbox: spec => {
+				if (spec.signal === undefined) throw new Error("a run without a signal");
+				signals.push(spec.signal);
+				const signal = spec.signal;
+				const { promise, resolve } = Promise.withResolvers<RunResult>();
+				signal.addEventListener("abort", () => resolve(stopped), { once: true });
+				return promise;
+			},
+		});
+		await until(o, () => ofTask("t-run", "verification.ended").length === 1);
+		expect(signals).toHaveLength(1);
+		expect(signals[0]?.aborted).toBe(true);
 	});
 });

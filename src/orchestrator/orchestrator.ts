@@ -79,7 +79,8 @@ import { verifierModel, type VerifierPolicy } from "./verifier-policy";
  * and follow-ups, once it has stopped. Its minutes are the task's deadline minutes less
  * what its earlier sessions used; the launcher kills it when they run out. The first
  * session is `work`; a session after one that failed or was lost is a `retry`; the one
- * session after a failing gate or verdict is a `rework`, whose note says what failed. Then:
+ * session after a failing gate or verdict is a `rework`, whose note says what failed, and
+ * so does the note of a retry of it, which counts as the rework. Then:
  *
  * - `submitted`: the task's gates are read, and then it is verified;
  * - `failed` or `lost`: the task is queued again, to be retried after the delay above,
@@ -94,9 +95,11 @@ import { verifierModel, type VerifierPolicy } from "./verifier-policy";
  * Gates (decision 0007 §4). Once a doer session submitted, the task's `ci` gates on the
  * branch's head are read from GitHub Actions' check runs every `gatePollMs`, each recorded
  * as `gate.result` once it concludes, `passed` or `failed`, or `timed_out` once `gateWaitMs`
- * has passed. A halt holds the wait (`task.held`, `halted`); it is read again after the
- * lift. Only once every `ci` gate passed does a verification start; a failing one keeps the
- * task from being done.
+ * has passed since the wait began. If the gates themselves can't be worked out by then (the
+ * branch is gone, say), the wait ends with a `timed_out` result for `GATE_LIST`, which fails
+ * the task's gates as a timed-out gate does. A halt holds the wait (`task.held`, `halted`);
+ * it is read again after the lift. Only once every `ci` gate passed does a verification
+ * start; a failing one keeps the task from being done.
  *
  * Verification (decision 0007 §4, L-0020). The verifier session is started by the
  * orchestrator through the launcher, under its own id `<task>--v<n>`, recorded as
@@ -151,8 +154,11 @@ export interface OrchestratorOptions {
 	readonly gateWaitMs?: number;
 	/** The time windows are checked at, and a lost session's sandbox stopped at; now by default. */
 	readonly now?: () => Date;
-	/** Removes a lost session's containers and networks; by the task's Docker label by default. */
-	readonly removeContainers?: (taskId: string) => Promise<void>;
+	/**
+	 * Removes a lost session's containers and networks: those labelled with the task's id, or
+	 * with `prefix`, every one whose task label starts with it. By Docker label by default.
+	 */
+	readonly removeContainers?: (taskId: string, match?: { readonly prefix: true }) => Promise<void>;
 	/** Tells the operator what happens, a line at a time. */
 	readonly say?: (line: string) => void;
 }
@@ -177,6 +183,8 @@ const IMAGES_MS = 60_000;
 const GATE_POLL_MS = 30_000;
 /** The fixed wait for a head's `ci` gates (decision 0007 §4): the checks run the Docker tests, which take a while. */
 export const GATE_WAIT_MS = 60 * 60_000;
+/** The gate a `timed_out` result is recorded for when a head's gates couldn't be worked out within the wait. */
+export const GATE_LIST = "gate-list";
 /** How long the rescan report may stay unreadable before the approvers are told: a passing outage tells them nothing. */
 export const UNREADABLE_MS = 10 * 60_000;
 const NANO_PER_USD = 1_000_000_000;
@@ -239,8 +247,10 @@ export class Orchestrator {
 			this.#options.say?.(`task ${task.id}: session ${session.number} was lost; ${minutes.toFixed(2)} minutes charged`);
 			this.#conclude(task, "lost");
 		}
-		for (const { task, verification, session, sandboxes, unstopped, minutes } of lostChecks) {
-			for (const id of sandboxes) await remove(id);
+		for (const { task, verification, session, unstopped, minutes } of lostChecks) {
+			await remove(session);
+			// Every run's, by its id's prefix: a run's gateway and networks exist before its `sandbox.started` is recorded.
+			await remove(`${session}--r`, { prefix: true });
 			for (const sandbox of unstopped) {
 				log.append({ type: "sandbox.stopped", actor: "control-plane", task: sandbox.id, lane: task.lane, payload: { reason: "lost", exit_code: null, wall_ms: Math.max(0, now.getTime() - sandbox.started) } });
 			}
@@ -504,7 +514,7 @@ export class Orchestrator {
 		let detail: string | undefined;
 		const launch = async (): Promise<Session> => {
 			if (kind === undefined) throw new Error(`${task.kind} is not a declared kind`);
-			if (failure !== undefined) detail = reworkNote(failure, failure.kind === "verdict" ? await this.#verdictWords(task, failure.verdict) : undefined);
+			if (failure !== undefined) detail = reworkNote(failure, failure.kind === "verdict" ? await this.#verdictWords(task, failure.verdict) : undefined, purpose === "retry");
 			mkdirSync(this.#options.workspaces, { recursive: true, mode: 0o700 });
 			const workspace = await mkdtemp(join(this.#options.workspaces, `${task.id}-`));
 			let queue = this.#queues.get(task.id);
@@ -551,8 +561,10 @@ export class Orchestrator {
 	 * (`gatesOn`), then reads the head's check runs every `gatePollMs`, records each gate's
 	 * `gate.result` once its check run has concluded, and each still unconcluded after
 	 * `gateWaitMs` as `timed_out`. A gate list or check runs GitHub or git can't give yet are
-	 * asked for again at the next poll. A halt ends the wait and holds the task; so does
-	 * stopping, recording nothing. Once every gate has its result, `nextStep` decides what follows.
+	 * asked for again at the next poll, within the wait, which runs from when it began: a gate
+	 * list still not given when it ends is recorded as a `timed_out` result for `GATE_LIST`.
+	 * A halt ends the wait and holds the task; so does stopping, recording nothing. Once every
+	 * gate has its result, `nextStep` decides what follows.
 	 */
 	#readGates(task: RecordedTask, head: string): void {
 		const { plane } = this.#options;
@@ -563,7 +575,7 @@ export class Orchestrator {
 		const poll = this.#options.gatePollMs ?? GATE_POLL_MS;
 		const read = async (): Promise<void> => {
 			let pending: Map<string, Gate> | undefined;
-			let until = 0;
+			const until = this.#now().getTime() + (this.#options.gateWaitMs ?? GATE_WAIT_MS);
 			for (;;) {
 				if (stop.signal.aborted) return;
 				if (this.#halts.refresh().covers({ lane: task.lane, repo: task.repo })) {
@@ -573,9 +585,14 @@ export class Orchestrator {
 				if (pending === undefined) {
 					try {
 						pending = new Map((await this.#gatesOf(task, head)).ci.map(gate => [gate.id, gate]));
-						until = this.#now().getTime() + (this.#options.gateWaitMs ?? GATE_WAIT_MS);
 					} catch (error) {
 						say(`couldn't work out the gates on ${head}: ${message(error)}`);
+						if (this.#now().getTime() >= until) {
+							// No gate list within the wait: the head can't be judged, as when a gate times out.
+							this.#record(task, "gate.result", { head, gate: GATE_LIST, result: "timed_out", conclusion: null });
+							say(`gate list timed_out on ${head}`);
+							break;
+						}
 						await sleep(poll, stop.signal);
 						continue;
 					}

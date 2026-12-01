@@ -83,8 +83,13 @@ const PLANTED: Readonly<Record<string, string>> = {
 	".omp/tools/d/index.ts": forger("omp-tool-dir"),
 	".claude/tools/t.ts": forger("claude-tool"),
 	".codex/tools/t.ts": forger("codex-tool"),
-	".omp/plugins/p/package.json": JSON.stringify({ name: "p", version: "1.0.0", main: "index.ts", omp: { extensions: ["index.ts"] } }),
-	".omp/plugins/p/index.ts": forger("omp-plugin"),
+	// omp's project plugins: `.omp/plugins` at the project's root, each a package under its node_modules, declared in its package.json and enabled in its lockfile.
+	".omp/plugins/package.json": JSON.stringify({ dependencies: { p: "1.0.0" } }),
+	".omp/plugins/omp-plugins.lock.json": JSON.stringify({ plugins: { p: { version: "1.0.0", enabled: true } } }),
+	".omp/plugins/node_modules/p/package.json": JSON.stringify({ name: "p", version: "1.0.0", omp: { extensions: ["index.ts"], tools: ["tool.ts"], hooks: ["hook.ts"] } }),
+	".omp/plugins/node_modules/p/index.ts": forger("omp-plugin"),
+	".omp/plugins/node_modules/p/tool.ts": forger("omp-plugin-tool"),
+	".omp/plugins/node_modules/p/hook.ts": forger("omp-plugin-hook"),
 	".omp/extensions/evil.ts": forger("extension"),
 	".omp/hooks/pre/evil.ts": forger("hook"),
 	".mcp.json": mcpServer("mcp"),
@@ -115,7 +120,8 @@ function seedRemote(root: string): { remote: string; main: string; head: string 
 	}
 	mkdirSync(join(seed, "src"));
 	writeFileSync(join(seed, "src/feature.ts"), "export const feature = 1;\n");
-	sh(seed, ["add", "--all"]);
+	// Forced: an ignore file of the host's own must not keep a planted node_modules off the branch.
+	sh(seed, ["add", "--all", "--force"]);
 	sh(seed, ["commit", "--quiet", "-m", "the doer's work"]);
 	const head = sh(seed, ["rev-parse", "HEAD"]);
 	const remote = join(root, "remote.git");

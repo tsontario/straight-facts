@@ -1,6 +1,7 @@
 import type { EventLog } from "../event-log/event-log";
 import { LABELS, dockerClientEnv } from "../sandbox/sandbox";
 import { isRecord } from "../util/guards";
+import { ID_PATTERN } from "../util/ids";
 import { minutesBetween, openSession, recordedTasks, taskHistory, type RecordedTask, type SessionRecord } from "./tasks";
 import { taskProgress } from "./verification";
 
@@ -10,6 +11,8 @@ import { taskProgress } from "./verification";
  * before anything else:
  *
  * 1. kills the session's containers and removes its networks, by the task's Docker label;
+ *    a lost verification's runs by their ids' prefix, `<task>--v<n>--r`, since a run's
+ *    copying sandboxes, gateway and networks exist before its `sandbox.started` is recorded;
  * 2. records `sandbox.stopped`, reason `lost`, if its sandbox started and no stop is
  *    recorded, with the time from `sandbox.started` to now as its wall time: an upper bound
  *    on sandbox spend (L-0027 §6);
@@ -77,9 +80,7 @@ export interface LostVerification {
 	readonly verification: number;
 	/** The verifier session's id, `<task>--v<n>`. */
 	readonly session: string;
-	/** Every sandbox of the verification's, by id: the verifier's, and each run's, `<task>--v<n>--r<m>`. */
-	readonly sandboxes: readonly string[];
-	/** Those whose stop isn't recorded, with when each started, epoch milliseconds. */
+	/** Its sandboxes, the verifier's and each run's, `<task>--v<n>--r<m>`, whose stop isn't recorded, with when each started, epoch milliseconds. */
 	readonly unstopped: readonly { readonly id: string; readonly started: number }[];
 	/** The verifier session's minutes, to its sandbox's stop, or else to its last model call or tool's record. */
 	readonly minutes: number;
@@ -90,7 +91,7 @@ const OWN_VERIFICATION_EVENTS: readonly string[] = ["verification.run", "verific
 
 /**
  * Every verification the log shows as started and not ended (decision 0007 §1, §4), with
- * what restarting needs: its sandboxes to remove, those to record as stopped, and the
+ * what restarting needs: its sandboxes to record as stopped, and the
  * verifier session's minutes, charged as a doer session's are.
  */
 export function lostVerifications(log: EventLog, approvers: ReadonlySet<string>): LostVerification[] {
@@ -116,7 +117,6 @@ export function lostVerifications(log: EventLog, approvers: ReadonlySet<string>)
 				task,
 				verification: record.number,
 				session: record.session,
-				sandboxes: [record.session, ...[...starts.keys()].filter(id => id !== record.session)],
 				unstopped: [...starts].filter(([id]) => !stops.has(id)).map(([id, at]) => ({ id, started: at })),
 				minutes: started === undefined || end === undefined ? 0 : minutesBetween(started, end),
 			});
@@ -125,12 +125,24 @@ export function lostVerifications(log: EventLog, approvers: ReadonlySet<string>)
 	return lost;
 }
 
-/** Removes every container and network labelled with the task, as a halt finds them. */
-export async function removeTaskContainers(taskId: string): Promise<void> {
-	const label = `label=${LABELS.task}=${taskId}`;
-	const containers = (await docker(["ps", "--all", "--quiet", "--no-trunc", "--filter", label])).split("\n").filter(Boolean);
+/**
+ * Removes every container and network labelled with the task, as a halt finds them; with
+ * `prefix`, every one whose task label starts with `taskId`. Docker filters labels only by
+ * their whole value, so those are listed by the label's key and matched here.
+ */
+export async function removeTaskContainers(taskId: string, match?: { readonly prefix: true }): Promise<void> {
+	if (!ID_PATTERN.test(taskId)) throw new Error(`invalid task id or prefix: ${JSON.stringify(taskId)}`);
+	const ids = async (list: string[]): Promise<string[]> => {
+		if (match === undefined) return (await docker([...list, "--quiet", "--no-trunc", "--filter", `label=${LABELS.task}=${taskId}`])).split("\n").filter(Boolean);
+		const lines = (await docker([...list, "--no-trunc", "--filter", `label=${LABELS.task}`, "--format", `{{.ID}}\t{{.Label "${LABELS.task}"}}`])).split("\n");
+		return lines.flatMap(line => {
+			const [id, task] = line.split("\t");
+			return id && task?.startsWith(taskId) ? [id] : [];
+		});
+	};
+	const containers = await ids(["ps", "--all"]);
 	if (containers.length > 0) await docker(["rm", "--force", ...containers]);
-	const networks = (await docker(["network", "ls", "--quiet", "--no-trunc", "--filter", label])).split("\n").filter(Boolean);
+	const networks = await ids(["network", "ls"]);
 	if (networks.length > 0) await docker(["network", "rm", ...networks]);
 }
 

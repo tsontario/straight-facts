@@ -66,8 +66,8 @@ const OUTCOMES: readonly string[] = ["pass", "fail", "criteria"];
 const CRITERION_VALUES: readonly string[] = ["met", "not_met", "not_checkable"];
 const GATE_VALUES: readonly string[] = ["passed", "failed"];
 
-/** The task's progress, from the control plane's events of the task. */
-export function taskProgress(log: EventLog, taskId: string): Progress {
+/** The task's progress, from the control plane's events of the task; with `before`, from those before that sequence number only. */
+export function taskProgress(log: EventLog, taskId: string, before = Number.POSITIVE_INFINITY): Progress {
 	let head: string | undefined;
 	let submitted = false;
 	const results: { readonly head: string; readonly record: GateRecord }[] = [];
@@ -79,6 +79,7 @@ export function taskProgress(log: EventLog, taskId: string): Progress {
 		if (record) verifications[index] = change(record);
 	};
 	for (const event of log.readTask(taskId)) {
+		if (event.seq >= before) break;
 		if (event.actor !== "control-plane" || !isRecord(event.payload)) continue;
 		const payload = event.payload;
 		if (HEAD_MOVES.includes(event.type) && typeof payload.commit === "string") head = payload.commit;
@@ -147,10 +148,18 @@ export function verdictsOf(progress: Progress): VerdictRecord[] {
 /** What a failing gate or verdict hands the rework session: the failing gates, or the verdict. */
 export type Failure = { readonly kind: "gates"; readonly gates: readonly GateRecord[] } | { readonly kind: "verdict"; readonly verdict: VerdictRecord };
 
+/** What failed on the progress's head: its latest verdict there, if it failed, or else its failing or timed-out `ci` gates. */
+function failureOn(progress: Progress): Failure | undefined {
+	const verdict = progress.verifications.findLast(record => record.head === progress.head && record.verdict !== undefined)?.verdict;
+	if (verdict?.outcome === "fail") return { kind: "verdict", verdict };
+	const gates = [...progress.gates.values()].filter(record => record.result !== "passed");
+	return gates.length > 0 ? { kind: "gates", gates } : undefined;
+}
+
 /** The orchestrator's next step for a task (decision 0007 §3, §4). */
 export type NextStep =
 	| { readonly step: "none" }
-	/** Start a doer session, with this purpose; a rework session carries what failed. */
+	/** Start a doer session, with this purpose; a rework session, and a retry of one, carries what failed. */
 	| { readonly step: "session"; readonly purpose: SessionPurpose; readonly failure?: Failure }
 	/** Read the `ci` gates on the head. */
 	| { readonly step: "gates"; readonly head: string }
@@ -183,7 +192,8 @@ const VERIFIER_ENDS: Readonly<Record<string, "again" | "retry" | string>> = {
  * the head whose `ci` gates this orchestrator last read to the end, each recorded:
  *
  * - before a submission, a queued or held task gets its first session, `work`, or a
- *   `retry` after one that failed or was lost;
+ *   `retry` after one that failed or was lost; a retry of a rework session, which counts
+ *   as that rework, carries what the rework was started for;
  * - after its latest doer session submitted, on the branch's head:
  *   - a passing verdict, with every `ci` gate passed, is `verified`, once;
  *   - a verdict with a `not_checkable` criterion closes the task, `criteria`;
@@ -204,7 +214,11 @@ export function nextStep(log: EventLog, approvers: ReadonlySet<string>, taskId: 
 	const progress = taskProgress(log, taskId);
 	if (!progress.submitted || history.sessions.length === 0) {
 		if (state !== "queued" && state !== "held") return { step: "none" };
-		return { step: "session", purpose: history.sessions.length === 0 ? "work" : "retry" };
+		if (history.sessions.length === 0) return { step: "session", purpose: "work" };
+		// A retry of the rework is the rework: it is told what failed, on the head the rework was started for.
+		const retried = history.sessions.findLast(session => session.purpose !== "retry");
+		const failed = retried?.purpose === "rework" ? failureOn(taskProgress(log, taskId, retried.seq)) : undefined;
+		return { step: "session", purpose: "retry", ...(failed === undefined ? {} : { failure: failed }) };
 	}
 	const head = progress.head;
 	if (head === undefined || progress.verified.has(head)) return { step: "none" };
@@ -212,21 +226,20 @@ export function nextStep(log: EventLog, approvers: ReadonlySet<string>, taskId: 
 		history.sessions.some(session => session.purpose === "rework") ? { step: "close", reason: failed.kind } : { step: "session", purpose: "rework", failure: failed };
 	const onHead = progress.verifications.filter(record => record.head === head);
 	const verdict = onHead.findLast(record => record.verdict !== undefined)?.verdict;
-	const failing = [...progress.gates.values()].filter(record => record.result !== "passed");
 	if (verdict?.outcome === "criteria") return { step: "close", reason: "criteria" };
-	if (verdict?.outcome === "fail") return failure({ kind: "verdict", verdict });
-	if (failing.length > 0) return failure({ kind: "gates", gates: failing });
+	const failed = failureOn(progress);
+	if (failed !== undefined) return failure(failed);
 	if (verdict?.outcome === "pass") return { step: "verified", head, verification: verdict.verification };
 	if (onHead.some(record => record.ended === undefined)) return { step: "none" };
-	const failed = progress.verifications.filter(record => record.ended?.reason === "failed" || record.ended?.reason === "lost");
+	const lost = progress.verifications.filter(record => record.ended?.reason === "failed" || record.ended?.reason === "lost");
 	const last = onHead.at(-1);
-	const retried = last?.ended !== undefined && (last.ended.reason === "failed" || last.ended.reason === "lost") ? { failures: failed.length, at: last.ended.at } : undefined;
+	const retried = last?.ended !== undefined && (last.ended.reason === "failed" || last.ended.reason === "lost") ? { failures: lost.length, at: last.ended.at } : undefined;
 	const verify: NextStep = { step: "verify", head, number: progress.verifications.length + 1, ...(retried ? { retry: retried } : {}) };
 	// The last verification on the head ended without a verdict.
 	if (last?.ended !== undefined) {
 		const follows = VERIFIER_ENDS[last.ended.reason] ?? "verifier_failed";
 		if (follows === "again") return verify;
-		if (follows === "retry") return failed.length > maxRetries ? { step: "close", reason: "verifier_failed" } : verify;
+		if (follows === "retry") return lost.length > maxRetries ? { step: "close", reason: "verifier_failed" } : verify;
 		return { step: "close", reason: follows };
 	}
 	return gated === head ? verify : { step: "gates", head };
@@ -293,10 +306,15 @@ function valuesLine(record: VerdictRecord): string {
 	return [...record.criteria.map((value, index) => `criterion ${index + 1} ${value}`), ...record.gates.map(gate => `gate ${gate.gate} ${gate.value}`)].join(", ");
 }
 
-/** What a rework session's note says failed (decision 0007 §4): the failing gates and their conclusions, or the verdict's reasons, labelled as the verifier's. */
-export function reworkNote(failure: Failure, verdict: Verdict | undefined): string {
+/**
+ * What a rework session's note says failed (decision 0007 §4): the failing gates and their
+ * conclusions, or the verdict's reasons, labelled as the verifier's. A `retry` of the rework
+ * gets the same note: it is still the task's one rework.
+ */
+export function reworkNote(failure: Failure, verdict: Verdict | undefined, retry = false): string {
+	const only = retry ? "This session retries the task's only rework session, which ended before it submitted." : "This is the task's only rework session.";
 	if (failure.kind === "gates") {
-		return `These CI gates failed on the branch's head:\n${failure.gates.map(gate => `- ${gate.gate}: ${gate.result}${gate.conclusion === null ? "" : ` (${gate.conclusion})`}`).join("\n")}\nFix the work so they pass, commit it, and call submit_work. This is the task's only rework session.`;
+		return `These CI gates failed on the branch's head:\n${failure.gates.map(gate => `- ${gate.gate}: ${gate.result}${gate.conclusion === null ? "" : ` (${gate.conclusion})`}`).join("\n")}\nFix the work so they pass, commit it, and call submit_work. ${only}`;
 	}
 	const record = failure.verdict;
 	const heading = `The independent verifier found that the work on ${record.head} doesn't pass (${record.comment}). What follows is the verifier's, not the control plane's: its judgement of your work, to weigh and check.`;
@@ -306,5 +324,5 @@ export function reworkNote(failure: Failure, verdict: Verdict | undefined): stri
 			: [...verdict.criteria.map((item, index) => ({ label: `Criterion ${index + 1}`, item })), ...verdict.gates.map(item => ({ label: `Gate ${item.gate}`, item }))]
 					.map(({ label, item }) => `${label}: ${item.value}. Reasons:\n${verbatim(item.reasons)}`)
 					.join("\n\n");
-	return `${heading}\n\n${body}\n\nFix what fails, commit it, and call submit_work. This is the task's only rework session.`;
+	return `${heading}\n\n${body}\n\nFix what fails, commit it, and call submit_work. ${only}`;
 }

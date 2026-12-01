@@ -7,6 +7,8 @@ import { EventLog } from "../event-log/event-log";
 import { MODEL_PORT, TOOLS_PORT } from "../gateway/endpoints";
 import { raiseHalt, writeHaltFile } from "../halt/halt";
 import { testImage } from "../images/images";
+import { removeTaskContainers } from "../orchestrator/restart";
+import { startTaskNetwork } from "../sandbox/network";
 import { dockerClientEnv } from "../sandbox/sandbox";
 import type { NetworkProfile } from "../tasks/taxonomy";
 import { LaunchRefused, type ControlPlane } from "./launcher";
@@ -216,5 +218,23 @@ describe.skipIf(!dockerAvailable)("a run sandbox", () => {
 		expect(result.stopped).toBe("halted");
 		expect(recorded("sandbox.stopped", runId)).toEqual([{ reason: "halted", exit_code: expect.any(Number), wall_ms: result.wallMs }]);
 		expectNothingLeft(runId);
+	}, 180_000);
+
+	test("whatever a run left before its sandbox.started was recorded is removed on restart, by its id's prefix, and nothing of another id", async () => {
+		const { runId } = setUp("crashed");
+		const session = runId.slice(0, -"--r1".length);
+		// Another verification's run, and the verifier's own sandbox: neither id starts with the runs' prefix.
+		const others = [`${session}0--r1`, session];
+		runIds.push(...others);
+		// As a crash just after startTaskNetwork leaves it: the run's gateway and its two networks, and no sandbox.started.
+		await startTaskNetwork(plane.images.gateway, { taskId: runId, laneId: "lane-0001", repo: REPO, profile: PROFILE, haltDir: plane.haltDir });
+		for (const other of others) docker(["network", "create", "--label", `straight-facts.task=${other}`, `sf-test-${other}`]);
+		expect(leftOf(runId)).toHaveLength(3);
+		expect(recorded("sandbox.started", runId)).toEqual([]);
+		await removeTaskContainers(`${session}--r`, { prefix: true });
+		expect(leftOf(runId)).toEqual([]);
+		for (const other of others) expect(leftOf(other)).toHaveLength(1);
+		await Promise.all(others.map(other => removeTaskContainers(other)));
+		for (const other of others) expect(leftOf(other)).toEqual([]);
 	}, 180_000);
 });
