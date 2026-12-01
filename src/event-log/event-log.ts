@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { existsSync, writeFileSync } from "node:fs";
+import { existsSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { canonicalJson, type JsonValue } from "./canonical-json";
 
 /**
@@ -104,9 +104,6 @@ export interface EventSource {
 	read(fromSeq?: number): Iterable<LoggedEvent>;
 }
 
-/** How many times a read-only open is tried while a writer's close removes the WAL file under it. */
-const READ_ONLY_OPEN_ATTEMPTS = 5;
-
 /**
  * A connection that can only read the log (decision 0005 §1). `EventLog` adds appending.
  */
@@ -122,32 +119,41 @@ export class EventLogReader implements EventSource {
 	 * create one, and SQLite refuses every write on the connection (SQLITE_OPEN_READONLY).
 	 * It reads what other connections append, as they commit it (WAL).
 	 *
-	 * SQLite opens a WAL database read-only only if its `-wal` file exists, and removes that
-	 * file when the last writer closes. So an empty `-wal` file is created if there is none,
-	 * which SQLite reads as a WAL holding nothing; an existing one is never touched. The log
-	 * file itself is not written.
+	 * SQLite on macOS opens a WAL database read-only only if its `-wal` file exists. A
+	 * writer's close keeps that file there, but a log copied or restored without it couldn't
+	 * be opened. So when there is none, an empty `-wal` file is created, which SQLite reads as
+	 * a WAL holding nothing; an existing one is never touched, and one created here is removed
+	 * again, while still empty, if the open fails. On Linux SQLite creates the file itself.
+	 * The log file itself is not written.
 	 */
 	static openReadOnly(path: string): EventLogReader {
-		for (let attempt = 1; ; attempt += 1) {
-			if (!existsSync(path)) throw new EventLogError(`no event log at ${path}`);
-			try {
-				writeFileSync(`${path}-wal`, "", { flag: "wx", mode: 0o600 });
-			} catch (error) {
-				if (errorCode(error) !== "EEXIST") throw error;
-			}
-			const db = new Database(path, { readonly: true, strict: true });
-			try {
-				db.exec("PRAGMA busy_timeout = 5000");
-				// Opening is lazy: the first read opens the file and checks it holds the log.
-				db.query("SELECT seq FROM events LIMIT 1").get();
-				return new EventLogReader(db);
-			} catch (error) {
-				db.close();
-				// A writer's close can remove the WAL file between its creation and the open.
-				if (errorCode(error) === "SQLITE_CANTOPEN" && attempt < READ_ONLY_OPEN_ATTEMPTS) continue;
-				throw new EventLogError(`cannot read the event log at ${path}: ${error instanceof Error ? error.message : String(error)}`);
-			}
+		const refuse = (error: unknown): EventLogError => new EventLogError(`cannot read the event log at ${path}: ${error instanceof Error ? error.message : String(error)}`);
+		if (!existsSync(path)) throw new EventLogError(`no event log at ${path}`);
+		const wal = `${path}-wal`;
+		let created = false;
+		try {
+			writeFileSync(wal, "", { flag: "wx", mode: 0o600 });
+			created = true;
+		} catch (error) {
+			if (errorCode(error) !== "EEXIST") throw refuse(error);
 		}
+		const db = new Database(path, { readonly: true, strict: true });
+		try {
+			db.exec("PRAGMA busy_timeout = 5000");
+			// Opening is lazy: the first read opens the file and checks it holds the log.
+			db.query("SELECT seq FROM events LIMIT 1").get();
+			return new EventLogReader(db);
+		} catch (error) {
+			db.close();
+			// Empty, it holds nothing a writer has put there since.
+			if (created && existsSync(wal) && statSync(wal).size === 0) rmSync(wal);
+			throw refuse(error);
+		}
+	}
+
+	/** The newest event's `seq`, 0 for an empty log, whether or not every event before it can be read. */
+	head(): number {
+		return this.db.query<{ head: number }, []>("SELECT coalesce(max(seq), 0) AS head FROM events").get()?.head ?? 0;
 	}
 
 	/**

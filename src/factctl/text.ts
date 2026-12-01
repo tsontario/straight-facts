@@ -174,7 +174,7 @@ function haltLine(halt: HaltInForce): string {
 }
 
 function supervisionText(supervision: Supervision): string {
-	return `supervision (L-0037): ${supervision.inForce ? "in force" : "lifted"}; ${supervision.laws.map(law => `${law.id} ${listText(law.enforcement)}`).join(", ")}`;
+	return `supervision (L-0037): ${supervision.inForce ? "in force" : "lifted (L-0037 §2); merges still need an approver under L-0039"}; ${supervision.laws.map(law => `${law.id} ${listText(law.enforcement)}`).join(", ")}`;
 }
 
 function lampText(lamp: Lamp): string {
@@ -186,7 +186,7 @@ function reasonsText(lamp: Lamp, indent: string): string | undefined {
 }
 
 function budgetText(budget: BudgetGauge): string {
-	return `${usd(budget.spent.nanoUsd)} of ${usd(budget.total.nanoUsd)} spent, ${usd(budget.remaining.nanoUsd)} left; ${count(budget.spent.tokens)} of ${count(budget.total.tokens)} tokens spent, ${count(budget.remaining.tokens)} left`;
+	return `recorded spend ${usd(budget.spent.nanoUsd)} of ${usd(budget.total.nanoUsd)}, ${usd(budget.remaining.nanoUsd)} left; ${count(budget.spent.tokens)} of ${count(budget.total.tokens)} tokens, ${count(budget.remaining.tokens)} left`;
 }
 
 function amountText(amount: Amount): string {

@@ -45,7 +45,7 @@ Prints one room of the status surface. `floor` shows every lane with its lamp, b
 
 It reads the event log in the state directory through a read-only connection, and never creates it: with no log there, a room that reads it says so and exits 1. A room whose log fails verification prints the break and exits 1. A usage error exits 2.
 
-`factctl halt <scope>` raises a halt as the halt command does: the halt is recorded as `halt.raised`, the halt file is rewritten and the scope's containers are killed, and it prints how many it stopped. It takes only an approver's roster handle, and refuses `control-plane`. It never lifts a halt: `factctl halt lift` is refused and writes nothing ([decision 0005](decisions/0005-console.md) §3). Nothing else it does writes.
+`factctl halt <scope>` raises a halt as the halt command does: the halt is recorded as `halt.raised`, the halt file is rewritten and the scope's containers are killed, and it prints how many it stopped. It takes only an approver's roster handle, and refuses `control-plane`. Like the halt command, it reads only the roster to do so, so a charter, budget file or other part of the checkout that fails to load doesn't keep a halt from being raised. It never lifts a halt: `factctl halt lift` is refused and writes nothing ([decision 0005](decisions/0005-console.md) §3). Nothing else it does writes.
 
 ### The console
 

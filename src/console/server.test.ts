@@ -241,7 +241,7 @@ describe("the console's rooms", () => {
 	test("every room renders from a recorded log, with what the log lacks shown as not recorded", async () => {
 		const console = serve();
 		const expected: Record<string, readonly string[]> = {
-			"/": ["Floor", "lane-a", "Orders", "Assay", "Write the alpha docs.", "Halt in force on <span class=\"mono\">lane:lane-b</span>", "2 decisions wait on you", "54</span> <span class=\"dim\">days left", "quiet", "Printed by <code>bun src/factctl/factctl.ts floor</code>"],
+			"/": ["Floor", "lane-a", "Orders", "Assay", "Write the alpha docs.", "Halt in force on <span class=\"mono\">lane:lane-b</span>", "2 decisions wait on you", "54</span> <span class=\"dim\">days left", "quiet", "<span>recorded spend</span><span class=\"num\">$0.15 of $100.00</span>", "Printed by <code>bun src/factctl/factctl.ts floor</code>"],
 			"/lane/lane-a": ["Alpha works.", "Make alpha.", "Alpha only.", "12</span> <span class=\"dim\">days left"],
 			"/task/t-1": ["Write the alpha docs.", "docs are linked", "shown: not recorded", "Gates", "<a href=\"https://github.com/owner/repo/pull/7\" rel=\"noreferrer\">owner/repo/pull/7</a>", "event 11"],
 			"/task/t-2": ["stop <span class=\"nr\">not recorded</span>"],
@@ -414,7 +414,8 @@ describe.skipIf(!dockerAvailable)("the console and a running sandbox", () => {
 	test("a charter that doesn't load keeps neither the Stop page nor the halt from working", async () => {
 		const console = serve();
 		await Bun.write(join(root, "lanes/0001-alpha.md"), "---\nid: lane-a\nbudget: [not, a, budget\n---\n");
-		expect((await get(console, "/")).status).toBe(500);
+		const floorPage = await get(console, "/");
+		expect([floorPage.status, floorPage.body.includes("The checkout can&#39;t be read"), floorPage.body.includes("The Stop page still raises a halt.")]).toEqual([500, true, true]);
 		const page = await get(console, "/stop");
 		expect(page.status).toBe(200);
 		expect(page.body).toContain("The halt doesn't need it: raising one still works.");

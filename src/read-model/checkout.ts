@@ -39,25 +39,36 @@ export interface Checkout {
 /** The checkout this file is in. */
 export const CHECKOUT_ROOT = join(import.meta.dir, "../..");
 
-/** Reads the checkout at `root`. Charters and the factory budget are read as the model proxy reads them, and fail as it fails. */
+export class CheckoutError extends Error {
+	override readonly name = "CheckoutError";
+}
+
+/**
+ * Reads the checkout at `root`. Charters and the factory budget are read as the model proxy
+ * reads them. Any file that can't be read or parsed is a `CheckoutError` naming it.
+ */
 export async function loadCheckout(root: string = CHECKOUT_ROOT): Promise<Checkout> {
-	const lanesDir = join(root, "lanes");
-	const charters = await loadLaneCharters(lanesDir);
-	const lanes: CharterFile[] = [];
-	for (const file of await markdownFiles(root, "lanes", name => name !== "README.md")) {
-		const id = file.front?.id;
-		const charter = typeof id === "string" ? charters.get(id) : undefined;
-		if (typeof id === "string" && charter) lanes.push({ ...file, id, charter });
+	try {
+		const lanesDir = join(root, "lanes");
+		const charters = await loadLaneCharters(lanesDir);
+		const lanes: CharterFile[] = [];
+		for (const file of await markdownFiles(root, "lanes", name => name !== "README.md")) {
+			const id = file.front?.id;
+			const charter = typeof id === "string" ? charters.get(id) : undefined;
+			if (typeof id === "string" && charter) lanes.push({ ...file, id, charter });
+		}
+		return {
+			approvers: parseApprovers(await Bun.file(join(root, "APPROVERS.md")).text()),
+			factoryBudget: await loadFactoryBudget(lanesDir),
+			factoryWindow: await loadFactoryWindow(lanesDir),
+			lanes,
+			laws: await markdownFiles(root, "laws", name => /^L-\d{4}-/.test(name)),
+			amendments: await markdownFiles(root, "amendments", name => /^\d{4}-/.test(name)),
+			decisions: await markdownFiles(root, "docs/decisions", name => /^\d{4}-/.test(name)),
+		};
+	} catch (error) {
+		throw new CheckoutError(`cannot read the checkout at ${root}: ${error instanceof Error ? error.message : String(error)}`);
 	}
-	return {
-		approvers: parseApprovers(await Bun.file(join(root, "APPROVERS.md")).text()),
-		factoryBudget: await loadFactoryBudget(lanesDir),
-		factoryWindow: await loadFactoryWindow(lanesDir),
-		lanes,
-		laws: await markdownFiles(root, "laws", name => /^L-\d{4}-/.test(name)),
-		amendments: await markdownFiles(root, "amendments", name => /^\d{4}-/.test(name)),
-		decisions: await markdownFiles(root, "docs/decisions", name => /^\d{4}-/.test(name)),
-	};
 }
 
 async function markdownFiles(root: string, dir: string, include: (name: string) => boolean): Promise<MarkdownFile[]> {

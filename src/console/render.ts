@@ -360,7 +360,7 @@ function statusLine(frame: Frame): Html {
 
 function laneCard(frame: Frame, line: LaneLine, stations: readonly StationColumn[]): Html {
 	const laneLink = html`<a class="lane-id" href="${href(`/lane/${line.id}`, frame.at)}">${line.id}</a>`;
-	const money = html`<meter class="gauge mini" min="0" max="${line.budget.total.nanoUsd}" value="${line.budget.spent.nanoUsd}"></meter><span class="num">${usd(line.budget.spent.nanoUsd)} / ${usd(line.budget.total.nanoUsd)}</span>`;
+	const money = html`<meter class="gauge mini" min="0" max="${line.budget.total.nanoUsd}" value="${line.budget.spent.nanoUsd}" title="recorded spend"></meter><span class="num" title="recorded spend: what the model proxy recorded">${usd(line.budget.spent.nanoUsd)} / ${usd(line.budget.total.nanoUsd)} recorded</span>`;
 	if (line.quiet) {
 		return html`<article class="lane-folded">${lampWith(line.lamp.color)} ${laneLink} <span>${shown(line.title)}</span> <span>quiet</span><span class="push">${money}</span></article>`;
 	}
@@ -445,16 +445,16 @@ function chainBanner(projection: LedgerProjection): Html {
 
 function supervisionCard(supervision: Supervision): Html {
 	return html`<div class="stack">
-		<div>${supervision.inForce ? html`<strong>In force:</strong> every merge needs an approver.` : html`<strong>Lifted:</strong> none of the five laws is advisory.`}</div>
+		<div>${supervision.inForce ? html`<strong>In force:</strong> every merge needs an approver.` : html`<strong>Lifted (L-0037 §2):</strong> merges still need an approver under L-0039.`}</div>
 		<div class="chips">${supervision.laws.map(law => html`<span class="chip">${law.id} ${law.enforcement === NOT_RECORDED ? nr() : law.enforcement.map(value => html`<span class="badge panel-badge badge-${value}">${value}</span>`)}</span>`)}</div>
 	</div>`;
 }
 
 function gauges(budget: BudgetGauge): Html {
-	return html`<div class="gauge-line"><span>money</span><span class="num">${usd(budget.spent.nanoUsd)} of ${usd(budget.total.nanoUsd)}</span></div>
+	return html`<div class="gauge-line"><span>recorded spend</span><span class="num">${usd(budget.spent.nanoUsd)} of ${usd(budget.total.nanoUsd)}</span></div>
 		<meter class="gauge" min="0" max="${budget.total.nanoUsd}" value="${budget.spent.nanoUsd}"></meter>
 		<div class="gauge-line dim"><span></span><span class="num">${usd(budget.remaining.nanoUsd)} left</span></div>
-		<div class="gauge-line"><span>tokens</span><span class="num">${count(budget.spent.tokens)} of ${count(budget.total.tokens)}</span></div>
+		<div class="gauge-line"><span>recorded tokens</span><span class="num">${count(budget.spent.tokens)} of ${count(budget.total.tokens)}</span></div>
 		<meter class="gauge" min="0" max="${budget.total.tokens}" value="${budget.spent.tokens}"></meter>
 		<div class="gauge-line dim"><span></span><span class="num">${count(budget.remaining.tokens)} left</span></div>`;
 }

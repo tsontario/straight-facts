@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { loadApprovers } from "../control-plane/roster";
 import { EventLogError, type EventLog } from "../event-log/event-log";
 import { HaltError, raiseHaltAsApprover } from "../halt/halt";
-import { loadCheckout } from "../read-model/checkout";
+import { CheckoutError, loadCheckout, type Checkout } from "../read-model/checkout";
 import { readInput } from "../read-model/input";
 import { ReplayError } from "../read-model/log";
 import { desk, floor, halt, lane, ledger, ProjectionError, rules, task, type ReadModelInput } from "../read-model/projections";
@@ -124,6 +124,7 @@ export function startConsole(options: ConsoleOptions): RunningConsole {
 		} catch (error) {
 			if (error instanceof EventLogError || error instanceof ProjectionError) return respond(404, { error: error.message });
 			if (error instanceof ReplayError) return respond(400, { error: error.message });
+			if (error instanceof CheckoutError) return respond(500, { error: error.message });
 			throw error;
 		}
 	}
@@ -132,9 +133,17 @@ export function startConsole(options: ConsoleOptions): RunningConsole {
 		const path = url.pathname;
 		const respond = (body: Html, status = 200): Response => new Response(body.toString(), { status, headers: { ...SECURITY_HEADERS, "content-type": "text/html; charset=utf-8" } });
 		if (path === "/stop") return stop(at, result, respond);
-		const read = await readOrMissing(at);
+		let read: ReadModelInput | undefined;
+		let checkout: Checkout;
+		try {
+			read = await readOrMissing(at);
+			checkout = read?.checkout ?? (await loadCheckout(options.checkoutRoot));
+		} catch (error) {
+			if (!(error instanceof CheckoutError)) throw error;
+			return respond(errorPage({ floor: undefined, at, unread: "checkout not read" }, "The checkout can't be read", `${error.message}. The Stop page still raises a halt.`), 500);
+		}
 		const frame: Frame = { floor: read ? floor(read) : undefined, at };
-		if (path === "/rules") return respond(rulesPage(frame, rules(await loadCheckout(options.checkoutRoot))));
+		if (path === "/rules") return respond(rulesPage(frame, rules(checkout)));
 		const room = roomOf(path);
 		if (room === undefined) return respond(errorPage(frame, "Nothing here", "No room has this address."), 404);
 		if (!read) return respond(missingLogPage(frame, room));
