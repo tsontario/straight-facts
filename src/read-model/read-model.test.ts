@@ -247,6 +247,7 @@ describe("the read model, rebuilt from a recorded log", () => {
 				base: "c0ffee",
 				model: "model-x",
 				deadlineMinutes: 10,
+				deadline: NOT_RECORDED,
 				instructions: "\n  Write the alpha docs.  \nThen link them.",
 				acceptance: [
 					{ number: 1, text: "docs exist", shown: NOT_RECORDED },
@@ -559,7 +560,7 @@ describe("what the log lacks is not recorded, never a default", () => {
 			{ actor: "control-plane", lane: "lane-a", task: "t-1", type: "sandbox.stopped", payload: {} },
 		]);
 		const projection = task(read, "t-1");
-		expect(projection.recorded).toMatchObject({ deadlineMinutes: NOT_RECORDED, kind: NOT_RECORDED });
+		expect(projection.recorded).toMatchObject({ deadlineMinutes: NOT_RECORDED, deadline: "2026-12-01T10:10:00.000Z", kind: NOT_RECORDED });
 		expect(projection.sessions[0]?.stop).toEqual({ seq: 3, ts: eventTime(3), reason: NOT_RECORDED, exitCode: NOT_RECORDED });
 		expect(projection.sessions[0]?.model).toBe(NOT_RECORDED);
 		expect(floor(read).lanes[0]?.tasks[0]?.kind).toBe(NOT_RECORDED);

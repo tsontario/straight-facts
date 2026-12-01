@@ -152,6 +152,21 @@ h3 {
 	letter-spacing: 0.03em;
 }
 
+.pill-fault {
+	border-color: color-mix(in srgb, var(--lamp-amber) 60%, transparent);
+	color: var(--lamp-amber);
+	font-weight: 600;
+}
+
+.reason-line {
+	color: var(--ink);
+}
+
+.reason-line a {
+	margin-left: auto;
+	color: var(--ink-dim);
+}
+
 .chain-ok {
 	color: var(--lamp-green);
 }
@@ -324,6 +339,7 @@ main {
 	font-variant: small-caps;
 	letter-spacing: 0.06em;
 	font-size: 13px;
+	white-space: nowrap;
 }
 
 .word-white {
@@ -673,10 +689,35 @@ meter.gauge.mini::-webkit-meter-bar {
 	align-items: center;
 	justify-content: space-between;
 	gap: 8px;
+	flex-wrap: nowrap;
 }
 
 .tag-id {
 	font: 600 11px var(--mono);
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	min-width: 0;
+}
+
+.tag-head .lamped {
+	flex: none;
+}
+
+.station-group {
+	margin-top: 16px;
+}
+
+.station-group .station-name {
+	margin: 0 0 8px;
+	font-size: 13px;
+	font-weight: 500;
+}
+
+.tag-grid {
+	display: grid;
+	grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+	gap: 8px;
 }
 
 .tag-title {

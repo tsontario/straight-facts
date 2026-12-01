@@ -63,7 +63,7 @@ export function taskText(projection: TaskProjection): string {
 			? `recorded: ${NOT_RECORDED}`
 			: lines(
 					`recorded by ${recorded.by} at event ${recorded.seq} (${recorded.ts}): ${recorded.title}`,
-					`repo: ${recorded.repo}; kind: ${recorded.kind}; base: ${recorded.base}; model: ${recorded.model}; deadline minutes: ${recorded.deadlineMinutes}`,
+					`repo: ${recorded.repo}; kind: ${recorded.kind}; base: ${recorded.base}; model: ${recorded.model}; deadline minutes: ${recorded.deadlineMinutes}; deadline: ${recorded.deadline}`,
 					"acceptance criteria:",
 					...recorded.acceptance.map(criterion => `  ${criterion.number}. ${criterion.text} (shown: ${criterion.shown})`),
 				),

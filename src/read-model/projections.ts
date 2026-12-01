@@ -174,6 +174,7 @@ export function task(input: ReadModelInput, id: string): TaskProjection {
 					base: text(payload.base),
 					model: text(payload.model),
 					deadlineMinutes: typeof payload.deadline_minutes === "number" ? payload.deadline_minutes : NOT_RECORDED,
+					deadline: text(payload.deadline),
 					instructions: text(payload.instructions),
 					acceptance: (Array.isArray(payload.acceptance) ? payload.acceptance : [])
 						.filter(criterion => typeof criterion === "string")

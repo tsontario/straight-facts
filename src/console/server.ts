@@ -1,9 +1,9 @@
 import { timingSafeEqual } from "node:crypto";
 import { join } from "node:path";
 import { loadApprovers } from "../control-plane/roster";
-import { EventLogError, type EventLog } from "../event-log/event-log";
+import { EventLogError, NoEventLogError, type EventLog, type LoggedEvent } from "../event-log/event-log";
 import { HaltError, raiseHaltAsApprover } from "../halt/halt";
-import { CheckoutError, loadCheckout, type Checkout } from "../read-model/checkout";
+import { CheckoutError, loadCheckout } from "../read-model/checkout";
 import { readInput } from "../read-model/input";
 import { ReplayError } from "../read-model/log";
 import { desk, floor, halt, lane, ledger, ProjectionError, rules, task, type ReadModelInput } from "../read-model/projections";
@@ -31,12 +31,13 @@ const HOST = "127.0.0.1";
 /** The ledger page shows the newest this many events unless asked for another number. */
 const LEDGER_PAGE = 100;
 /** Larger than the Stop form ever sends. */
-const MAX_BODY = 16_384;
+export const MAX_BODY = 16_384;
 
-const SECURITY_HEADERS: Readonly<Record<string, string>> = {
+export const SECURITY_HEADERS: Readonly<Record<string, string>> = {
 	"content-security-policy": "default-src 'none'; style-src 'self'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
 	"x-content-type-options": "nosniff",
-	"referrer-policy": "no-referrer",
+	// Not no-referrer: with it, a browser sends the Stop form with `Origin: null`, and the halt is refused.
+	"referrer-policy": "same-origin",
 	"cache-control": "no-store",
 	"x-frame-options": "DENY",
 };
@@ -70,6 +71,13 @@ class Refusal extends Error {
 	}
 }
 
+/**
+ * What the server could read: the read model's input; no log at all, which means nothing
+ * has been recorded; or a fault, a log or checkout that exists and can't be read, which is
+ * never shown as "nothing recorded" (L-0003).
+ */
+type State = { readonly kind: "read"; readonly read: ReadModelInput } | { readonly kind: "missing" } | { readonly kind: "fault"; readonly message: string };
+
 export function startConsole(options: ConsoleOptions): RunningConsole {
 	const token = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("hex");
 	const stylesheet = Bun.file(join(import.meta.dir, "console.css"));
@@ -99,8 +107,9 @@ export function startConsole(options: ConsoleOptions): RunningConsole {
 		const at = eventParam(url, "at");
 		if (url.pathname === "/console.css") return new Response(stylesheet, { headers: { ...SECURITY_HEADERS, "content-type": "text/css; charset=utf-8" } });
 		if (url.pathname === "/favicon.svg") {
-			const read = await readOrMissing(at);
-			return new Response(faviconSvg(read ? floor(read).lamp.color : undefined), { headers: { ...SECURITY_HEADERS, "content-type": "image/svg+xml" } });
+			const state = await readState(at);
+			const color = state.kind === "read" ? floor(state.read).lamp.color : state.kind === "fault" ? "amber" : undefined;
+			return new Response(faviconSvg(color), { headers: { ...SECURITY_HEADERS, "content-type": "image/svg+xml" } });
 		}
 		const api = /^\/api\/(.+)\.json$/.exec(url.pathname)?.[1];
 		if (api !== undefined) return json(api, url, at);
@@ -111,90 +120,110 @@ export function startConsole(options: ConsoleOptions): RunningConsole {
 	async function json(room: string, url: URL, at: number | undefined): Promise<Response> {
 		const respond = (status: number, body: unknown): Response => new Response(`${JSON.stringify(body, null, 2)}\n`, { status, headers: { ...SECURITY_HEADERS, "content-type": "application/json" } });
 		try {
+			const parts = room.split("/");
+			const [kind, id] = parts;
 			if (room === "rules") return respond(200, rules(await loadCheckout(options.checkoutRoot)));
+			const single = parts.length === 1;
+			const named = parts.length === 2 && id !== undefined && id !== "";
+			if (!((single && ["floor", "desk", "halt", "ledger"].includes(kind ?? "")) || (named && (kind === "lane" || kind === "task")))) return respond(404, { error: "no such room" });
 			const read = await readInput({ ...options, at });
-			const [kind, id] = room.split("/", 2);
-			if (kind === "floor" && id === undefined) return respond(200, floor(read));
-			if (kind === "desk" && id === undefined) return respond(200, desk(read));
-			if (kind === "halt" && id === undefined) return respond(200, halt(read));
-			if (kind === "ledger" && id === undefined) return respond(200, ledger(read.log, ledgerFilter(url, undefined)));
-			if (kind === "lane" && id !== undefined) return respond(200, lane(read, decodeURIComponent(id)));
-			if (kind === "task" && id !== undefined) return respond(200, task(read, decodeURIComponent(id)));
-			return respond(404, { error: "no such room" });
+			if (kind === "floor") return respond(200, floor(read));
+			if (kind === "desk") return respond(200, desk(read));
+			if (kind === "halt") return respond(200, halt(read));
+			if (kind === "ledger") return respond(200, ledger(read.log, ledgerFilter(url, undefined)));
+			if (kind === "lane") return respond(200, lane(read, decodeURIComponent(id ?? "")));
+			return respond(200, task(read, decodeURIComponent(id ?? "")));
 		} catch (error) {
-			if (error instanceof EventLogError || error instanceof ProjectionError) return respond(404, { error: error.message });
+			if (error instanceof NoEventLogError || error instanceof ProjectionError) return respond(404, { error: error.message });
 			if (error instanceof ReplayError) return respond(400, { error: error.message });
-			if (error instanceof CheckoutError) return respond(500, { error: error.message });
+			if (error instanceof EventLogError || error instanceof CheckoutError) return respond(500, { error: error.message });
 			throw error;
 		}
 	}
 
-	async function page(url: URL, at: number | undefined, result?: HaltResult): Promise<Response> {
+	async function page(url: URL, at: number | undefined): Promise<Response> {
 		const path = url.pathname;
-		const respond = (body: Html, status = 200): Response => new Response(body.toString(), { status, headers: { ...SECURITY_HEADERS, "content-type": "text/html; charset=utf-8" } });
-		if (path === "/stop") return stop(at, result, respond);
-		let read: ReadModelInput | undefined;
-		let checkout: Checkout;
-		try {
-			read = await readOrMissing(at);
-			checkout = read?.checkout ?? (await loadCheckout(options.checkoutRoot));
-		} catch (error) {
-			if (!(error instanceof CheckoutError)) throw error;
-			return respond(errorPage({ floor: undefined, at, unread: "checkout not read" }, "The checkout can't be read", `${error.message}. The Stop page still raises a halt.`), 500);
+		if (path === "/stop") return stop(url, at);
+		if (path === "/rules") {
+			const state = await readState(at);
+			try {
+				return html(rulesPage(frameOf(state, at), rules(await loadCheckout(options.checkoutRoot))));
+			} catch (error) {
+				if (!(error instanceof CheckoutError)) throw error;
+				return html(faultPage(at, error.message), 500);
+			}
 		}
-		const frame: Frame = { floor: read ? floor(read) : undefined, at };
-		if (path === "/rules") return respond(rulesPage(frame, rules(checkout)));
 		const room = roomOf(path);
-		if (room === undefined) return respond(errorPage(frame, "Nothing here", "No room has this address."), 404);
-		if (!read) return respond(missingLogPage(frame, room));
+		const state = await readState(at);
+		if (state.kind === "fault") return html(faultPage(at, state.message), 500);
+		const frame = frameOf(state, at);
+		if (room === undefined) return html(errorPage(frame, "Nothing here", "No room has this address."), 404);
+		if (state.kind === "missing") return html(missingLogPage(frame, room));
+		const { read } = state;
 		try {
-			if (path === "/") return respond(floorPage(frame, frame.floor ?? floor(read)));
-			if (path === "/desk") return respond(deskPage(frame, desk(read)));
-			if (path === "/ledger") return respond(ledgerPage(frame, ledger(read.log, ledgerFilter(url, LEDGER_PAGE))));
+			if (path === "/") return html(floorPage(frame, frame.floor ?? floor(read)));
+			if (path === "/desk") return html(deskPage(frame, desk(read)));
+			if (path === "/ledger") return html(ledgerPage(frame, ledger(read.log, ledgerFilter(url, LEDGER_PAGE))));
 			const id = decodeURIComponent(path.split("/")[2] ?? "");
-			if (room === "lane") return respond(lanePage(frame, lane(read, id)));
-			return respond(taskPage(frame, task(read, id)));
+			if (room === "lane") return html(lanePage(frame, lane(read, id)));
+			return html(taskPage(frame, task(read, id)));
 		} catch (error) {
-			if (error instanceof ProjectionError) return respond(errorPage(frame, "Not found", error.message), 404);
+			if (error instanceof ProjectionError) return html(errorPage(frame, "Not found", error.message), 404);
 			throw error;
 		}
 	}
 
-	/** The read model's input, or undefined when there is no log yet; an event the log doesn't hold is refused. */
-	async function readOrMissing(at: number | undefined): Promise<ReadModelInput | undefined> {
+	async function readState(at: number | undefined): Promise<State> {
 		try {
-			return await readInput({ ...options, at });
+			return { kind: "read", read: await readInput({ ...options, at }) };
 		} catch (error) {
-			if (error instanceof EventLogError) return undefined;
+			if (error instanceof NoEventLogError) return { kind: "missing" };
 			if (error instanceof ReplayError) throw new Refusal(400, error.message);
+			if (error instanceof EventLogError || error instanceof CheckoutError) return { kind: "fault", message: error.message };
 			throw error;
 		}
+	}
+
+	function frameOf(state: State, at: number | undefined): Frame {
+		if (state.kind === "read") return { floor: floor(state.read), at };
+		return state.kind === "fault" ? { floor: undefined, at, fault: state.message } : { floor: undefined, at };
+	}
+
+	function faultPage(at: number | undefined, message: string): Html {
+		return errorPage({ floor: undefined, at, fault: message }, "The factory's state can't be read", `${message}. Nothing on this console shows the factory until it can be read. The Stop page still raises a halt.`);
 	}
 
 	/**
 	 * The Stop page. A halt works without the rest of the factory (L-0005): when the log or
 	 * the checkout can't be read, the page still offers the halt, with a scope typed in, and
-	 * says why it can't show what is in force.
+	 * says why it can't show what is in force. `?raised=<event>` shows the halt a POST just
+	 * recorded, which the POST redirects to.
 	 */
-	async function stop(at: number | undefined, result: HaltResult | undefined, respond: (body: Html, status?: number) => Response): Promise<Response> {
-		const status = result?.ok === false ? 400 : 200;
-		let read: ReadModelInput | undefined;
-		try {
-			read = await readOrMissing(at);
-			if (!read) {
+	async function stop(url: URL, at: number | undefined, result?: HaltResult): Promise<Response> {
+		const status = result === undefined ? 200 : result.kind === "refused" ? 400 : 500;
+		const state = await readState(at);
+		if (state.kind === "fault") return html(stopPage(frameOf(state, at), { unread: state.message }, token, result), status);
+		let read: ReadModelInput;
+		if (state.kind === "missing") {
+			try {
 				// Nothing is recorded yet: the factory and every chartered lane are offered.
 				read = { log: { events: [], at: 0, head: 0, chain: { ok: true, count: 0 } }, checkout: await loadCheckout(options.checkoutRoot), asOf: options.now() };
-				return respond(stopPage({ floor: undefined, at }, halt(read), token, result), status);
+			} catch (error) {
+				if (!(error instanceof CheckoutError)) throw error;
+				return html(stopPage({ floor: undefined, at, fault: error.message }, { unread: error.message }, token, result), status);
 			}
-		} catch (error) {
-			if (error instanceof Refusal) throw error;
-			const unread = error instanceof Error ? error.message : String(error);
-			return respond(stopPage({ floor: undefined, at, unread: "factory state not read" }, { unread }, token, result), status);
+			return html(stopPage({ floor: undefined, at }, halt(read), token, result), status);
 		}
-		return respond(stopPage({ floor: floor(read), at }, halt(read), token, result), status);
+		read = state.read;
+		const raised = eventParam(url, "raised");
+		const event = raised === undefined ? undefined : read.log.events.find(candidate => candidate.seq === raised && candidate.type === "halt.raised");
+		return html(stopPage(frameOf(state, at), halt(read), token, result ?? (event === undefined ? undefined : { kind: "raised", event })), status);
 	}
 
-	/** A halt from the Stop page: its own origin, its token, then the halt's own checks. */
+	/**
+	 * A halt from the Stop page: its own origin, its token, then the halt's own checks. A
+	 * raised halt is answered with a redirect to the Stop page, so reloading it sends nothing.
+	 */
 	async function raise(request: Request): Promise<Response> {
 		if (request.headers.get("origin") !== origin) throw new Refusal(403, "a halt is accepted only from this console's own Stop page");
 		if (!(request.headers.get("content-type") ?? "").startsWith("application/x-www-form-urlencoded")) throw new Refusal(415, "a halt is sent as the Stop page's form");
@@ -203,21 +232,29 @@ export function startConsole(options: ConsoleOptions): RunningConsole {
 		const scope = (form.get("scope") ?? "").trim();
 		const by = (form.get("by") ?? "").trim();
 		const reason = form.get("reason") ?? "";
-		let result: HaltResult;
 		// Only the roster, as the halt command reads it: a charter or budget file that fails to
 		// load must not keep a halt from being raised (L-0005).
 		const approvers = await loadApprovers(join(options.checkoutRoot, "APPROVERS.md"));
 		const log = options.openLog();
+		const before = log.head();
+		let failure: string | undefined;
 		try {
-			const { killed } = await raiseHaltAsApprover({ log, approvers, haltDir: options.haltDir }, scope, by, reason);
-			result = { ok: true, scope: scope.startsWith("repo:") ? scope.toLowerCase() : scope, killed: killed.length };
+			await raiseHaltAsApprover({ log, approvers, haltDir: options.haltDir }, scope, by, reason);
 		} catch (error) {
 			if (!(error instanceof HaltError)) throw error;
-			result = { ok: false, message: error.message };
+			failure = error.message;
+		}
+		// The halt this request recorded, if it got that far: raiseHalt records before it kills.
+		let recorded: LoggedEvent | undefined;
+		try {
+			recorded = [...log.read(before + 1)].find(event => event.type === "halt.raised" && event.actor === by);
 		} finally {
 			log.close();
 		}
-		return page(new URL(`${origin}/stop`), undefined, result);
+		const stopUrl = new URL(`${origin}/stop`);
+		if (recorded === undefined) return stop(stopUrl, undefined, { kind: "refused", message: failure ?? "nothing was recorded" });
+		if (failure !== undefined) return stop(stopUrl, undefined, { kind: "partial", event: recorded, message: failure });
+		return new Response(null, { status: 303, headers: { ...SECURITY_HEADERS, location: `/stop?raised=${recorded.seq}` } });
 	}
 
 	return {
@@ -226,6 +263,10 @@ export function startConsole(options: ConsoleOptions): RunningConsole {
 		token,
 		stop: () => server.stop(true),
 	};
+}
+
+function html(body: Html, status = 200): Response {
+	return new Response(body.toString(), { status, headers: { ...SECURITY_HEADERS, "content-type": "text/html; charset=utf-8" } });
 }
 
 /** Compares in constant time, so the answer's timing says nothing of the token. */
@@ -239,7 +280,6 @@ function roomOf(path: string): Room | undefined {
 	if (path === "/") return "floor";
 	if (path === "/desk") return "desk";
 	if (path === "/ledger") return "ledger";
-	if (path === "/stop") return "stop";
 	if (/^\/lane\/[^/]+$/.test(path)) return "lane";
 	if (/^\/task\/[^/]+$/.test(path)) return "task";
 	return undefined;

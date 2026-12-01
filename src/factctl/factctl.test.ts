@@ -208,8 +208,9 @@ describe("factctl halt", () => {
 	test("refuses what the halt refuses, and records nothing", async () => {
 		const cases: [string[], string][] = [
 			[["halt", "lane:Not_A_Lane", "--by", APPROVER], 'factctl: not a halt scope: "lane:Not_A_Lane" (use factory, lane:<id> or repo:<owner>/<name>)'],
-			[["halt", "factory", "--by", "@nobody"], "factctl: @nobody is not an approver"],
-			[["halt", "factory", "--by", "control-plane"], "factctl: control-plane is reserved for the control plane: raise a halt as yourself"],
+			// A repository no container carries: were the check to fail, the halt would stop nothing outside the test.
+			[["halt", `repo:sf-factctl-test/refused-${process.pid}`, "--by", "@nobody"], "factctl: @nobody is not an approver"],
+			[["halt", `repo:sf-factctl-test/refused-${process.pid}`, "--by", "control-plane"], "factctl: control-plane is reserved for the control plane: raise a halt as yourself"],
 		];
 		for (const [args, message] of cases) {
 			expect(await run(...args)).toEqual({ code: 1, out: "", err: message });
@@ -226,7 +227,9 @@ describe("factctl halt", () => {
 	});
 
 	test("takes the halt command's arguments and no others", async () => {
-		for (const args of [["halt", "factory"], ["halt", "factory", "--by", APPROVER, "--at", "3"], ["halt", "factory", "--by", APPROVER, "--json"], ["halt", "status", "--by", APPROVER], ["halt"]]) {
+		// A repository no container carries, so were a refusal to fail the halt would stop nothing outside the test.
+		const scope = `repo:sf-factctl-test/usage-${process.pid}`;
+		for (const args of [["halt", scope], ["halt", scope, "--by", APPROVER, "--at", "3"], ["halt", scope, "--by", APPROVER, "--json"], ["halt", "status", "--by", APPROVER], ["halt"]]) {
 			const result = await run(...args);
 			expect([args, result.code, result.err.endsWith(USAGE)]).toEqual([args, 2, true]);
 		}

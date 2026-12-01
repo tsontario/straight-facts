@@ -1,4 +1,4 @@
-import { APPROVALS_REPO } from "../approvals/issues";
+import { isRecord } from "../util/guards";
 import type { JsonValue } from "../event-log/canonical-json";
 import type { LoggedEvent } from "../event-log/event-log";
 import type { Amount } from "../model-proxy/policy";
@@ -39,14 +39,21 @@ export type Room = "floor" | "lane" | "task" | "desk" | "ledger" | "rules" | "st
 
 /** What every page's header and footer draw: the factory's state from the Floor, and the replay position asked for. */
 export interface Frame {
-	/** Undefined when there is no event log yet. */
+	/** Undefined when there is no event log yet, or the state can't be read. */
 	readonly floor: FloorProjection | undefined;
 	readonly at: number | undefined;
-	/** What the header says when `floor` is undefined; "no event log" unless given. */
-	readonly unread?: string;
+	/** Why the factory's state can't be read, when it can't: never shown as "no event log". */
+	readonly fault?: string;
 }
 
-export type HaltResult = { readonly ok: true; readonly scope: string; readonly killed: number } | { readonly ok: false; readonly message: string };
+/**
+ * What the Stop page reports of a halt: one a POST recorded, shown from its event after the
+ * redirect; one recorded whose kill or halt file then failed; or one the halt refused.
+ */
+export type HaltResult =
+	| { readonly kind: "raised"; readonly event: LoggedEvent }
+	| { readonly kind: "partial"; readonly event: LoggedEvent; readonly message: string }
+	| { readonly kind: "refused"; readonly message: string };
 
 const FACTCTL = "bun src/factctl/factctl.ts";
 /** Live rooms reload themselves; the brief's refresh, without script. */
@@ -60,8 +67,8 @@ const TABS: readonly [Room, string][] = [
 	["rules", "/rules"],
 	["stop", "/stop"],
 ];
-/** The only outside addresses a page names: pull requests and approval issues on GitHub, as plain links the approver may follow. */
-const PULL_REQUEST = /^https:\/\/github\.com\/[A-Za-z0-9-]+\/[A-Za-z0-9._-]+\/pull\/\d+$/;
+/** A pull request's number, from the URL the control plane recorded; the page shows the number, not the address. */
+const PULL_REQUEST_NUMBER = /\/pull\/(\d+)$/;
 
 export function floorPage(frame: Frame, floor: FloorProjection): Html {
 	const body = html`
@@ -73,7 +80,8 @@ export function floorPage(frame: Frame, floor: FloorProjection): Html {
 		</section>
 		${floor.halts.map(halt => html`<div class="banner banner-bad">${lampMark("red")} Halt in force on <span class="mono">${halt.scope}</span>${haltBy(halt)}</div>`)}
 		${floor.waitingOnYou > 0 ? html`<a class="banner" href="${href("/desk", frame.at)}">${lampWith("blue")} ${floor.waitingOnYou} ${floor.waitingOnYou === 1 ? "decision waits" : "decisions wait"} on you at the Desk</a>` : undefined}
-		${floor.lamp.reasons.length > 0 ? html`<details class="card"><summary class="dim">Why the factory's lamp is ${LAMP_WORDS[floor.lamp.color]}</summary>${reasons(floor.lamp)}</details>` : undefined}
+		${firstReason(floor.lamp)}
+		${floor.lamp.reasons.length > 1 ? html`<details class="card"><summary class="dim">Every reason the factory's lamp is ${LAMP_WORDS[floor.lamp.color]} (${floor.lamp.reasons.length})</summary>${reasons(floor.lamp)}</details>` : undefined}
 		<h2 class="section-title">Lanes</h2>
 		<section class="lanes">${floor.lanes.map(line => laneCard(frame, line, floor.stations))}</section>
 		<p class="dim">Interruptions recorded: <span class="num">${floor.interruptions.total}</span> · time: ${nr()}</p>`;
@@ -108,7 +116,7 @@ export function lanePage(frame: Frame, projection: LaneProjection): Html {
 				<article class="card"><h2>Tasks</h2>${line.tasks.length === 0 ? html`<p class="dim">None recorded.</p>` : html`<div class="tags">${line.tasks.map(tag => taskTag(frame, tag, true))}</div>`}</article>
 			</div>
 		</section>`;
-	return layout(frame, "lane", line.id, body, command(["lane", line.id], frame.at), true);
+	return layout(frame, "lane", line.id, body, command(["lane", line.id], frame.at), false);
 }
 
 export function taskPage(frame: Frame, projection: TaskProjection): Html {
@@ -120,13 +128,13 @@ export function taskPage(frame: Frame, projection: TaskProjection): Html {
 				<h2>${recorded.title === "" ? projection.id : recorded.title}</h2>
 				<dl class="fields">
 					<dt>task</dt><dd>${projection.id}</dd>
-					<dt>lane</dt><dd>${projection.lane === NOT_RECORDED ? nr() : html`<a href="${href(`/lane/${projection.lane}`, frame.at)}">${projection.lane}</a>`}</dd>
+					<dt>lane</dt><dd>${projection.lane === NOT_RECORDED ? nr() : html`<a href="${href(roomPath("lane", projection.lane), frame.at)}">${projection.lane}</a>`}</dd>
 					<dt>kind</dt><dd>${shown(recorded.kind)}</dd>
 					<dt>repository</dt><dd>${shown(recorded.repo)}</dd>
 					<dt>base</dt><dd>${shown(recorded.base, base => base.slice(0, 12))}</dd>
 					<dt>model</dt><dd>${shown(recorded.model)}</dd>
 					<dt>budget</dt><dd>${projection.budget === NOT_RECORDED ? nr() : html`${usd(projection.budget.total.nanoUsd)} · ${count(projection.budget.total.tokens)} tokens`}</dd>
-					<dt>deadline</dt><dd>${shown(recorded.deadlineMinutes, minutes => `${minutes} minutes`)}</dd>
+					<dt>deadline</dt><dd>${recorded.deadlineMinutes !== NOT_RECORDED ? `${recorded.deadlineMinutes} minutes` : recorded.deadline !== NOT_RECORDED ? `by ${/^\d{4}-\d\d-\d\dT\d\d:\d\d/.test(recorded.deadline) ? time(recorded.deadline) : recorded.deadline}, as recorded` : nr()}</dd>
 					<dt>recorded</dt><dd>by ${recorded.by}, ${time(recorded.ts)}, ${eventLink(recorded.seq, projection.id)}</dd>
 				</dl>
 				<h3>Acceptance criteria</h3>
@@ -154,7 +162,7 @@ export function taskPage(frame: Frame, projection: TaskProjection): Html {
 							)
 				}</article>
 				<article class="card"><h2>Pull request and end</h2>
-					<div class="gauge-line"><span>pull request</span><span>${projection.pullRequest === NOT_RECORDED ? nr() : pullRequestLink(projection.pullRequest)}</span></div>
+					<div class="gauge-line"><span>pull request</span><span>${projection.pullRequest === NOT_RECORDED ? nr() : pullRequestText(projection.pullRequest)}</span></div>
 					<div class="gauge-line"><span>run ended</span><span>${shown(projection.endReason)}</span></div>
 				</article>
 			</div>
@@ -169,7 +177,7 @@ export function taskPage(frame: Frame, projection: TaskProjection): Html {
 		}
 		<h2 class="section-title">Its events</h2>
 		<div class="chips">${projection.events.map(event => html`<a class="chip" href="${href("/ledger", event.seq, { task: projection.id })}"><span class="num">${event.seq}</span> <span class="${family(event.type)}">${event.type}</span></a>`)}</div>`;
-	return layout(frame, "task", projection.id, body, command(["task", projection.id], frame.at), true);
+	return layout(frame, "task", projection.id, body, command(["task", projection.id], frame.at), false);
 }
 
 export function deskPage(frame: Frame, projection: DeskProjection): Html {
@@ -183,7 +191,7 @@ export function deskPage(frame: Frame, projection: DeskProjection): Html {
 			projection.waitingQuietly.length === 0
 				? html`<p class="dim">Nothing.</p>`
 				: html`<ul class="quiet-list">${projection.waitingQuietly.map(
-						item => html`<li><span class="mono">${item.request}</span> for <a href="${href(`/task/${item.task}`, frame.at)}">${item.task}</a>: granted by ${item.approver} until ${item.until}, not yet carried out · ${issueLink(item.issue)}</li>`,
+						item => html`<li><span class="mono">${item.request}</span> for <a href="${href(roomPath("task", item.task), frame.at)}">${item.task}</a>: granted by ${item.approver} until ${item.until}, not yet carried out · ${issueText(item.issue)}</li>`,
 					)}</ul>`
 		}
 		<h2 class="section-title">Interruptions</h2>
@@ -221,7 +229,7 @@ export function ledgerPage(frame: Frame, projection: LedgerProjection): Html {
 			<span>${frame.at === undefined ? undefined : html`<a href="${href("/ledger", undefined, { ...query, limit: filter.limit })}">newest events →</a>`}</span>
 		</div>`;
 	const args = ["ledger", ...(filter.type ? ["--type", filter.type] : []), ...(filter.task ? ["--task", filter.task] : []), ...(filter.lane ? ["--lane", filter.lane] : []), ...(filter.limit === undefined ? [] : ["--limit", String(filter.limit)])];
-	return layout(frame, "ledger", "Ledger", body, command(args, frame.at), true);
+	return layout(frame, "ledger", "Ledger", body, command(args, frame.at), false);
 }
 
 export function rulesPage(frame: Frame, projection: RulesProjection): Html {
@@ -253,13 +261,7 @@ export function stopPage(frame: Frame, projection: HaltProjection | { readonly u
 	const known = "inForce" in projection ? projection : undefined;
 	const body = html`
 		<div class="room-title"><h1>Stop</h1><span class="sub">${known === undefined ? "what is in force can't be read" : known.inForce.length === 0 ? "no halt in force" : html`${lampWith("red")} halted: ${known.inForce.map(halt => halt.scope).join(", ")}`}</span></div>
-		${
-			result === undefined
-				? undefined
-				: result.ok
-					? html`<div class="banner banner-ok">${lampWith("red")} Halt raised on <span class="mono">${result.scope}</span>: recorded as halt.raised, written to the halt file, ${result.killed} container(s) stopped.</div>`
-					: html`<div class="banner banner-bad">No halt raised: ${result.message}</div>`
-		}
+		${result === undefined ? undefined : haltBanner(result)}
 		${known === undefined && "unread" in projection ? html`<div class="banner banner-bad">The read model can't read the factory's state (${projection.unread}). The halt doesn't need it: raising one still works.</div>` : undefined}
 		<article class="paper sheet stop">
 			<h2>Raise a halt</h2>
@@ -284,7 +286,7 @@ export function stopPage(frame: Frame, projection: HaltProjection | { readonly u
 					: known.sessions.length === 0
 						? html`<p class="faint">No session is running: none has a start without a recorded stop.</p>`
 						: html`<p class="faint">Sessions with no stop recorded. A factory halt stops all of them; a lane or repository halt, those in its scope.</p><ul>${known.sessions.map(
-								session => html`<li><a href="${href(`/task/${session.task}`, frame.at)}">${session.task}</a> · lane ${shown(session.lane)} · repository ${shown(session.repo)} · started ${time(session.started)}</li>`,
+								session => html`<li><a href="${href(roomPath("task", session.task), frame.at)}">${session.task}</a> · lane ${shown(session.lane)} · repository ${shown(session.repo)} · started ${time(session.started)}</li>`,
 							)}</ul>`
 			}
 			<h3>Afterwards</h3>
@@ -323,14 +325,15 @@ export function faviconSvg(color: LampColor | undefined): string {
 
 function layout(frame: Frame, room: Room, title: string, body: Html, footer: string, refresh: boolean): Html {
 	const floor = frame.floor;
-	const color = floor?.lamp.color;
+	// A state that can't be read is off normal, never idle (L-0003).
+	const color: LampColor | undefined = floor?.lamp.color ?? (frame.fault === undefined ? undefined : "amber");
 	const live = refresh && frame.at === undefined;
 	return html`<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>${color === undefined ? `○ ${frame.unread ?? "no event log"}` : `${SHAPES[color]} ${LAMP_WORDS[color]}`} · ${title} · straight-facts</title>
+<title>${color === undefined ? "○ no event log" : `${SHAPES[color]} ${frame.fault === undefined ? LAMP_WORDS[color] : "state not read"}`} · ${title} · straight-facts</title>
 ${live ? html`<meta http-equiv="refresh" content="${REFRESH_SECONDS}">` : undefined}
 <link rel="icon" type="image/svg+xml" href="${href("/favicon.svg", frame.at)}">
 <link rel="stylesheet" href="/console.css">
@@ -350,7 +353,7 @@ ${live ? html`<meta http-equiv="refresh" content="${REFRESH_SECONDS}">` : undefi
 
 function statusLine(frame: Frame): Html {
 	const floor = frame.floor;
-	if (floor === undefined) return html`<span class="pill">${frame.unread ?? "no event log"}</span>`;
+	if (floor === undefined) return frame.fault === undefined ? html`<span class="pill">no event log</span>` : html`<span class="pill pill-fault">${lampMark("amber")} state not read</span>`;
 	const { log } = floor;
 	return html`
 		${floor.halts.length === 0 ? html`<span class="pill">No halt</span>` : html`<span class="pill pill-halted">${lampMark("red")} HALTED · ${floor.halts.map(halt => halt.scope).join(", ")}</span>`}
@@ -359,7 +362,7 @@ function statusLine(frame: Frame): Html {
 }
 
 function laneCard(frame: Frame, line: LaneLine, stations: readonly StationColumn[]): Html {
-	const laneLink = html`<a class="lane-id" href="${href(`/lane/${line.id}`, frame.at)}">${line.id}</a>`;
+	const laneLink = html`<a class="lane-id" href="${href(roomPath("lane", line.id), frame.at)}">${line.id}</a>`;
 	const money = html`<meter class="gauge mini" min="0" max="${line.budget.total.nanoUsd}" value="${line.budget.spent.nanoUsd}" title="recorded spend"></meter><span class="num" title="recorded spend: what the model proxy recorded">${usd(line.budget.spent.nanoUsd)} / ${usd(line.budget.total.nanoUsd)} recorded</span>`;
 	if (line.quiet) {
 		return html`<article class="lane-folded">${lampWith(line.lamp.color)} ${laneLink} <span>${shown(line.title)}</span> <span>quiet</span><span class="push">${money}</span></article>`;
@@ -368,18 +371,33 @@ function laneCard(frame: Frame, line: LaneLine, stations: readonly StationColumn
 	return html`<article class="card lane">
 		<header class="lane-head">${lampWith(line.lamp.color)} ${laneLink} <span class="lane-title">${shown(line.title)}</span> <span class="chip">priority ${shown(line.priority)}</span> <span class="chip">${shown(line.status)}</span>
 			<span class="push">${money}<span>${line.window === NOT_RECORDED ? html`window ${nr()}` : `${line.window.daysLeft} days left`}</span></span></header>
-		<ol class="rail">${stations.map(column => {
-			const tags = line.tasks.filter(tag => tag.station === column.station);
-			return html`<li class="station${column.recorded === "no" ? " hollow" : column.recorded === "partly" ? " partly" : ""}">
-				<span class="node"></span><span class="station-name">${column.station}</span>
-				${column.recorded === "no" && tags.length === 0 ? nr() : column.recorded === "partly" ? html`<span class="dim">partly recorded</span>` : undefined}
-				${tags.length > 0 ? html`<div class="tags">${tags.map(tag => taskTag(frame, tag, false))}</div>` : undefined}
-			</li>`;
-		})}</ol>
+		${laneStations(frame, line, stations)}
 		${off.length > 0 ? html`<div class="offline"><span>on no station</span><div class="tags">${off.map(tag => taskTag(frame, tag, true))}</div></div>` : undefined}
 		${laneFacts(line)}
 		${reasons(line.lamp)}
 	</article>`;
+}
+
+/** Tags that fit under one station on the rail; more and the stations' tags are laid out under the rail, in a grid. */
+const TAGS_UNDER_A_STATION = 2;
+
+function laneStations(frame: Frame, line: LaneLine, stations: readonly StationColumn[]): Html {
+	const at = (column: StationColumn): readonly TaskTag[] => line.tasks.filter(tag => tag.station === column.station);
+	const crowded = stations.some(column => at(column).length > TAGS_UNDER_A_STATION);
+	const rail = html`<ol class="rail">${stations.map(column => {
+		const tags = at(column);
+		return html`<li class="station${column.recorded === "no" ? " hollow" : column.recorded === "partly" ? " partly" : ""}">
+			<span class="node"></span><span class="station-name">${column.station}</span>
+			${crowded && tags.length > 0 ? html`<span class="chip">${tags.length} ${tags.length === 1 ? "task" : "tasks"}</span>` : undefined}
+			${column.recorded === "no" && tags.length === 0 ? nr() : column.recorded === "partly" ? html`<span class="dim">partly recorded</span>` : undefined}
+			${!crowded && tags.length > 0 ? html`<div class="tags">${tags.map(tag => taskTag(frame, tag, false))}</div>` : undefined}
+		</li>`;
+	})}</ol>`;
+	if (!crowded) return rail;
+	return html`${rail}${stations.map(column => {
+		const tags = at(column);
+		return tags.length === 0 ? undefined : html`<section class="station-group"><h3 class="station-name">${column.station} · ${tags.length}</h3><div class="tag-grid">${tags.map(tag => taskTag(frame, tag, false))}</div></section>`;
+	})}`;
 }
 
 function laneFacts(line: LaneLine): Html {
@@ -393,7 +411,7 @@ function laneFacts(line: LaneLine): Html {
 }
 
 function taskTag(frame: Frame, tag: TaskTag, withStation: boolean): Html {
-	return html`<a class="tag paper" href="${href(`/task/${tag.id}`, frame.at)}">
+	return html`<a class="tag paper" href="${href(roomPath("task", tag.id), frame.at)}">
 		<span class="tag-head"><span class="tag-id">${tag.id}</span>${lampWith(tag.lamp.color)}</span>
 		<span class="tag-title">${tag.title === NOT_RECORDED ? "title not recorded" : tag.title}</span>
 		${withStation ? html`<span class="tag-title">${stationText(tag.station)} · ${stateText(tag.state)}</span>` : undefined}
@@ -404,13 +422,13 @@ function slipCard(frame: Frame, slip: DecisionSlip): Html {
 	if (slip.kind === "approval") {
 		return html`<article class="paper slip">
 			<h3>Approve: ${slip.action}?</h3>
-			<p class="faint">Asked for <a href="${href(`/task/${slip.task}`, frame.at)}">${slip.task}</a> in ${slip.lane}, ${time(slip.ts)}.</p>
+			<p class="faint">Asked for <a href="${href(roomPath("task", slip.task), frame.at)}">${slip.task}</a> in ${slip.lane}, ${time(slip.ts)}.</p>
 			<div class="label">decision</div><div>${shown(slip.decision)}</div>
 			<div class="label">options</div><div>${shown(slip.options)}</div>
 			<div class="label">recommendation</div><div>${shown(slip.recommendation)}</div>
 			<div class="label">evidence</div><div>${shown(slip.evidence)} <span class="faint">(the request's own text is on its issue, not in the log)</span></div>
 			<div class="label">reply on the issue</div>${slip.replies.map(reply => html`<code class="reply">${reply}</code>`)}
-			<div class="slip-foot"><span>${issueLink(slip.issue)}</span><span>expires: ${nr()}</span>${slip.cites.length > 0 ? html`<span>cites ${slip.cites.join(", ")}</span>` : undefined}<span>${eventLink(slip.seq, slip.task)}</span></div>
+			<div class="slip-foot"><span>${issueText(slip.issue)}</span><span>expires: ${nr()}</span>${slip.cites.length > 0 ? html`<span>cites ${slip.cites.join(", ")}</span>` : undefined}<span>${eventLink(slip.seq, slip.task)}</span></div>
 		</article>`;
 	}
 	return html`<article class="paper slip">
@@ -420,7 +438,7 @@ function slipCard(frame: Frame, slip: DecisionSlip): Html {
 		<div class="label">recommendation</div><div>${shown(slip.recommendation)}</div>
 		<div class="label">evidence</div>${slip.evidence === NOT_RECORDED ? nr() : html`<pre class="evidence">${evidenceText(slip.evidence)}</pre>`}
 		<div class="label">reply</div><div>${nr()} <span class="faint">(nothing reads a reply to an interruption yet)</span></div>
-		<div class="slip-foot"><span>${slip.issue === NOT_RECORDED ? html`issue ${nr()}` : issueLink(slip.issue)}</span><span>expires: ${nr()}</span><span>event ${slip.seq}</span></div>
+		<div class="slip-foot"><span>${slip.issue === NOT_RECORDED ? html`issue ${nr()}` : issueText(slip.issue)}</span><span>expires: ${nr()}</span><span>event ${slip.seq}</span></div>
 	</article>`;
 }
 
@@ -431,7 +449,7 @@ function ledgerRow(frame: Frame, event: LoggedEvent): Html {
 		<td><span class="type ${family(event.type)}">${event.type}</span></td>
 		<td>${event.actor}</td>
 		<td>${event.lane === null ? "–" : html`<a href="${href("/ledger", frame.at, { lane: event.lane })}">${event.lane}</a>`}</td>
-		<td>${event.task === null ? "–" : html`<a href="${href(`/task/${event.task}`, frame.at)}">${event.task}</a>`}</td>
+		<td>${event.task === null ? "–" : html`<a href="${href(roomPath("task", event.task), frame.at)}">${event.task}</a>`}</td>
 		<td class="payload" title="${JSON.stringify(event.payload)}">${JSON.stringify(event.payload)}</td>
 	</tr>`;
 }
@@ -509,12 +527,33 @@ function statusBadge(status: Recorded<string>): Fragment {
 	return status === NOT_RECORDED ? nr() : html`<span class="badge badge-${status}">${status}</span>`;
 }
 
-function pullRequestLink(url: string): Fragment {
-	return PULL_REQUEST.test(url) ? html`<a href="${url}" rel="noreferrer">${url.replace("https://github.com/", "")}</a>` : url;
+/** A pull request as the page names it: its number, with no address (lane-0003 criterion 5). */
+function pullRequestText(url: string): Fragment {
+	const number = PULL_REQUEST_NUMBER.exec(url)?.[1];
+	return number === undefined ? url : `pull request #${number}`;
 }
 
-function issueLink(issue: number): Html {
-	return html`<a href="https://github.com/${APPROVALS_REPO}/issues/${issue}" rel="noreferrer">approvals issue #${issue}</a>`;
+/** An approvals issue as the page names it: its number in the approvals repository, with no address. */
+function issueText(issue: number): string {
+	return `approvals issue #${issue}`;
+}
+
+/** The reason that lights the lamp, the first of its colour, on one line with its event. */
+function firstReason(lamp: Lamp): Fragment {
+	if (lamp.color === "white" || lamp.color === "green") return undefined;
+	const reason = lamp.reasons.find(candidate => candidate.color === lamp.color);
+	if (reason === undefined) return undefined;
+	return html`<div class="banner reason-line">${lampMark(reason.color)}<span>${reason.text}</span>${reason.seq === undefined ? undefined : html`<a class="num" href="${href("/ledger", reason.seq)}">event ${reason.seq}</a>`}</div>`;
+}
+
+function haltBanner(result: HaltResult): Html {
+	if (result.kind === "refused") return html`<div class="banner banner-bad">No halt raised: ${result.message}</div>`;
+	const payload = isRecord(result.event.payload) ? result.event.payload : {};
+	const scope = typeof payload.scope === "string" ? payload.scope : "";
+	const raised = html`Halt raised on <span class="mono">${scope}</span> by ${result.event.actor}, ${time(result.event.ts)} (event ${result.event.seq}): recorded as halt.raised.`;
+	return result.kind === "raised"
+		? html`<div class="banner banner-ok">${lampWith("red")} ${raised} See it under "In force now".</div>`
+		: html`<div class="banner banner-bad">${lampWith("red")} ${raised} But it did not finish: ${result.message}</div>`;
 }
 
 function eventLink(seq: number, taskId: string): Html {
@@ -553,7 +592,12 @@ function href(path: string, at: number | undefined, query: Readonly<Record<strin
 	for (const [name, value] of Object.entries(query)) if (value !== undefined) params.set(name, String(value));
 	if (at !== undefined) params.set("at", String(at));
 	const search = params.toString();
-	return `${path.split("/").map(encodeURIComponent).join("/")}${search === "" ? "" : `?${search}`}`;
+	return `${path}${search === "" ? "" : `?${search}`}`;
+}
+
+/** The path of a lane's or a task's page, its id encoded as one segment, slashes included. */
+function roomPath(room: "lane" | "task", id: string): string {
+	return `/${room}/${encodeURIComponent(id)}`;
 }
 
 /** The `factctl` command that prints the room. */

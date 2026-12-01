@@ -37,3 +37,4 @@
 /src/read-model/                  @tsontario
 /src/factctl/                     @tsontario
 /src/console/server.ts            @tsontario
+/src/console/html.ts              @tsontario

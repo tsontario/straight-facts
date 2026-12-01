@@ -1,5 +1,5 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { connect } from "node:net";
 import { networkInterfaces, tmpdir } from "node:os";
 import { join } from "node:path";
@@ -15,6 +15,7 @@ import { APPROVER, AS_OF, EVENTS, recordLog, writeCheckout } from "../read-model
 import { startTaskNetwork, type TaskNetwork } from "../sandbox/network";
 import { startSandbox } from "../sandbox/sandbox";
 import { startConsole, type RunningConsole } from "./server";
+import { findChrome, launchChrome } from "./test-support";
 
 const dockerAvailable = Bun.spawnSync(["docker", "info"], { stdout: "ignore", stderr: "ignore" }).exitCode === 0;
 if (process.env.CI && !dockerAvailable) throw new Error("Docker is required for the console tests in CI");
@@ -130,6 +131,12 @@ function stateFiles(): Record<string, Buffer> {
 }
 
 const ROOMS = ["/", "/lane/lane-a", "/lane/lane-b", "/lane/lane-c", "/task/t-1", "/task/t-2", "/task/t-3", "/desk", "/ledger", "/ledger?task=t-1&type=model.reserved", "/rules", "/stop", "/?at=8", "/task/t-1?at=8", "/ledger?at=4"];
+/**
+ * The scope a guard test asks to halt: a repository no container carries. Were a guard to
+ * fail, as under a mutant, the halt would stop nothing outside the test.
+ */
+const GUARD_SCOPE = `repo:sf-console-test/guard-${process.pid}`;
+
 
 describe("the console's guards", () => {
 	test("listens on loopback only", async () => {
@@ -174,12 +181,13 @@ describe("the console's guards", () => {
 		const console = serve();
 		const token = await tokenFromStopPage(console);
 		expect(token).toMatch(/^[0-9a-f]{64}$/);
-		const fields = { token, scope: "lane:lane-a", by: APPROVER, reason: "" };
+		const fields = { token, scope: GUARD_SCOPE, by: APPROVER, reason: "" };
 		const before = stateFiles();
 		const cases: [string, Promise<Answer>, number][] = [
 			["no Origin", send(console.port, "POST", "/stop", { "content-type": "application/x-www-form-urlencoded" }, new URLSearchParams(fields).toString()), 403],
 			["a foreign Origin", haltForm(console, fields, { origin: "http://evil.example" }), 403],
 			["localhost as Origin", haltForm(console, fields, { origin: `http://localhost:${console.port}` }), 403],
+			["another loopback port as Origin", haltForm(console, fields, { origin: `http://127.0.0.1:${console.port + 1}` }), 403],
 			["the Origin \"null\"", haltForm(console, fields, { origin: "null" }), 403],
 			["no token", haltForm(console, { ...fields, token: "" }), 403],
 			["a wrong token", haltForm(console, { ...fields, token: `${token.slice(0, -1)}${token.endsWith("0") ? "1" : "0"}` }), 403],
@@ -193,14 +201,42 @@ describe("the console's guards", () => {
 		expect(stateFiles()).toEqual(before);
 	});
 
+	test("refuses a body larger than the Stop form ever sends, recording nothing", async () => {
+		const console = serve();
+		const token = await tokenFromStopPage(console);
+		const before = stateFiles();
+		const answer = await haltForm(console, { token, scope: GUARD_SCOPE, by: APPROVER, reason: "x".repeat(17_000) });
+		expect(answer.status).toBe(413);
+		expect(stateFiles()).toEqual(before);
+	});
+
+	test("a halt recorded whose kill then fails says so, and doesn't claim nothing was raised", async () => {
+		const console = serve();
+		const token = await tokenFromStopPage(console);
+		const saved = process.env.DOCKER_HOST;
+		// The docker client can't reach any daemon at this socket, so the kill fails after the halt is recorded.
+		process.env.DOCKER_HOST = `unix://${join(dir, "no-docker.sock")}`;
+		let answer: Answer;
+		try {
+			answer = await haltForm(console, { token, scope: `repo:sf-console-test/partial-${process.pid}`, by: APPROVER, reason: "" });
+		} finally {
+			if (saved === undefined) delete process.env.DOCKER_HOST;
+			else process.env.DOCKER_HOST = saved;
+		}
+		expect(answer.status).toBe(500);
+		expect(answer.body).toContain(`recorded as halt.raised. But it did not finish: docker ps failed`);
+		expect(answer.body).not.toContain("No halt raised");
+		expect(readLog(logPath).events.at(-1)?.type).toBe("halt.raised");
+	});
+
 	test("a halt the halt refuses records nothing, and says why", async () => {
 		const console = serve();
 		const token = await tokenFromStopPage(console);
 		const before = stateFiles();
 		for (const [fields, message] of [
 			[{ scope: "lane:Not_A_Lane", by: APPROVER }, "not a halt scope"],
-			[{ scope: "factory", by: "@nobody" }, "@nobody is not an approver"],
-			[{ scope: "factory", by: "control-plane" }, "control-plane is reserved for the control plane"],
+			[{ scope: GUARD_SCOPE, by: "@nobody" }, "@nobody is not an approver"],
+			[{ scope: GUARD_SCOPE, by: "control-plane" }, "control-plane is reserved for the control plane"],
 		] as const) {
 			const answer = await haltForm(console, { ...fields, token, reason: "" });
 			expect(answer.status).toBe(400);
@@ -219,21 +255,28 @@ describe("the console's guards", () => {
 		const api = ["/api/floor.json", "/api/desk.json", "/api/halt.json", "/api/rules.json", "/api/ledger.json?type=halt.raised", "/api/lane/lane-a.json", "/api/task/t-1.json", "/api/floor.json?at=8", "/api/nothing.json"];
 		for (const path of [...paths, ...api]) await get(console, path);
 		for (const method of ["PUT", "DELETE", "PATCH", "POST"]) await send(console.port, method, "/", {}, "scope=factory");
-		await haltForm(console, { token: "", scope: "factory", by: APPROVER });
-		await haltForm(console, { token, scope: "factory", by: APPROVER }, { origin: "http://evil.example" });
+		await haltForm(console, { token: "", scope: GUARD_SCOPE, by: APPROVER });
+		await haltForm(console, { token, scope: GUARD_SCOPE, by: APPROVER }, { origin: "http://evil.example" });
 		await haltForm(console, { token, scope: "nowhere", by: APPROVER });
 		expect(stateFiles()).toEqual(before);
 		expect(readLog(logPath).head).toBe(EVENTS.length);
 	});
 
-	test("every response carries a policy that lets a page load only from the console and run no script", async () => {
+	test("every response carries the console's policies: self only, no script, no framing, no caching, a referrer kept to itself", async () => {
 		const console = serve();
+		const expected = {
+			"content-security-policy": "default-src 'none'; style-src 'self'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+			"x-content-type-options": "nosniff",
+			// A browser sends a form with `Origin: null` under no-referrer, and the halt would be refused.
+			"referrer-policy": "same-origin",
+			"cache-control": "no-store",
+			"x-frame-options": "DENY",
+		};
 		for (const path of [...ROOMS, "/console.css", "/favicon.svg", "/api/floor.json", "/nowhere"]) {
-			const answer = await get(console, path);
-			expect([path, answer.headers["content-security-policy"]]).toEqual([path, "default-src 'none'; style-src 'self'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"]);
-			expect(answer.headers["x-content-type-options"]).toBe("nosniff");
+			const { headers } = await get(console, path);
+			expect([path, Object.fromEntries(Object.keys(expected).map(name => [name, headers[name]]))]).toEqual([path, expected]);
 		}
-		expect((await get(console, "/", { host: "evil.example" })).headers["content-security-policy"]).toStartWith("default-src 'none'");
+		expect((await get(console, "/", { host: "evil.example" })).headers["referrer-policy"]).toBe("same-origin");
 	});
 });
 
@@ -243,9 +286,9 @@ describe("the console's rooms", () => {
 		const expected: Record<string, readonly string[]> = {
 			"/": ["Floor", "lane-a", "Orders", "Assay", "Write the alpha docs.", "Halt in force on <span class=\"mono\">lane:lane-b</span>", "2 decisions wait on you", "54</span> <span class=\"dim\">days left", "quiet", "<span>recorded spend</span><span class=\"num\">$0.15 of $100.00</span>", "Printed by <code>bun src/factctl/factctl.ts floor</code>"],
 			"/lane/lane-a": ["Alpha works.", "Make alpha.", "Alpha only.", "12</span> <span class=\"dim\">days left"],
-			"/task/t-1": ["Write the alpha docs.", "docs are linked", "shown: not recorded", "Gates", "<a href=\"https://github.com/owner/repo/pull/7\" rel=\"noreferrer\">owner/repo/pull/7</a>", "event 11"],
+			"/task/t-1": ["Write the alpha docs.", "docs are linked", "shown: not recorded", "Gates", "<span>pull request #7</span>", "event 11"],
 			"/task/t-2": ["stop <span class=\"nr\">not recorded</span>"],
-			"/desk": ["Approve: raise the task&#39;s budget by $1 and 1000 tokens?", "<code class=\"reply\">/approve until YYYY-MM-DD</code>", "<code class=\"reply\">/refuse</code>", "https://github.com/tsontario/straight-facts-approvals/issues/41", "Repin the sandbox image?", "&quot;age_days&quot;: 40"],
+			"/desk": ["Approve: raise the task&#39;s budget by $1 and 1000 tokens?", "<code class=\"reply\">/approve until YYYY-MM-DD</code>", "<code class=\"reply\">/refuse</code>", "approvals issue #41", "Repin the sandbox image?", "&quot;age_days&quot;: 40"],
 			"/ledger": ["The hash chain verifies: 21 events", "halt.raised", "beta misbehaves"],
 			"/rules": ["L-0001", "Core", "L-0037 waits on", "A-0002", "The first decision"],
 			"/stop": ["<option value=\"lane:lane-a\">lane:lane-a</option>", "t-2</a> · lane lane-a · repository owner/repo", "This console does not lift a halt"],
@@ -263,15 +306,51 @@ describe("the console's rooms", () => {
 		expect((await get(console, "/")).body).toContain("<title>■ stopped · Floor · straight-facts</title>");
 	});
 
-	test("live rooms refresh; a replay shows its position and doesn't", async () => {
+	test("only the Floor and the Desk reload themselves, and not in a replay", async () => {
 		const console = serve();
-		expect((await get(console, "/")).body).toContain('<meta http-equiv="refresh" content="10">');
+		const refresh = '<meta http-equiv="refresh" content="10">';
+		for (const [path, reloads] of [["/", true], ["/desk", true], ["/ledger", false], ["/lane/lane-a", false], ["/task/t-1", false], ["/rules", false], ["/stop", false]] as const) {
+			expect([path, (await get(console, path)).body.includes(refresh)]).toEqual([path, reloads]);
+		}
 		const replay = await get(console, "/?at=8");
 		expect(replay.body).toContain("replay · event 8 of 21");
 		expect(replay.body).not.toContain('http-equiv="refresh"');
 		expect(replay.body).toContain("Printed by <code>bun src/factctl/factctl.ts floor --at 8</code>");
 		expect((await get(console, "/?at=99")).status).toBe(400);
 		expect((await get(console, "/?at=-1")).status).toBe(400);
+	});
+
+	test("the Floor shows the first reason for a lamp that isn't idle or running, with its event", async () => {
+		const { body } = await get(serve(), "/");
+		expect(body).toContain('<div class="banner reason-line"><span class="lamp lamp-red" aria-hidden="true"></span><span>halt in force: lane:lane-b</span><a class="num" href="/ledger?at=17">event 17</a></div>');
+	});
+
+	test("an id with spaces or a slash links to its own page", async () => {
+		const id = "t a/b";
+		const console = serve([{ ...(EVENTS[0] as EventInput), task: id }]);
+		// A lane with nothing lit folds on the Floor; its own page lists its tasks.
+		const lanePage = await get(console, "/lane/lane-a");
+		expect(lanePage.body).toContain('href="/task/t%20a%2Fb"');
+		const page = await get(console, "/task/t%20a%2Fb");
+		expect([page.status, page.body.includes("<dt>task</dt><dd>t a/b</dd>")]).toEqual([200, true]);
+	});
+
+	test("a station with more tasks than fit under it lays them out below the rail, in a grid", async () => {
+		const recorded = (task: string): EventInput[] => [
+			{ ...(EVENTS[0] as EventInput), task },
+			{ type: "change.refused", actor: "control-plane", lane: "lane-a", task, payload: { code: "empty" } },
+		];
+		const console = serve([...recorded("t-1"), ...recorded("t-2"), ...recorded("t-3")]);
+		const { body } = await get(console, "/");
+		expect(body).toContain('<section class="station-group"><h3 class="station-name">Orders · 3</h3><div class="tag-grid">');
+		expect(body).toContain('<span class="chip">3 tasks</span>');
+	});
+
+	test("the traveler shows a deadline an older recording gives as a date", async () => {
+		const first = EVENTS[0] as EventInput;
+		const { deadline_minutes: _, ...older } = first.payload as Record<string, never>;
+		const console = serve([{ ...first, payload: { ...older, deadline: "2026-11-30T22:33:00.000Z" } }]);
+		expect((await get(console, "/task/t-1")).body).toContain("<dt>deadline</dt><dd>by 2026-11-30 22:33 UTC, as recorded</dd>");
 	});
 
 	test("each JSON answer is what factctl --json prints for the same log and position", async () => {
@@ -294,25 +373,21 @@ describe("the console's rooms", () => {
 			expect([path, answer.status, JSON.parse(answer.body)]).toEqual([path, 200, JSON.parse(out.join("\n"))]);
 		}
 		expect((await get(console, "/api/lane/lane-z.json")).status).toBe(404);
+		for (const path of ["/api/lane/lane-a/extra.json", "/api/task/t-1/x.json", "/api/floor/x.json", "/api/lane.json", "/api/task/.json"]) {
+			expect([path, (await get(console, path)).status]).toEqual([path, 404]);
+		}
 	});
 
-	test("pages name no host but the console, and GitHub's pull requests and approval issues", async () => {
+	test("pages and the stylesheet name no host at all: no address, and no link off the console", async () => {
 		const console = serve();
-		const allowed = [/^https:\/\/github\.com\/tsontario\/straight-facts-approvals\/issues\/\d+$/, /^https:\/\/github\.com\/[A-Za-z0-9-]+\/[A-Za-z0-9._-]+\/pull\/\d+$/];
-		const found = new Set<string>();
 		for (const path of [...ROOMS, "/console.css"]) {
 			const { body } = await get(console, path);
-			expect(body).not.toMatch(/<script|@import|url\(|\bsrc=|\bstyle=/i);
-			for (const match of body.matchAll(/(?:https?:)?\/\/[^\s"'<>)&]+/g)) found.add(match[0]);
-			for (const match of body.matchAll(/\b(?:href|action)="([^"]*)"/g)) {
-				const target = match[1] ?? "";
-				expect([path, target.startsWith("/") || allowed.some(pattern => pattern.test(target))]).toEqual([path, true]);
-			}
+			expect([path, body.match(/<script|@import|url\(|\bsrc=|\bstyle=|:\/\//i)?.[0]]).toEqual([path, undefined]);
+			for (const match of body.matchAll(/\b(?:href|action)="([^"]*)"/g)) expect([path, match[1]?.startsWith("/")]).toEqual([path, true]);
 		}
-		// The SVG namespace is a name, not an address anything loads.
-		const named = [...found].filter(url => url !== "http://www.w3.org/2000/svg");
-		expect(named.filter(url => !allowed.some(pattern => pattern.test(url)))).toEqual([]);
-		expect(named.length).toBeGreaterThan(0);
+		// The ledger shows recorded text; an address in it is replaced, and the JSON keeps it as recorded.
+		expect((await get(console, "/ledger")).body).toContain("⟨address not shown⟩");
+		expect((await get(console, "/api/ledger.json")).body).toContain("https://github.com/owner/repo/pull/7");
 	});
 
 	test("escapes every text the log and the checkout give it", async () => {
@@ -344,24 +419,58 @@ describe("the console's rooms", () => {
 		expect(existsSync(stateDir)).toBe(false);
 	});
 
+	test("a log that is there but can't be read is a fault, never 'no event log', and the Stop page still offers the halt", async () => {
+		mkdirSync(stateDir, { recursive: true });
+		await Bun.write(logPath, "this is not a database");
+		const console = serve(null);
+		const floor = await get(console, "/");
+		expect(floor.status).toBe(500);
+		expect(floor.body).toContain("The factory&#39;s state can&#39;t be read");
+		expect(floor.body).toContain("is not an SQLite database");
+		expect(floor.body).toContain("<title>▲ state not read · The factory&#39;s state can&#39;t be read · straight-facts</title>");
+		expect(floor.body).not.toContain("No event log yet");
+		expect((await get(console, "/favicon.svg")).body).toContain('fill="#f2a93b"');
+		expect((await get(console, "/api/floor.json")).status).toBe(500);
+		const stop = await get(console, "/stop");
+		expect([stop.status, stop.body.includes("is not an SQLite database"), stop.body.includes('<input name="scope" required')]).toEqual([200, true, true]);
+	});
+
+	test.skipIf(process.getuid?.() === 0)("a log it may not read is a fault too", async () => {
+		const console = serve();
+		chmodSync(logPath, 0o000);
+		try {
+			const floor = await get(console, "/");
+			expect([floor.status, floor.body.includes("The factory&#39;s state can&#39;t be read")]).toEqual([500, true]);
+		} finally {
+			chmodSync(logPath, 0o600);
+		}
+	});
+
 	test("factctl console serves the rooms on the state directory and the checkout it is in", async () => {
 		mkdirSync(stateDir, { recursive: true });
 		recordLog(logPath);
-		const proc = Bun.spawn(["bun", join(import.meta.dir, "../factctl/factctl.ts"), "console", "--port", "0"], { env: { ...process.env, STRAIGHT_FACTS_STATE: stateDir }, stdout: "pipe", stderr: "pipe" });
+		// A port free a moment ago: the command takes 1 to 65535, not 0.
+		const probe = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("") });
+		const port = probe.port ?? 0;
+		await probe.stop(true);
+		const proc = Bun.spawn(["bun", join(import.meta.dir, "../factctl/factctl.ts"), "console", "--port", String(port)], { env: { ...process.env, STRAIGHT_FACTS_STATE: stateDir }, stdout: "pipe", stderr: "pipe" });
 		try {
 			const reader = proc.stdout.getReader();
 			const line = new TextDecoder().decode((await reader.read()).value);
 			reader.releaseLock();
-			const url = /^console at (http:\/\/127\.0\.0\.1:\d+\/) \(stop it with Ctrl-C\)$/m.exec(line)?.[1] ?? "";
-			const answer = await fetch(`${url}api/halt.json`);
+			expect(line).toContain(`console at http://127.0.0.1:${port}/ (stop it with Ctrl-C)`);
+			const answer = await fetch(`http://127.0.0.1:${port}/api/halt.json`);
 			expect([answer.status, ((await answer.json()) as { inForce: { scope: string }[] }).inForce.map(entry => entry.scope)]).toEqual([200, ["factory", "lane:lane-b"]]);
+			const err: string[] = [];
+			expect(await factctl(["console", "--port", String(port)], { ...context(), out: () => undefined, err: text => err.push(text) })).toBe(1);
+			expect(err).toEqual([`factctl: port ${port} is in use; choose another with --port`]);
 		} finally {
 			proc.kill();
 			await proc.exited;
 		}
 		const out: string[] = [];
-		for (const args of [["console", "--json"], ["console", "--at", "3"], ["console", "--port", "x"]]) {
-			expect(await factctl(args, { ...context(), out: text => out.push(text), err: text => out.push(text) })).toBe(2);
+		for (const args of [["console", "--json"], ["console", "--at", "3"], ["console", "--port", "x"], ["console", "--port", "0"], ["console", "--port", "65536"]]) {
+			expect([args, await factctl(args, { ...context(), out: text => out.push(text), err: text => out.push(text) })]).toEqual([args, 2]);
 		}
 	});
 });
@@ -407,22 +516,23 @@ describe.skipIf(!dockerAvailable)("the console and a running sandbox", () => {
 		const console = serve(null);
 		const scope = `repo:sf-console-test/run-${pid}`;
 		const answer = await haltForm(console, { token: await tokenFromStopPage(console), scope, by: APPROVER, reason: "" });
-		expect(answer.status).toBe(200);
+		expect([answer.status, answer.headers.location]).toEqual([303, "/stop?raised=1"]);
 		expect(readLog(logPath).events.map(event => [event.type, event.payload])).toEqual([["halt.raised", { scope, reason: "" }]]);
+		expect((await get(console, "/stop?raised=1")).body).toContain(`Halt raised on <span class="mono">${scope}</span> by ${APPROVER}`);
 	}, 60_000);
 
 	test("a charter that doesn't load keeps neither the Stop page nor the halt from working", async () => {
 		const console = serve();
 		await Bun.write(join(root, "lanes/0001-alpha.md"), "---\nid: lane-a\nbudget: [not, a, budget\n---\n");
 		const floorPage = await get(console, "/");
-		expect([floorPage.status, floorPage.body.includes("The checkout can&#39;t be read"), floorPage.body.includes("The Stop page still raises a halt.")]).toEqual([500, true, true]);
+		expect([floorPage.status, floorPage.body.includes("The factory&#39;s state can&#39;t be read"), floorPage.body.includes("The Stop page still raises a halt.")]).toEqual([500, true, true]);
 		const page = await get(console, "/stop");
 		expect(page.status).toBe(200);
 		expect(page.body).toContain("The halt doesn't need it: raising one still works.");
 		expect(page.body).toContain('<input name="scope" required');
 		const scope = `repo:sf-console-test/broken-${pid}`;
 		const answer = await haltForm(console, { token: await tokenFromStopPage(console), scope, by: APPROVER, reason: "checkout broken" });
-		expect(answer.status).toBe(200);
+		expect(answer.status).toBe(303);
 		expect(readLog(logPath).events.at(-1)?.payload).toEqual({ scope, reason: "checkout broken" });
 		expect(JSON.parse(readFileSync(join(haltDir, HALT_FILE_NAME), "utf8")).scopes).toContain(scope);
 	}, 60_000);
@@ -437,8 +547,11 @@ describe.skipIf(!dockerAvailable)("the console and a running sandbox", () => {
 		reader.releaseLock();
 		const started = performance.now();
 		const answer = await haltForm(console, { token: await tokenFromStopPage(console), scope: `lane:${lane}`, by: APPROVER, reason: "from the console" });
-		expect(answer.status).toBe(200);
-		expect(answer.body).toMatch(/Halt raised on <span class="mono">lane:console-\d+<\/span>: recorded as halt.raised, written to the halt file, [1-9]\d* container\(s\) stopped\./);
+		expect([answer.status, answer.headers.location]).toEqual([303, `/stop?raised=${EVENTS.length + 1}`]);
+		// The redirect makes a reload a GET: it shows the halt, and sends nothing again.
+		const shown = await get(console, answer.headers.location ?? "");
+		expect(shown.body).toContain(`Halt raised on <span class="mono">lane:${lane}</span> by ${APPROVER}`);
+		expect(readLog(logPath).head).toBe(EVENTS.length + 1);
 		const exited = await Promise.race([proc.exited, Bun.sleep(60_000).then(() => "still running")]);
 		expect(exited).not.toBe("still running");
 		expect(performance.now() - started).toBeLessThan(60_000);
@@ -479,4 +592,46 @@ describe.skipIf(!dockerAvailable)("the console and a running sandbox", () => {
 		expect(result.viaGateway).not.toContain("straight-facts");
 		expect(result.viaGateway).not.toMatch(/^200 /);
 	}, 180_000);
+});
+
+const chrome = findChrome();
+
+// Without Chrome or Chromium on the machine there is no browser to drive: the test says so and is skipped.
+describe.skipIf(chrome === undefined)("the Stop page in a real browser (headless Chrome)", () => {
+	/** Waits for `check` to hold, as a browser does its work in its own time; fails after `ms`. */
+	async function until(check: () => Promise<boolean> | boolean, ms: number): Promise<void> {
+		const deadline = performance.now() + ms;
+		while (!(await check())) {
+			if (performance.now() > deadline) throw new Error("timed out waiting on the browser");
+			// The browser gives no event this test can await without a client library.
+			await Bun.sleep(100);
+		}
+	}
+
+	test("submitting the form as a browser does records halt.raised, and the redirect shows it", async () => {
+		const console = serve();
+		const browser = await launchChrome(chrome ?? "", join(dir, "chrome"));
+		try {
+			const page = await browser.open(console.url.replace(/\/$/, "/stop"));
+			await until(async () => (await page("document.readyState")) === "complete" && (await page("location.pathname")) === "/stop", 15_000);
+			const scope = `repo:sf-console-browser/run-${process.pid}`;
+			const filled = await page(`(() => {
+				const select = document.querySelector("select[name=scope]");
+				const option = document.createElement("option");
+				option.value = option.textContent = ${JSON.stringify(scope)};
+				select.append(option);
+				select.value = ${JSON.stringify(scope)};
+				document.querySelector("input[name=by]").value = ${JSON.stringify(APPROVER)};
+				document.querySelector("textarea[name=reason]").value = "from a browser";
+				document.querySelector("form").requestSubmit();
+				return true;
+			})()`);
+			expect(filled).toBe(true);
+			await until(() => readLog(logPath).events.some(event => event.type === "halt.raised" && event.actor === APPROVER && JSON.stringify(event.payload) === JSON.stringify({ reason: "from a browser", scope })), 30_000);
+			// With Docker the kill succeeds and the browser follows the redirect; without it, the page says the halt was recorded and the kill failed.
+			await until(async () => String(await page("document.body ? document.body.innerText : ''")).includes("recorded as halt.raised"), 30_000);
+		} finally {
+			await browser.close();
+		}
+	}, 90_000);
 });

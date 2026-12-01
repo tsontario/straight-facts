@@ -1,6 +1,6 @@
 import { join } from "node:path";
 import { parseArgs } from "node:util";
-import { DEFAULT_PORT, startConsole } from "../console/server";
+import { DEFAULT_PORT, startConsole, type RunningConsole } from "../console/server";
 import { loadApprovers } from "../control-plane/roster";
 import { EventLogError, type EventLog } from "../event-log/event-log";
 import { EVENT_LOG_PATH, HALT_DIR, openEventLog } from "../control-plane/state";
@@ -112,7 +112,18 @@ async function run(args: readonly string[], context: FactctlContext): Promise<nu
 
 	if (command === "console") {
 		if (values.json) throw new UsageError("console takes no --json");
-		const running = startConsole({ ...context, port: values.port === undefined ? DEFAULT_PORT : eventNumber(values.port) });
+		const port = values.port === undefined ? DEFAULT_PORT : eventNumber(values.port);
+		if (port < 1 || port > 65_535) throw new UsageError(`a port is a whole number from 1 to 65535: ${values.port}`);
+		let running: RunningConsole;
+		try {
+			running = startConsole({ ...context, port });
+		} catch (error) {
+			if (typeof error === "object" && error !== null && "code" in error && error.code === "EADDRINUSE") {
+				context.err(`factctl: port ${port} is in use; choose another with --port`);
+				return 1;
+			}
+			throw error;
+		}
 		context.out(`console at ${running.url} (stop it with Ctrl-C)`);
 		return 0;
 	}

@@ -3,7 +3,15 @@
  * is itself built by the template. Everything the console shows from the log or the
  * checkout is untrusted text (L-0026): an event's payload, a reason, a task's
  * instructions. Escaping by default means no page can forget to.
+ *
+ * The same step takes out any address with a scheme (`https://…`) from such text, so a page
+ * names no other host (lane-0003 criterion 5), whatever the log holds. It is replaced by a
+ * marker that says so; `/api/<room>.json` returns the text as recorded.
  */
+
+/** What an address in recorded text is shown as. */
+export const ADDRESS_REMOVED = "⟨address not shown⟩";
+const ADDRESS = /[a-z][a-z0-9+.-]*:\/\/[^\s"'<>]*/gi;
 
 export class Html {
 	readonly #text: string;
@@ -28,9 +36,9 @@ export function html(strings: TemplateStringsArray, ...values: readonly Fragment
 	return new Html(text);
 }
 
-/** Text escaped for an element's content or a quoted attribute. */
+/** Text escaped for an element's content or a quoted attribute, with any address taken out. */
 export function escape(text: string): string {
-	return text.replace(/[&<>"']/g, character => ESCAPES[character] ?? character);
+	return text.replace(ADDRESS, ADDRESS_REMOVED).replace(/[&<>"']/g, character => ESCAPES[character] ?? character);
 }
 
 const ESCAPES: Readonly<Record<string, string>> = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };

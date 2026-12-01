@@ -241,6 +241,8 @@ export interface TaskProjection extends TimedRoom {
 		readonly base: Recorded<string>;
 		readonly model: Recorded<string>;
 		readonly deadlineMinutes: Recorded<number>;
+		/** The deadline itself, as recordings from before `deadline_minutes` give it. */
+		readonly deadline: Recorded<string>;
 		readonly instructions: Recorded<string>;
 		/** The acceptance criteria; no event records one as shown yet. */
 		readonly acceptance: readonly { readonly number: number; readonly text: string; readonly shown: NotRecorded }[];
