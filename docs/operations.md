@@ -36,15 +36,27 @@ usage: bun src/factctl/factctl.ts <command> [--json]
   rules
   halt status [--at <event>]
   halt <factory|lane:<id>|repo:<owner>/<name>> --by @handle [--reason text]
+  console [--port <n>]  (serves the rooms at http://127.0.0.1:<n>/; default 7151)
 ```
 
 Prints one room of the status surface. `floor` shows every lane with its lamp, budget, wall-clock window, tasks and their stations, and the factory's halts, budget and supervision under [L-0037](../laws/L-0037-bootstrap-supervision.md); `lane` and `task` show one lane or one task; `desk` what waits on the approver; `ledger` the event log, filtered, with the result of verifying its hash chain; `rules` every law with its enforcement state, the amendments and the decisions; `halt status` the halts in force and the sessions a halt would stop. A fact the event log or the checkout doesn't hold is printed as `not recorded`.
 
-`--json` prints the projection itself, the same JSON the console will show. `--at <event>` shows the factory as of that event, with times such as days left computed for that event's time; charters and laws are always read as they are in the checkout. `rules` reads only the checkout.
+`--json` prints the projection itself, the same JSON the console shows. `--at <event>` shows the factory as of that event, with times such as days left computed for that event's time; charters and laws are always read as they are in the checkout. `rules` reads only the checkout.
 
 It reads the event log in the state directory through a read-only connection, and never creates it: with no log there, a room that reads it says so and exits 1. A room whose log fails verification prints the break and exits 1. A usage error exits 2.
 
 `factctl halt <scope>` raises a halt as the halt command does: the halt is recorded as `halt.raised`, the halt file is rewritten and the scope's containers are killed, and it prints how many it stopped. It takes only an approver's roster handle, and refuses `control-plane`. It never lifts a halt: `factctl halt lift` is refused and writes nothing ([decision 0005](decisions/0005-console.md) §3). Nothing else it does writes.
+
+### The console
+
+Source: `src/console/server.ts` (the server and its guards) and `src/console/render.ts` (the pages). Serves [decision 0005](decisions/0005-console.md) §3 and §4, and [lane-0003](../lanes/0003-console.md) criteria 4 and 5.
+
+`factctl console` serves the same rooms as pages, and runs until it is stopped: open the address it prints in a browser. Each page draws a projection of the read model and computes no figure of its own. `/api/<room>.json` returns the JSON `factctl <room> --json` prints, for `floor`, `desk`, `halt`, `rules`, `ledger` (with the ledger's filters as query parameters), `lane/<id>` and `task/<id>`. Every room takes `?at=<event>`. Live rooms reload every 10 seconds; a replay doesn't.
+
+- It listens on 127.0.0.1 only, and refuses any request whose `Host` is not exactly `127.0.0.1:<port>`, so open it at that address, not at `localhost`.
+- It answers GET, and POST to `/stop` only. A halt is accepted only from its own Stop page: the `Origin` must be its own, and the form must carry the token the server made when it started.
+- Its pages run no script and load nothing but its own stylesheet and icon; links to GitHub are plain links to pull requests and approval issues.
+- The Stop page raises a halt through the same code as `factctl halt`. It reads only the roster to do so, so a charter or budget file that fails to load doesn't keep a halt from being raised. It does not lift a halt. It holds no credential.
 
 ## Approvals channel
 

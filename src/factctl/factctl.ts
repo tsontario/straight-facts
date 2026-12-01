@@ -1,11 +1,13 @@
 import { parseArgs } from "node:util";
+import { DEFAULT_PORT, startConsole } from "../console/server";
 import { EventLogError, type EventLog } from "../event-log/event-log";
 import { EVENT_LOG_PATH, HALT_DIR, openEventLog } from "../control-plane/state";
 import { HaltError, raiseHaltAsApprover } from "../halt/halt";
 import { BudgetError } from "../model-proxy/budgets";
 import { CHECKOUT_ROOT, loadCheckout } from "../read-model/checkout";
-import { readLog, ReplayError, type LogSnapshot } from "../read-model/log";
-import { desk, floor, halt, lane, ledger, ProjectionError, rules, task, type ReadModelInput } from "../read-model/projections";
+import { readInput } from "../read-model/input";
+import { ReplayError } from "../read-model/log";
+import { desk, floor, halt, lane, ledger, ProjectionError, rules, task } from "../read-model/projections";
 import type { LedgerFilter, Projection } from "../read-model/types";
 import { deskText, floorText, haltText, laneProjectionText, ledgerText, rulesText, taskText } from "./text";
 
@@ -17,7 +19,8 @@ import { deskText, floorText, haltText, laneProjectionText, ledgerText, rulesTex
  *
  * It reads the event log through a read-only connection. The one thing it writes is a
  * halt, through `raiseHaltAsApprover` in `src/halt/` (decision 0005 §3). It does not lift
- * a halt, or do anything else that writes (lane-0003 criterion 4).
+ * a halt, or do anything else that writes (lane-0003 criterion 4). `console` serves the
+ * same projections as pages, on loopback (`src/console/server.ts`).
  */
 
 export const USAGE = [
@@ -30,6 +33,7 @@ export const USAGE = [
 	"  rules",
 	"  halt status [--at <event>]",
 	"  halt <factory|lane:<id>|repo:<owner>/<name>> --by @handle [--reason text]",
+	`  console [--port <n>]  (serves the rooms at http://127.0.0.1:<n>/; default ${DEFAULT_PORT})`,
 ].join("\n");
 
 export interface FactctlContext {
@@ -52,6 +56,7 @@ const OPTIONS = {
 	limit: { type: "string" },
 	by: { type: "string" },
 	reason: { type: "string" },
+	port: { type: "string" },
 } as const;
 
 /** Which options each command takes, besides `--json`. */
@@ -64,6 +69,7 @@ const ACCEPTS: Readonly<Record<string, readonly string[]>> = {
 	rules: [],
 	"halt status": ["at"],
 	"halt raise": ["by", "reason"],
+	console: ["port"],
 };
 
 class UsageError extends Error {}
@@ -103,6 +109,13 @@ async function run(args: readonly string[], context: FactctlContext): Promise<nu
 	const takesArgument = command === "lane" || command === "task" || command === "halt";
 	if ((takesArgument && argument === undefined) || (!takesArgument && argument !== undefined) || rest.length > 0) throw new UsageError("");
 
+	if (command === "console") {
+		if (values.json) throw new UsageError("console takes no --json");
+		const running = startConsole({ ...context, port: values.port === undefined ? DEFAULT_PORT : eventNumber(values.port) });
+		context.out(`console at ${running.url} (stop it with Ctrl-C)`);
+		return 0;
+	}
+
 	if (key === "halt raise") {
 		if (values.json) throw new UsageError("halt takes --json only with status");
 		if (values.by === undefined) throw new UsageError("a halt needs --by @handle");
@@ -118,10 +131,9 @@ async function run(args: readonly string[], context: FactctlContext): Promise<nu
 		}
 	}
 
-	const checkout = await loadCheckout(context.checkoutRoot);
-	if (command === "rules") return print(rules(checkout), rulesText, values.json, context);
-	const snapshot = readLog(context.logPath, values.at === undefined ? undefined : eventNumber(values.at));
-	const input: ReadModelInput = { log: snapshot, checkout, asOf: asOf(snapshot, values.at !== undefined, context.now) };
+	if (command === "rules") return print(rules(await loadCheckout(context.checkoutRoot)), rulesText, values.json, context);
+	const input = await readInput({ ...context, at: values.at === undefined ? undefined : eventNumber(values.at) });
+	const snapshot = input.log;
 	switch (command) {
 		case "floor":
 			return print(floor(input), floorText, values.json, context);
@@ -142,12 +154,6 @@ async function run(args: readonly string[], context: FactctlContext): Promise<nu
 function print<P extends Projection>(projection: P, text: (projection: P) => string, json: boolean | undefined, context: FactctlContext): number {
 	context.out(json ? JSON.stringify(projection, null, 2) : text(projection));
 	return "log" in projection && !projection.log.chain.ok ? 1 : 0;
-}
-
-/** Live, the figures are as of now; in a replay, as of the time of the event replayed to. */
-function asOf(snapshot: LogSnapshot, replay: boolean, now: () => Date): Date {
-	const last = snapshot.events.at(-1);
-	return replay && last ? new Date(last.ts) : now();
 }
 
 function parse(args: readonly string[]) {
