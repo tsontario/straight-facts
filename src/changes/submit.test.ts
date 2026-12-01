@@ -6,7 +6,7 @@ import { FACTORY_BOT } from "../control-plane/identity";
 import { EventLog } from "../event-log/event-log";
 import { kindOf, parseTaxonomy, type TaskKind } from "../tasks/taxonomy";
 import { ControlClone } from "./clone";
-import type { Publisher } from "./publish";
+import { PullRequestEnded, type Publisher } from "./publish";
 import { betterleaks, type Scanner } from "./scan";
 import { submitWork, taskBranch, type ExportResult, type HandBackResult, type Submission, type SubmitContext } from "./submit";
 
@@ -119,6 +119,8 @@ interface Options {
 	readonly onExport?: () => void;
 	/** Runs when the control plane hands a commit back to the sandbox. */
 	readonly onHandBack?: () => void;
+	/** The branch's pull request GitHub shows merged or closed: the publisher opens no second. */
+	readonly ended?: PullRequestEnded;
 }
 
 /** Submits the work repository's commits. */
@@ -132,6 +134,7 @@ async function submit(kind: TaskKind, options: Options = {}) {
 			options.afterPush?.();
 		},
 		async pullRequest(branch, title, body) {
+			if (options.ended !== undefined) throw options.ended;
 			pullRequests.push({ branch, title, body });
 			return `https://example.invalid/pull/${pullRequests.length}`;
 		},
@@ -536,6 +539,38 @@ test("a halt raised just after the push stops the hand-back and the pull request
 	let handedBack = false;
 	expect(await submit(kindOf(KINDS, "feature"), { afterPush: halt, onHandBack: () => (handedBack = true) })).toMatchObject({ ok: false, code: "halted" });
 	expect([handedBack, pushed.length, pullRequests]).toEqual([false, 1, []]);
+});
+
+test("refuses a submission to a task whose pull request the control plane recorded merged or closed, before it asks the sandbox for anything", async () => {
+	commit({ "a.ts": "1\n" });
+	// Anyone else's claim, and another task's pull request, count for nothing.
+	log.append({ type: "change.closed", actor: "@someone", task: "t-1", lane: "lane-0001", payload: { pull_request: "https://example.invalid/pull/9" } });
+	log.append({ type: "change.merged", actor: "control-plane", task: "t-other", lane: "lane-0001", payload: { pull_request: "https://example.invalid/pull/8" } });
+	expect((await submit(kindOf(KINDS, "feature"))).ok).toBe(true);
+	log.append({ type: "change.merged", actor: "control-plane", task: "t-1", lane: "lane-0001", payload: { pull_request: "https://example.invalid/pull/1" } });
+	let exported = false;
+	expect(await submit(kindOf(KINDS, "feature"), { onExport: () => (exported = true) })).toEqual({
+		ok: false,
+		code: "pull_request_ended",
+		detail: "this task's pull request, https://example.invalid/pull/1, was merged, and the factory doesn't open a second pull request for a task: the task is over, so stop here.",
+	});
+	expect([exported, pushed.length, pullRequests.length]).toEqual([false, 1, 1]);
+	expect(refusals()).toEqual([{ code: "pull_request_ended" }]);
+});
+
+test("refuses a submission whose branch's pull request the publisher finds closed on GitHub, opening no second", async () => {
+	const head = commit({ "a.ts": "1\n" });
+	expect(await submit(kindOf(KINDS, "feature"), { ended: new PullRequestEnded("https://example.invalid/pull/1", "closed") })).toEqual({
+		ok: false,
+		code: "pull_request_ended",
+		detail: "this task's pull request, https://example.invalid/pull/1, was closed, and the factory doesn't open a second pull request for a task: the task is over, so stop here. The work is on sf/t-1, but no pull request was opened.",
+	});
+	expect([pushed, pullRequests]).toEqual([[head], []]);
+	const recorded = [...log.read()].filter(event => event.type.startsWith("change.")).map(event => [event.type, event.payload]);
+	expect(recorded).toEqual([
+		["change.pushed", { branch: "sf/t-1", commit: head }],
+		["change.refused", { code: "pull_request_ended" }],
+	]);
 });
 
 const PERSON = { GIT_AUTHOR_NAME: "A Person", GIT_AUTHOR_EMAIL: "person@example.com", GIT_COMMITTER_NAME: "A Person", GIT_COMMITTER_EMAIL: "person@example.com" };

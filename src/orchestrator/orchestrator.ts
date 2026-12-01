@@ -137,14 +137,18 @@ import { verifierModel, type VerifierPolicy } from "./verifier-policy";
  * chain of such catch-ups, makes the merge done once every `ci` gate on it passed; a
  * failing verdict carries the same way. A `change.conflicted` on the head queues a
  * `conflict` session, within the task's remaining budget and minutes; any commit an agent
- * makes needs the gates and a new verdict. A pull request GitHub shows merged records
- * `change.merged`, and `task.closed` `merged` if the task is open; one closed without
- * merging records `change.closed`, and `task.closed` `not_done`, reason `closed`. Either
- * way, its reads and catch-ups stop. A task that closes `not_done` with a pull request
- * records it in its `task.closed`, gets no more catch-ups, and its pull request gets a
- * comment with the reason's fixed text (`closingComment`), recorded as `change.commented`;
- * the pull request stays open. A task whose session, gate wait or catch-up is under way
- * has its pull request's state read once it has ended.
+ * makes needs the gates and a new verdict. Each pull request's state is read whatever its
+ * task is doing: one GitHub shows merged records `change.merged`, and `task.closed`
+ * `merged` if the task is open; one closed without merging records `change.closed`, and
+ * `task.closed` `not_done`, reason `closed`. Either way, its reads and catch-ups stop, the
+ * task's running doer or verifier session is stopped, ending `closed`, and its gate wait
+ * ends; a catch-up under way finishes. Nothing more is decided for a task with a pull
+ * request, no session, verification, gate wait, closure or `task.verified`, until a read
+ * of the pull request made since the task's last step ended finds it open; a session that
+ * ends without submitting has it read before the task is closed. A task that closes
+ * `not_done` with a pull request records it in its `task.closed`, gets no more catch-ups,
+ * and its pull request, unless merged or closed, gets a comment with the reason's fixed
+ * text (`closingComment`), recorded as `change.commented`; the pull request stays open.
  *
  * Stopping: the first `interrupt()` stops starting sessions and catch-ups, ends the gate
  * waits, and waits for the running sessions and catch-ups to end; a second stops the
@@ -260,6 +264,10 @@ export class Orchestrator {
 	readonly #catching = new Set<string>();
 	/** The closing comments being posted, by task. */
 	readonly #commenting = new Map<string, Promise<void>>();
+	/** The tasks whose pull request's state is being read before their next step: nothing of theirs starts meanwhile. */
+	readonly #confirming = new Set<string>();
+	/** The tasks whose pull request such a read found open since their last step ended: the next step may start. */
+	readonly #confirmed = new Set<string>();
 	readonly #drained = Promise.withResolvers<void>();
 	#stopping = false;
 	/** Whether the latest rescan report read fails to clear the images; until one is read, not. */
@@ -298,7 +306,7 @@ export class Orchestrator {
 			if (unstopped !== undefined) this.#record(task, "sandbox.stopped", { reason: "lost", exit_code: null, wall_ms: Math.max(0, now.getTime() - unstopped) });
 			this.#record(task, "task.session_ended", { role: "doer", session: session.number, reason: "lost", pull_request: pullRequest(this.#options.plane, task.id), minutes, follow_ups: 0 });
 			this.#options.say?.(`task ${task.id}: session ${session.number} was lost; ${minutes.toFixed(2)} minutes charged`);
-			this.#conclude(task, "lost");
+			await this.#conclude(task, "lost");
 		}
 		for (const { task, verification, session, unstopped, minutes } of lostChecks) {
 			await remove(session);
@@ -327,7 +335,7 @@ export class Orchestrator {
 		const ledger = Ledger.fromLog(plane.log);
 		const priority = (task: RecordedTask): number => lanes.get(task.lane)?.priority ?? Number.POSITIVE_INFINITY;
 		const waiting = recordedTasks(plane.log, plane.approvers)
-			.filter(task => !this.#running.has(task.id) && !this.#reading.has(task.id) && !this.#catching.has(task.id))
+			.filter(task => !this.#running.has(task.id) && !this.#reading.has(task.id) && !this.#catching.has(task.id) && !this.#confirming.has(task.id))
 			.sort((a, b) => priority(a) - priority(b) || a.seq - b.seq);
 		// What a running session may still spend: a doer's, the task's unspent budget, read again each time, since an approver may raise it while it runs; a verifier's, its cap less its spend.
 		const committed = (runs: Iterable<Running>): Amount =>
@@ -344,6 +352,14 @@ export class Orchestrator {
 		for (const task of waiting) {
 			const step = nextStep(plane.log, plane.approvers, task.id, this.#gated.get(task.id), MAX_RETRIES);
 			if (step.step === "none") continue;
+			// GitHub may have merged or closed its pull request since its last step ended: read it first (§5).
+			if (!this.#confirmed.has(task.id)) {
+				const pr = pullRequest(plane, task.id);
+				if (pr !== null) {
+					if (!this.#stopping) this.#confirm(task, pr);
+					continue;
+				}
+			}
 			if (step.step === "close") {
 				this.#close(task, step.reason);
 				continue;
@@ -417,7 +433,7 @@ export class Orchestrator {
 		const now = this.#now().getTime();
 		for (const task of recordedTasks(log, approvers)) {
 			const main = this.#mains.get(task.repo);
-			if (main === undefined || this.#catching.has(task.id) || this.#reading.has(task.id)) continue;
+			if (main === undefined || this.#catching.has(task.id) || this.#reading.has(task.id) || this.#confirming.has(task.id)) continue;
 			const run = this.#running.get(task.id);
 			// A doer session still being launched, or a verifier's, has no session to catch up through.
 			if (run !== undefined && run.session === undefined) continue;
@@ -440,12 +456,15 @@ export class Orchestrator {
 	/**
 	 * Catches the task's branch up with `main` (`catchUp`, decision 0003 §4), in the task's
 	 * queue: through `session`, the task's running doer session, which hands the merge back
-	 * to its sandbox, or with no session. Remembers the `main` and head it was for; one that
-	 * fails is tried again after `mainPollMs`.
+	 * to its sandbox, or with no session. Remembers the `main` it was started for, `watch()`'s,
+	 * not the newer one `catchUp` may have fetched itself, so it isn't caught up again until
+	 * `watch()` fetches another; and the head it left. One that fails is tried again after
+	 * `mainPollMs`.
 	 */
 	#catchUp(task: RecordedTask, kind: TaskKind, main: string, head: string | undefined, session: Session | undefined): void {
 		const { plane } = this.#options;
 		this.#catching.add(task.id);
+		this.#confirmed.delete(task.id);
 		const run = async (): Promise<CatchUpOutcome> => {
 			if (session !== undefined) return session.catchUp();
 			const clone = await plane.clone(task.repo);
@@ -458,7 +477,7 @@ export class Orchestrator {
 			.then(outcome => {
 				// A halt kept it from running: it is tried again once the halt is lifted.
 				if (outcome.result === "halted") return;
-				this.#caughtUp.set(task.id, { main: outcome.main, head: taskProgress(plane.log, task.id).head });
+				this.#caughtUp.set(task.id, { main, head: taskProgress(plane.log, task.id).head });
 				if (outcome.result === "synced") say(`caught up with main ${outcome.main}: merge ${outcome.commit}`);
 				else if (outcome.result === "conflicted") say(`can't be caught up with main ${outcome.main} cleanly (${outcome.reason}); a conflict session is queued`);
 			})
@@ -482,46 +501,25 @@ export class Orchestrator {
 
 	/**
 	 * Watches what moves outside the factory (decision 0007 §5): reads the state of each
-	 * task's pull request not yet recorded merged or closed from GitHub, a closed task's
-	 * included, once nothing of the task's is under way, and records its merge or close;
-	 * fetches `main` into the clone of each repository with an open task whose pull request
-	 * is open, for `pass` to catch those tasks up; and posts the closing comments still to
-	 * be posted. Called every `mainPollMs` while the orchestrator runs; does nothing while
-	 * it stops. What GitHub or git can't give is reported and asked for again next time.
+	 * task's pull request not yet recorded merged or closed from GitHub, a closed task's and
+	 * a busy task's included, and records its merge or close (`#readPullRequest`); fetches
+	 * `main` into the clone of each repository with an open task whose pull request is open,
+	 * for `pass` to catch those tasks up; and posts the closing comments still to be posted.
+	 * Called every `mainPollMs` while the orchestrator runs; does nothing while it stops.
+	 * What GitHub or git can't give is reported and asked for again next time.
 	 */
 	async watch(): Promise<void> {
 		if (this.#stopping) return;
-		const { plane, pullRequests } = this.#options;
+		const { plane } = this.#options;
 		const { log, approvers } = plane;
 		const say = (line: string): void => this.#options.say?.(line);
 		const message = (error: unknown): string => (error instanceof Error ? error.message : String(error));
-		const busy = (taskId: string): boolean => this.#running.has(taskId) || this.#reading.has(taskId) || this.#catching.has(taskId);
 		const repos = new Set<string>();
 		for (const task of recordedTasks(log, approvers)) {
 			const pr = pullRequest(plane, task.id);
 			if (pr === null || pullRequestEnded(log, task.id)) continue;
-			if (!busy(task.id)) {
-				let found: PullRequestState | undefined;
-				try {
-					found = await pullRequests(task.repo).state(pr);
-				} catch (error) {
-					say(`task ${task.id}: couldn't read the state of ${pr}: ${message(error)}`);
-				}
-				// Read again once a session, gate wait or catch-up that started meanwhile has ended.
-				if (found !== undefined && found.state !== "open" && !busy(task.id)) {
-					const open = taskState(log, approvers, task.id)?.state !== "closed";
-					if (found.state === "merged") {
-						this.#record(task, "change.merged", { pull_request: pr, merge_commit: found.mergeCommit });
-						if (open) this.#record(task, "task.closed", { outcome: "merged" });
-						say(`task ${task.id}: ${pr} was merged${open ? "; closed, merged" : ""}`);
-					} else {
-						this.#record(task, "change.closed", { pull_request: pr });
-						if (open) this.#close(task, "closed");
-						else say(`task ${task.id}: ${pr} was closed without merging`);
-					}
-					continue;
-				}
-			}
+			const found = await this.#readPullRequest(task, pr);
+			if (found !== undefined && found.state !== "open") continue;
 			if (taskState(log, approvers, task.id)?.state !== "closed") repos.add(task.repo);
 		}
 		for (const repo of repos) {
@@ -535,6 +533,60 @@ export class Orchestrator {
 			}
 		}
 		for (const task of recordedTasks(log, approvers)) await this.#comment(task);
+	}
+
+	/**
+	 * Reads the state of the task's pull request, `pr`, from GitHub. One merged or closed is
+	 * recorded, once, whatever the task is doing (decision 0007 §5): `change.merged`, and
+	 * `task.closed` `merged` if the task is open; or `change.closed`, and `task.closed`
+	 * `not_done`, reason `closed`. Then what of the task's runs stops: its doer or verifier
+	 * session, which ends `closed`, and its gate wait; a catch-up under way finishes. Returns
+	 * the state read, or undefined if GitHub couldn't give it, which is reported.
+	 */
+	async #readPullRequest(task: RecordedTask, pr: string): Promise<PullRequestState | undefined> {
+		const { log, approvers } = this.#options.plane;
+		const say = (line: string): void => this.#options.say?.(`task ${task.id}: ${line}`);
+		let found: PullRequestState;
+		try {
+			found = await this.#options.pullRequests(task.repo).state(pr);
+		} catch (error) {
+			say(`couldn't read the state of ${pr}: ${error instanceof Error ? error.message : String(error)}`);
+			return undefined;
+		}
+		// Another read may have recorded it meanwhile.
+		if (found.state === "open" || pullRequestEnded(log, task.id)) return found;
+		const open = taskState(log, approvers, task.id)?.state !== "closed";
+		if (found.state === "merged") {
+			this.#record(task, "change.merged", { pull_request: pr, merge_commit: found.mergeCommit });
+			if (open) this.#record(task, "task.closed", { outcome: "merged" });
+			say(`${pr} was merged${open ? "; closed, merged" : ""}`);
+		} else {
+			this.#record(task, "change.closed", { pull_request: pr });
+			if (open) this.#close(task, "closed");
+			else say(`${pr} was closed without merging`);
+		}
+		const run = this.#running.get(task.id);
+		if (run !== undefined && !run.stop.signal.aborted) run.stop.abort("closed" satisfies StopCause);
+		this.#reading.get(task.id)?.abort();
+		return found;
+	}
+
+	/**
+	 * Reads the task's pull request before its next step (decision 0007 §5): GitHub may have
+	 * merged or closed it since its last step ended. Nothing of the task's starts meanwhile;
+	 * once the read finds it open, the next pass may take the step.
+	 */
+	#confirm(task: RecordedTask, pr: string): void {
+		this.#confirming.add(task.id);
+		void this.#readPullRequest(task, pr)
+			.then(found => {
+				if (found?.state === "open") this.#confirmed.add(task.id);
+			})
+			.finally(() => {
+				this.#confirming.delete(task.id);
+				this.#settle();
+				this.#onSessionEnd();
+			});
 	}
 
 	/**
@@ -681,9 +733,9 @@ export class Orchestrator {
 		return this.#options.plane.log.append({ type, actor: "control-plane", task: task.id, lane: task.lane, payload }).seq;
 	}
 
-	/** Resolves `drained` once stopping with no session running, no gate wait and no catch-up under way. */
+	/** Resolves `drained` once stopping with no session running, and no gate wait, catch-up or read of a pull request before a step under way. */
 	#settle(): void {
-		if (this.#stopping && this.#running.size === 0 && this.#reading.size === 0 && this.#catching.size === 0) this.#drained.resolve();
+		if (this.#stopping && this.#running.size === 0 && this.#reading.size === 0 && this.#catching.size === 0 && this.#confirming.size === 0) this.#drained.resolve();
 	}
 
 	#closedWindow(task: RecordedTask, now: Date): "lane_window" | "factory_window" | undefined {
@@ -747,6 +799,7 @@ export class Orchestrator {
 		const stop = new AbortController();
 		const running: Running = { task, stop };
 		this.#running.set(task.id, running);
+		this.#confirmed.delete(task.id);
 		const kind = taxonomy.kinds.get(task.kind);
 		/** What a rework session's note says failed, read before the launch, or what a conflict session's says conflicts. */
 		let detail: string | undefined;
@@ -763,11 +816,11 @@ export class Orchestrator {
 		const options = { signal: stop.signal, ...(this.#options.sessionPollMs === undefined ? {} : { pollMs: this.#options.sessionPollMs }), ...(this.#options.say ? { say: this.#options.say } : {}) };
 		void driveSession(plane, task, since, launch, filled => taskPrompt(task, task.repo, filled, { number, purpose, ...(detail === undefined ? {} : { detail }) }), options)
 			.catch((error: unknown) => ({ reason: "failed" as const, followUps: 0, error: error instanceof Error ? error.message : String(error) }))
-			.then(result => {
+			.then(async result => {
 				const used = sessionMinutes(plane.log, task.id, since, this.#now());
 				this.#record(task, "task.session_ended", { role: "doer", session: number, reason: result.reason, pull_request: pullRequest(plane, task.id), minutes: used, follow_ups: result.followUps });
 				this.#options.say?.(`task ${task.id}: session ${number} ended (${result.reason})${result.error === undefined ? "" : `: ${result.error}`}`);
-				this.#conclude(task, result.reason);
+				await this.#conclude(task, result.reason);
 			})
 			.catch((error: unknown) => this.#options.say?.(`task ${task.id}: ${error instanceof Error ? error.message : String(error)}`))
 			.finally(() => {
@@ -777,21 +830,26 @@ export class Orchestrator {
 			});
 	}
 
-	/** What follows a session's end, once it is recorded (decision 0007 §3). */
-	#conclude(task: RecordedTask, reason: SessionEnd): void {
-		const { log, approvers } = this.#options.plane;
+	/**
+	 * What follows a session's end, once it is recorded (decision 0007 §3). Before it closes
+	 * a task with a pull request, it reads the pull request: one GitHub shows merged or
+	 * closed closes the task so instead (§5).
+	 */
+	async #conclude(task: RecordedTask, reason: SessionEnd): Promise<void> {
+		const { plane } = this.#options;
+		const { log, approvers } = plane;
 		// A submission stands: the task awaits its gates, or a conflict session if a catch-up found its head conflicted meanwhile. So does a lost session's that submitted, unless conflicted.
 		if (reason === "submitted" || taskState(log, approvers, task.id)?.state !== "queued") return;
-		if (reason === "failed" || reason === "lost") {
-			if (taskHistory(log, task.id).failures > MAX_RETRIES) this.#close(task, "failed");
-			return;
-		}
+		if ((reason === "failed" || reason === "lost") && taskHistory(log, task.id).failures <= MAX_RETRIES) return;
 		// The images, not the task, kept it from starting: it waits, with no retry spent, until a report clears them.
 		if (reason === "image_flagged") {
 			this.#imagesFlagged = true;
 			return;
 		}
-		this.#close(task, reason);
+		const pr = pullRequest(plane, task.id);
+		if (pr !== null) await this.#readPullRequest(task, pr);
+		if (taskState(log, approvers, task.id)?.state === "closed") return;
+		this.#close(task, reason === "lost" ? "failed" : reason);
 	}
 
 	/**
@@ -801,13 +859,15 @@ export class Orchestrator {
 	 * `gateWaitMs` as `timed_out`. A gate list or check runs GitHub or git can't give yet are
 	 * asked for again at the next poll, within the wait, which runs from when it began: a gate
 	 * list still not given when it ends is recorded as a `timed_out` result for `GATE_LIST`.
-	 * A halt ends the wait and holds the task; so does stopping, recording nothing. Once every
-	 * gate has its result, `nextStep` decides what follows.
+	 * A halt ends the wait and holds the task; so does stopping, recording nothing, and a
+	 * merge or close of its pull request. Once every gate has its result, `nextStep` decides
+	 * what follows.
 	 */
 	#readGates(task: RecordedTask, head: string): void {
 		const { plane } = this.#options;
 		const stop = new AbortController();
 		this.#reading.set(task.id, stop);
+		this.#confirmed.delete(task.id);
 		const say = (line: string): void => this.#options.say?.(`task ${task.id}: ${line}`);
 		const message = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 		const poll = this.#options.gatePollMs ?? GATE_POLL_MS;
@@ -909,6 +969,7 @@ export class Orchestrator {
 		/** Aborted once the verification ends, stopping any run under way. */
 		const ended = new AbortController();
 		this.#running.set(task.id, { task, stop, verifier: session });
+		this.#confirmed.delete(task.id);
 		let workspace: string | undefined;
 		let brief: Omit<VerifierBrief, "main"> | undefined;
 		const launch = async (): Promise<Session> => {

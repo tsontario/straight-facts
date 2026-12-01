@@ -79,6 +79,8 @@ describe("the orchestrator, with sessions of its own making", () => {
 	let stateReads: string[];
 	/** How many closing comments GitHub refuses before it takes one. */
 	let refusedClosings: number;
+	/** While set, every read of a pull request's state begun waits for it. */
+	let slowState: Promise<void> | undefined;
 	/** Every orchestrator a test made, stopped after it. */
 	let made: Orchestrator[];
 
@@ -96,6 +98,7 @@ describe("the orchestrator, with sessions of its own making", () => {
 		pullStates = new Map();
 		stateReads = [];
 		refusedClosings = 0;
+		slowState = undefined;
 		sessionCatchUps = [];
 		checkReads = [];
 		made = [];
@@ -198,6 +201,7 @@ describe("the orchestrator, with sessions of its own making", () => {
 			text: async () => ({ title: "Add the docs", body: "PR-BODY-MARKER: the docs say how to run a task." }),
 			state: async pullRequest => {
 				stateReads.push(pullRequest);
+				await slowState;
 				return pullStates.get(pullRequest) ?? { state: "open" };
 			},
 			comment: async (pullRequest, body) => {
@@ -626,6 +630,22 @@ describe("the orchestrator, with sessions of its own making", () => {
 		expect(state("t-a")).toEqual({ state: "closed", outcome: "not_done", reason: "failed" });
 		o.pass();
 		expect(started()).toHaveLength(3);
+	});
+
+	test("closes a task whose unspent budget has money left but no tokens before its next session, as budget", async () => {
+		task("t-tokens");
+		failing.set("t-tokens", undefined);
+		const o = orchestrator();
+		await pass(o, "t-tokens");
+		await settle();
+		// Its first session spent all of its tokens, and next to none of its money.
+		record("model.reserved", "t-tokens", { reservation: "r", reserved_nano_usd: 1, reserved_tokens: 2_000_000 });
+		// Past the retry's delay.
+		clock = new Date(START.getTime() + 10 * 60_000);
+		o.pass();
+		await settle();
+		expect(state("t-tokens")).toEqual({ state: "closed", outcome: "not_done", reason: "budget" });
+		expect(started()).toEqual(["t-tokens"]);
 	});
 
 	test("waits a minute, then five, before retrying a failed session, so a passing failure doesn't close the task", async () => {
@@ -1386,6 +1406,111 @@ describe("the orchestrator, with sessions of its own making", () => {
 		expect(signals[0]?.aborted).toBe(true);
 	});
 
+	// A pull request's merge or close, read whatever its task is doing (decision 0007 §5).
+
+	test("reads a task's pull request before its next step: one closed since its session submitted closes the task, closed, and its gates are never read", async () => {
+		task("t-gone");
+		agents.set("t-gone", submitting(HEAD_1));
+		passingChecks(HEAD_1);
+		// An approver closes the pull request, and no watch has read it since.
+		pullStates.set(PR, { state: "closed" });
+		const o = orchestrator();
+		await until(o, () => stateOf("t-gone") === "closed");
+		expect(ofTask("t-gone", "change.closed")).toEqual([{ pull_request: PR }]);
+		expect(ofTask("t-gone", "task.closed")).toEqual([{ outcome: "not_done", reason: "closed", pull_request: PR }]);
+		for (let tries = 0; tries < 10; tries += 1) {
+			o.pass();
+			await Bun.sleep(2);
+		}
+		expect([checkReads, verifications(), stateReads]).toEqual([[], [], [PR]]);
+	});
+
+	test("reads the pull request again after each step: one closed while a rework session ran, which failed, gets no retry", async () => {
+		task("t-retry-gone");
+		let runs = 0;
+		// The work session submits a head whose gates fail; the rework session hangs until its sandbox exits.
+		agents.set("t-retry-gone", async spec => {
+			runs += 1;
+			if (runs > 1) await new Promise<never>(() => {});
+			record("change.submitted", spec.taskId, { commit: HEAD_1, pull_request: PR }, spec.laneId);
+		});
+		checks.set(HEAD_1, [checkRun("secret-scan", "success"), checkRun("checks", "failure", 2)]);
+		const o = orchestrator();
+		await until(o, () => sessions.get("t-retry-gone")?.spec.purpose === "rework");
+		pullStates.set(PR, { state: "closed" });
+		await end("t-retry-gone");
+		// Past the retry's delay.
+		clock = new Date(START.getTime() + 10 * 60_000);
+		await until(o, () => stateOf("t-retry-gone") === "closed");
+		expect(ofTask("t-retry-gone", "task.session_ended").map(payload => payload.reason)).toEqual(["submitted", "failed"]);
+		expect(ofTask("t-retry-gone", "task.closed")).toEqual([{ outcome: "not_done", reason: "closed", pull_request: PR }]);
+		expect(doerSessions("t-retry-gone")).toHaveLength(2);
+	});
+
+	test("reads the pull request again after a gate wait or a verification: one closed during either starts neither a rework nor another verification", async () => {
+		task("t-gates-gone");
+		agents.set("t-gates-gone", submitting(HEAD_1));
+		task("t-check-gone", "lane-0003");
+		agents.set("t-check-gone", async spec => void record("change.submitted", spec.taskId, { commit: HEAD_2, pull_request: `${PR}0` }, spec.laneId));
+		passingChecks(HEAD_2);
+		const o = orchestrator();
+		// t-gates-gone's gates haven't concluded; t-check-gone's verifier runs, and hangs.
+		await until(o, () => checkReads.includes(HEAD_1) && sessions.has("t-check-gone--v1"));
+		pullStates.set(PR, { state: "closed" });
+		pullStates.set(`${PR}0`, { state: "closed" });
+		// A gate fails, which would start a rework; the verifier's sandbox exits, which would start another verification after the delay.
+		checks.set(HEAD_1, [checkRun("secret-scan", "success"), checkRun("checks", "failure", 2)]);
+		await end("t-check-gone--v1");
+		clock = new Date(START.getTime() + 10 * 60_000);
+		await until(o, () => stateOf("t-gates-gone") === "closed" && stateOf("t-check-gone") === "closed");
+		expect([doerSessions("t-gates-gone").length, doerSessions("t-check-gone").length, verifications().map(spec => spec.taskId)]).toEqual([1, 1, ["t-check-gone--v1"]]);
+		expect(ofTask("t-check-gone", "verification.ended").map(payload => payload.reason)).toEqual(["failed"]);
+		for (const [id, pr] of [
+			["t-gates-gone", PR],
+			["t-check-gone", `${PR}0`],
+		] as const) {
+			expect(ofTask(id, "task.closed")).toEqual([{ outcome: "not_done", reason: "closed", pull_request: pr }]);
+		}
+	});
+
+	test("records a pull request closed while its task's gates are read, whose reads began before the wait, once, and ends the wait", async () => {
+		task("t-race");
+		agents.set("t-race", submitting(HEAD_1));
+		const o = orchestrator();
+		await until(o, () => stateOf("t-race") === "submitted");
+		// GitHub is slow to answer two watches' reads; meanwhile the task's gate wait starts.
+		const answer = Promise.withResolvers<void>();
+		slowState = answer.promise;
+		const watching = [o.watch(), o.watch()];
+		slowState = undefined;
+		await until(o, () => checkReads.length > 0);
+		pullStates.set(PR, { state: "closed" });
+		answer.resolve();
+		await Promise.all(watching);
+		expect(state("t-race")).toEqual({ state: "closed", outcome: "not_done", reason: "closed" });
+		expect([ofTask("t-race", "change.closed"), ofTask("t-race", "task.closed")]).toEqual([[{ pull_request: PR }], [{ outcome: "not_done", reason: "closed", pull_request: PR }]]);
+		// The gate wait polls the check runs on real timers, every millisecond: once ended, it reads them no more.
+		await Bun.sleep(20);
+		const reads = checkReads.length;
+		await Bun.sleep(20);
+		expect(checkReads).toHaveLength(reads);
+		expect(ofTask("t-race", "gate.result")).toEqual([]);
+	});
+
+	test("stops a task's verifier once its pull request is merged, and closes the task, merged", async () => {
+		task("t-judged");
+		agents.set("t-judged", submitting(HEAD_1));
+		passingChecks(HEAD_1);
+		const o = orchestrator();
+		await until(o, () => sessions.has("t-judged--v1"));
+		pullStates.set(PR, { state: "merged", mergeCommit: null });
+		await o.watch();
+		expect(state("t-judged")).toEqual({ state: "closed", outcome: "merged" });
+		await until(o, () => ofTask("t-judged", "verification.ended").length === 1);
+		expect(ofTask("t-judged", "verification.ended")[0]?.reason).toBe("closed");
+		expect(ofTask("t-judged", "verification.verdict")).toEqual([]);
+	});
+
 	// Branch sync (decision 0007 §5, build step 4; decision 0003 step 4), on a real repository.
 
 	/** These tests run real git, which a loaded CI runner can slow well past the default five seconds. */
@@ -1843,7 +1968,7 @@ describe("the orchestrator, with sessions of its own making", () => {
 		expect(stateReads).toHaveLength(reads);
 	}, GIT_TIMEOUT_MS);
 
-	test("reads no pull request's state while its task's session runs, and reads it once the session has ended", async () => {
+	test("a pull request merged while its task's conflict session runs is recorded at once: the task closes, merged, and the session is stopped", async () => {
 		withRepository();
 		repoTask("t-busy");
 		const o = orchestrator();
@@ -1854,15 +1979,109 @@ describe("the orchestrator, with sessions of its own making", () => {
 		await o.watch();
 		await eventually(o, () => sessions.get("t-busy")?.spec.purpose === "conflict");
 		pullStates.set(prOf("t-busy"), { state: "merged", mergeCommit: null });
-		const reads = stateReads.length;
-		await o.watch();
-		expect(stateReads).toHaveLength(reads);
-		expect(ofTask("t-busy", "change.merged")).toEqual([]);
-		// Once it has ended, the merge is read and recorded.
-		await end("t-busy");
 		await o.watch();
 		expect(ofTask("t-busy", "change.merged")).toEqual([{ pull_request: prOf("t-busy"), merge_commit: null }]);
 		expect(state("t-busy")).toEqual({ state: "closed", outcome: "merged" });
+		await eventually(o, () => ofTask("t-busy", "task.session_ended").length === 2);
+		expect(ofTask("t-busy", "task.session_ended").map(payload => payload.reason)).toEqual(["submitted", "closed"]);
+		await passes(o);
+		expect(doerSessions("t-busy")).toHaveLength(2);
+		expect(ofTask("t-busy", "task.closed")).toEqual([{ outcome: "merged" }]);
+	}, GIT_TIMEOUT_MS);
+
+	test("a pull request closed during a conflict session whose resolution was refused closes the task, closed, with no second pull request, gates or verification", async () => {
+		withRepository();
+		repoTask("t-probe");
+		const o = orchestrator();
+		await finish(o, "t-probe", pushing({ "docs/probe.md": "The task's line.\n" }));
+		moveMain({ "docs/probe.md": "Main's line.\n" });
+		// An approver closes the pull request while the conflict session works; submit_work refuses its resolution, and its turns end without a submission.
+		agents.set("t-probe", async spec => {
+			pullStates.set(prOf(spec.taskId), { state: "closed" });
+			record("change.refused", spec.taskId, { code: "pull_request_ended" }, spec.laneId);
+		});
+		await o.watch();
+		await eventually(o, () => stateOf("t-probe") === "closed");
+		expect(ofTask("t-probe", "task.session_ended").map(payload => payload.reason)).toEqual(["submitted", "no_submission"]);
+		expect(ofTask("t-probe", "change.closed")).toEqual([{ pull_request: prOf("t-probe") }]);
+		expect(ofTask("t-probe", "task.closed")).toEqual([{ outcome: "not_done", reason: "closed", pull_request: prOf("t-probe") }]);
+		await o.watch();
+		await passes(o);
+		expect([ofTask("t-probe", "change.submitted").length, doerSessions("t-probe").length, verifications().length]).toEqual([1, 2, 1]);
+		expect(comments.filter(comment => comment.body.startsWith("The factory closed task"))).toEqual([]);
+	}, GIT_TIMEOUT_MS);
+
+	test("a catch-up that finds main moved again since the watch runs once, not again until the next watch, and the task's conflict session starts", async () => {
+		withRepository();
+		repoTask("t-moved");
+		const o = orchestrator();
+		const head = await finish(o, "t-moved", pushing({ "docs/moved.md": "The task's line.\n" }));
+		moveMain({ "docs/other.md": "Another task's page.\n" });
+		await o.watch();
+		// main moves again, in a way that conflicts with the branch, before the catch-up fetches it.
+		const theirs = moveMain({ "docs/moved.md": "Main's line.\n" });
+		const opened = clones;
+		agents.set("t-moved", "hang");
+		await eventually(o, () => doerSessions("t-moved").length === 2);
+		await passes(o);
+		// One catch-up, with no session, opened the clone; none went through the conflict session.
+		expect([clones - opened, sessionCatchUps]).toEqual([1, []]);
+		expect(ofTask("t-moved", "change.conflicted")).toEqual([{ branch: "sf/t-moved", head, main: theirs, reason: "conflict" }]);
+		expect(doerSessions("t-moved")[1]?.purpose).toBe("conflict");
+	}, GIT_TIMEOUT_MS);
+
+	test("reads the pull request again after a catch-up: one closed while it ran starts no retry of the task's conflict session", async () => {
+		withRepository();
+		repoTask("t-caught");
+		const o = orchestrator();
+		await finish(o, "t-caught", pushing({ "docs/caught.md": "The task's line.\n" }));
+		moveMain({ "docs/caught.md": "Main's line.\n" });
+		agents.set("t-caught", "hang");
+		await o.watch();
+		await eventually(o, () => sessions.get("t-caught")?.spec.purpose === "conflict");
+		// The conflict session fails; its retry waits out its delay, its pull request read open.
+		await end("t-caught");
+		const reads = stateReads.length;
+		await eventually(o, () => stateReads.length > reads);
+		await settle();
+		// main moves again; the watch reads the pull request open, and an approver closes it before the catch-up.
+		moveMain({ "docs/other.md": "Another task's page.\n" });
+		await o.watch();
+		pullStates.set(prOf("t-caught"), { state: "closed" });
+		await eventually(o, () => ofTask("t-caught", "change.conflicted").length === 2);
+		clock = new Date(clock.getTime() + 10 * 60_000);
+		await eventually(o, () => stateOf("t-caught") === "closed");
+		expect(ofTask("t-caught", "task.session_ended").map(payload => payload.reason)).toEqual(["submitted", "failed"]);
+		expect(ofTask("t-caught", "task.closed")).toEqual([{ outcome: "not_done", reason: "closed", pull_request: prOf("t-caught") }]);
+	}, GIT_TIMEOUT_MS);
+
+	test("fetches no main for a repository whose only open pull requests are closed tasks', and still reads them", async () => {
+		withRepository();
+		repoTask("t-only");
+		agents.set("t-only", pushing({ "docs/only.md": "Only.\n" }));
+		agents.set("t-only--v1", judging(["not_checkable"], "passed", "NC"));
+		const o = orchestrator();
+		await eventually(o, () => stateOf("t-only") === "closed");
+		const [opened, reads] = [clones, stateReads.length];
+		await o.watch();
+		expect([clones - opened, stateReads.length - reads]).toEqual([0, 1]);
+	}, GIT_TIMEOUT_MS);
+
+	test("posts no closing comment GitHub refused once the pull request has been merged or closed", async () => {
+		withRepository();
+		repoTask("t-ended");
+		agents.set("t-ended", pushing({ "docs/ended.md": "Ended.\n" }));
+		agents.set("t-ended--v1", judging(["not_checkable"], "passed", "NC"));
+		refusedClosings = 1;
+		const o = orchestrator();
+		await eventually(o, () => stateOf("t-ended") === "closed" && refusedClosings === 0);
+		await settle();
+		pullStates.set(prOf("t-ended"), { state: "closed" });
+		await o.watch();
+		await o.watch();
+		expect(ofTask("t-ended", "change.closed")).toEqual([{ pull_request: prOf("t-ended") }]);
+		expect(comments.filter(comment => comment.body === closingComment("t-ended", "criteria"))).toEqual([]);
+		expect(ofTask("t-ended", "change.commented")).toEqual([]);
 	}, GIT_TIMEOUT_MS);
 
 	test("posts a closing comment GitHub refused at the next watch, once", async () => {

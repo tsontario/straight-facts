@@ -17,7 +17,8 @@ export function pullRequestEnded(log: EventLog, taskId: string): boolean {
 /**
  * The closing comment a not-done task's pull request still needs: the task's `task.closed`
  * names the pull request, its reason isn't `closed` (the pull request is closed already),
- * and no `change.commented` records the comment posted.
+ * no `change.commented` records the comment posted, and no `change.merged` or
+ * `change.closed` records the pull request ended, which a comment would come too late for.
  */
 export function pendingClosingComment(log: EventLog, taskId: string): { readonly pullRequest: string; readonly reason: string } | undefined {
 	let pending: { pullRequest: string; reason: string } | undefined;
@@ -25,7 +26,7 @@ export function pendingClosingComment(log: EventLog, taskId: string): { readonly
 		if (event.actor !== "control-plane" || !isRecord(event.payload)) continue;
 		const { outcome, reason, pull_request: pullRequest } = event.payload;
 		if (event.type === "task.closed" && pending === undefined && outcome === "not_done" && typeof reason === "string" && reason !== "closed" && typeof pullRequest === "string") pending = { pullRequest, reason };
-		if (event.type === "change.commented") return undefined;
+		if (event.type === "change.commented" || event.type === "change.merged" || event.type === "change.closed") return undefined;
 	}
 	return pending;
 }

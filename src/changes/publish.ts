@@ -16,12 +16,26 @@ import { safeConfig } from "./git";
 export interface Publisher {
 	/** Pushes `commit` to `branch` on the clone's remote, never forcing: the remote refuses anything but a fast-forward. */
 	push(clone: ControlClone, commit: string, branch: string): Promise<void>;
-	/** Opens the branch's pull request against `main`, or updates its title and body; returns its URL. */
+	/**
+	 * Opens the branch's pull request against `main`, or updates its title and body; returns
+	 * its URL. Throws `PullRequestEnded` if the branch's pull request was merged or closed:
+	 * a task has one pull request, and the factory opens no second (decision 0007 §5).
+	 */
 	pullRequest(branch: string, title: string, body: string): Promise<string>;
 }
 
 export class PublishError extends Error {
 	override readonly name = "PublishError";
+}
+
+/** The branch's pull request was merged or closed: the factory opens no second one for its task. */
+export class PullRequestEnded extends PublishError {
+	constructor(
+		readonly url: string,
+		readonly state: "merged" | "closed",
+	) {
+		super(`${url} was ${state}`);
+	}
 }
 
 /** The one remote the factory App publishes to. */
@@ -33,26 +47,29 @@ export const FACTORY_REMOTE = `https://github.com/${SOURCE_REPO}.git`;
  */
 const PUBLISH_SCOPE: TokenScope = { repo: SOURCE_REPO, permissions: { contents: "write", pull_requests: "write", metadata: "read" } };
 
-/** The factory App's publisher. */
-export function factoryPublisher(): Publisher {
+/** The factory App's publisher; `run` runs a `git` or `gh` command as the App, `asFactory` with the publishing scope by default. */
+export function factoryPublisher(run: (command: readonly string[]) => Promise<string> = publish): Publisher {
 	return {
 		async push(clone, commit, branch) {
 			// The checks ran against the clone's remote: that is where the work goes, and it must be ours.
 			if (clone.remote !== FACTORY_REMOTE) throw new PublishError(`the factory publishes only to ${FACTORY_REMOTE}, not ${clone.remote}`);
-			await publish(["git", ...safeConfig(false), "-C", clone.dir, "push", "--quiet", clone.remote, `${commit}:refs/heads/${branch}`]);
+			await run(["git", ...safeConfig(false), "-C", clone.dir, "push", "--quiet", clone.remote, `${commit}:refs/heads/${branch}`]);
 		},
 		async pullRequest(branch, title, body) {
 			const dir = await mkdtemp(join(tmpdir(), "sf-pr-"));
 			try {
 				const bodyFile = join(dir, "body.md");
 				await Bun.write(bodyFile, body);
-				const open: unknown = JSON.parse(await publish(["gh", "pr", "list", "--repo", SOURCE_REPO, "--head", branch, "--state", "open", "--json", "number,url"]));
-				const existing = Array.isArray(open) ? open.find(isRecord) : undefined;
-				if (existing && typeof existing.number === "number" && typeof existing.url === "string") {
-					await publish(["gh", "api", "-X", "PATCH", `repos/${SOURCE_REPO}/pulls/${existing.number}`, "-f", `title=${title}`, "-F", `body=@${bodyFile}`]);
-					return existing.url;
+				const listed: unknown = JSON.parse(await run(["gh", "pr", "list", "--repo", SOURCE_REPO, "--head", branch, "--state", "all", "--json", "number,url,state"]));
+				const found = (Array.isArray(listed) ? listed : []).filter(isRecord);
+				const open = found.find(pull => pull.state === "OPEN");
+				if (open && typeof open.number === "number" && typeof open.url === "string") {
+					await run(["gh", "api", "-X", "PATCH", `repos/${SOURCE_REPO}/pulls/${open.number}`, "-f", `title=${title}`, "-F", `body=@${bodyFile}`]);
+					return open.url;
 				}
-				return (await publish(["gh", "pr", "create", "--repo", SOURCE_REPO, "--head", branch, "--base", "main", "--title", title, "--body-file", bodyFile])).trim();
+				const ended = found.find(pull => typeof pull.url === "string");
+				if (ended && typeof ended.url === "string") throw new PullRequestEnded(ended.url, ended.state === "MERGED" ? "merged" : "closed");
+				return (await run(["gh", "pr", "create", "--repo", SOURCE_REPO, "--head", branch, "--base", "main", "--title", title, "--body-file", bodyFile])).trim();
 			} finally {
 				await rm(dir, { recursive: true, force: true });
 			}

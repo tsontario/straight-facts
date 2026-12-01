@@ -102,6 +102,7 @@ Actor: `control-plane`. Lane and task: both set.
 
 - `submitted`: a `change.submitted` by `control-plane` was recorded for the task after the session's `task.session_started`, whatever came after it;
 - `interrupted`, `lane_window` or `factory_window`: the orchestrator stopped the session, at its second SIGINT or SIGTERM, or because the lane's or the factory's wall-clock window closed;
+- `closed`: the orchestrator stopped the session because it found the task's pull request merged or closed (`change.merged`, `change.closed`), which closed the task;
 - `no_submission`: the agent's turn ended without a submission after one follow-up, and no approval request of the task's was open;
 - `deadline`: the launcher refused the launch with code `deadline`, or killed the sandbox at its deadline;
 - `halted`: the launcher refused the launch with code `halted`, stopped the sandbox for a halt, or the session ended while a halt covered the task's lane or repository;
@@ -231,7 +232,7 @@ Appended once the verifier session has stopped, or, with reason `lost`, when an 
 | Field | Present | Holds |
 | --- | --- | --- |
 | `verification`, `session` | always | As in `verification.started`. |
-| `reason` | always | `verdict`; `no_verdict` (its turn ended twice without one, after a follow-up); or, as `task.session_ended`'s are chosen, `deadline`, `budget`, `halted`, `failed`, `lost`, `interrupted`, `lane_window`, `factory_window` or `image_flagged`. After `halted`, `interrupted` or `image_flagged` the verification starts again on the same head; after `failed` or `lost`, too, up to the task's third such end. |
+| `reason` | always | `verdict`; `no_verdict` (its turn ended twice without one, after a follow-up); or, as `task.session_ended`'s are chosen, `deadline`, `budget`, `halted`, `failed`, `lost`, `interrupted`, `lane_window`, `factory_window`, `closed` or `image_flagged`. After `halted`, `interrupted` or `image_flagged` the verification starts again on the same head; after `failed` or `lost`, too, up to the task's third such end. |
 | `minutes` | always | The verifier session's minutes, from its `sandbox.started` to its `sandbox.stopped`. They don't count against the task's `deadline_minutes`. |
 | `run_minutes`, `runs` | always | The wall time and number of its recorded runs. |
 
@@ -447,6 +448,7 @@ Appended each time `submitWork` refuses a submission, whatever the reason; a ref
 - `lockfile`: a changed package file still names the sandbox's gateway.
 - `secret`: the scanner found a secret or personal data in the commits' changes or file names, in their messages, identities or headers, or in the pull request's title or body.
 - `not_fast_forward`: the task's branch exists and is not an ancestor of the commit to push.
+- `pull_request_ended`: the task's pull request was merged or closed, and the factory opens no second pull request for a task: the log records a `change.merged` or `change.closed` by `control-plane` for the task, checked before the work is exported; or the publisher, after the push, found the branch's pull requests on GitHub all merged or closed (the work is then on the branch, with no pull request opened).
 
 ### `change.pushed`
 
@@ -514,9 +516,9 @@ Appended when a catch-up finds the branch can't be brought up to date cleanly, a
 
 ### `change.merged`
 
-Source: [`src/orchestrator/orchestrator.ts`](../src/orchestrator/orchestrator.ts) (`Orchestrator.watch`).
+Source: [`src/orchestrator/orchestrator.ts`](../src/orchestrator/orchestrator.ts) (`Orchestrator.watch`, and before a task's step).
 
-Appended when the orchestrator, reading the task's pull request from GitHub every minute, finds it merged, a closed task's included. It reads a task's pull request only while none of the task's sessions, gate waits or catch-ups is under way, and stops reading it after this. A task still open is then closed, `merged` (`task.closed`), and gets no more catch-ups: its state is `closed`, `merged`, from this event on. A task already closed stays as it was closed. Actor: `control-plane`. Lane and task: both set.
+Appended when the orchestrator finds the task's pull request merged on GitHub, a closed task's included, whatever the task is doing: at `Orchestrator.watch`, every minute; before it takes a task's next step, which it takes only once a read made since the task's last step ended finds the pull request open; and before it closes a task whose session ended without submitting. It stops reading it after this. A task still open is then closed, `merged` (`task.closed`), and gets no more catch-ups: its state is `closed`, `merged`, from this event on; its running doer or verifier session is stopped, ending `closed`, and its gate wait ends. A task already closed stays as it was closed. Actor: `control-plane`. Lane and task: both set.
 
 | Field | Present | Holds |
 | --- | --- | --- |
@@ -525,9 +527,9 @@ Appended when the orchestrator, reading the task's pull request from GitHub ever
 
 ### `change.closed`
 
-Source: [`src/orchestrator/orchestrator.ts`](../src/orchestrator/orchestrator.ts) (`Orchestrator.watch`).
+Source: [`src/orchestrator/orchestrator.ts`](../src/orchestrator/orchestrator.ts) (`Orchestrator.watch`, and before a task's step).
 
-Appended when the orchestrator, reading the task's pull request as for `change.merged`, finds it closed without merging. It stops reading it after this. A task still open is then closed, `not_done`, reason `closed`, and gets no more catch-ups: its state is `closed`, `not_done`, reason `closed`, from this event on. A task already closed stays as it was closed. Actor: `control-plane`. Lane and task: both set.
+Appended when the orchestrator, reading the task's pull request as for `change.merged`, finds it closed without merging. It stops reading it after this. A task still open is then closed, `not_done`, reason `closed`, and gets no more catch-ups: its state is `closed`, `not_done`, reason `closed`, from this event on; its running session and gate wait stop as for `change.merged`. A task already closed stays as it was closed. Actor: `control-plane`. Lane and task: both set.
 
 | Field | Present | Holds |
 | --- | --- | --- |
@@ -537,7 +539,7 @@ Appended when the orchestrator, reading the task's pull request as for `change.m
 
 Source: [`src/orchestrator/orchestrator.ts`](../src/orchestrator/orchestrator.ts) (`#comment`).
 
-Appended once the factory's App has posted the closing comment on the pull request of a task closed `not_done`: the `pull_request` of its `task.closed`, for any reason but `closed`. The comment is the reason's fixed text (`closingComment` in [`src/orchestrator/branch-sync.ts`](../src/orchestrator/branch-sync.ts)), and says that the pull request stays open and is no longer brought up to date with `main`. The orchestrator posts it when it closes the task, and, until this event is recorded, again at each `Orchestrator.watch`, so a post GitHub refused is made again. Actor: `control-plane`. Lane and task: both set.
+Appended once the factory's App has posted the closing comment on the pull request of a task closed `not_done`: the `pull_request` of its `task.closed`, for any reason but `closed`. The comment is the reason's fixed text (`closingComment` in [`src/orchestrator/branch-sync.ts`](../src/orchestrator/branch-sync.ts)), and says that the pull request stays open and is no longer brought up to date with `main`. The orchestrator posts it when it closes the task, and, until this event, a `change.merged` or a `change.closed` is recorded, again at each `Orchestrator.watch`, so a post GitHub refused is made again, but none on a pull request already merged or closed. Actor: `control-plane`. Lane and task: both set.
 
 | Field | Present | Holds |
 | --- | --- | --- |

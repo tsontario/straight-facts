@@ -163,6 +163,16 @@ describe("a task's state, rebuilt from its recorded events", () => {
 		expect(after("task.session_ended", { reason: "submitted" })).toEqual({ state: "queued" });
 	});
 
+	test("forgets a conflict once the head moves: a session that submits again after a catch-up found its submission conflicted awaits its gates", () => {
+		recorded();
+		session(1);
+		submit(HEAD_A);
+		expect(after("change.conflicted", { head: HEAD_A, main: "c".repeat(40), reason: "conflict" })).toEqual({ state: "working" });
+		// The agent merges main and submits its resolution, in the same session.
+		submit(HEAD_B);
+		expect(after("task.session_ended", { reason: "submitted" })).toEqual({ state: "submitted" });
+	});
+
 	test("closes a task whose pull request was merged, or closed without merging, unless it was closed already", () => {
 		recorded();
 		session(1);

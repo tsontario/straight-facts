@@ -25,8 +25,9 @@ import { isRecord } from "../util/guards";
  * Why a doer session ended (decision 0007 §3): the agent submitted; its turn ended twice
  * without a submission; its minutes ran out; the model proxy refused its last call over
  * budget; a halt ended it; the launch failed or the runtime exited by itself; the
- * orchestrator crashed under it (`lost`); a second signal stopped it; or its lane's or
- * the factory's window closed; or the launcher refused it because the latest rescan report
+ * orchestrator crashed under it (`lost`); a second signal stopped it; its lane's or
+ * the factory's window closed; GitHub showed its task's pull request merged or closed
+ * (`closed`, decision 0007 §5); or the launcher refused it because the latest rescan report
  * doesn't clear its images (`image_flagged`), which is the infrastructure's state, not the task's.
  */
 export type SessionEnd =
@@ -40,10 +41,11 @@ export type SessionEnd =
 	| "interrupted"
 	| "lane_window"
 	| "factory_window"
+	| "closed"
 	| "image_flagged";
 
 /** What stopping a running session from outside says about why it ended. */
-export type StopCause = Extract<SessionEnd, "interrupted" | "lane_window" | "factory_window">;
+export type StopCause = Extract<SessionEnd, "interrupted" | "lane_window" | "factory_window" | "closed">;
 
 export interface SessionResult {
 	readonly reason: SessionEnd;
