@@ -32,9 +32,11 @@ import { VerifierPolicyError, loadVerifierPolicy } from "./verifier-policy";
  * keychain's password, and asks Anthropic whether the key is accepted for each model in the
  * price policy. It runs the approvals pass, as `bun src/approvals/cli.ts watch` does, every
  * 30 seconds. It reads a task's gates from GitHub Actions' check runs and posts verdicts on
- * pull requests as the factory's App (`src/orchestrator/github.ts`). The first SIGINT or
- * SIGTERM stops it starting sessions and waits for the running ones to end; a second stops
- * them at once.
+ * pull requests as the factory's App (`src/orchestrator/github.ts`). Every minute it fetches
+ * `main` into its clone and catches up each open pull request's branch, and reads each
+ * task's pull request's state, recording its merge or close (decision 0007 §5). The first
+ * SIGINT or SIGTERM stops it starting sessions and catch-ups and waits for the running ones
+ * to end; a second stops the sessions at once.
  *
  * `record` checks the task file (`src/orchestrator/task-file.ts` describes it) and, if
  * the task passes, appends `task.recorded` to the event log under the approver's roster

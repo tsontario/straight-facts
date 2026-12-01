@@ -169,9 +169,9 @@ export interface Session<S extends AgentSession = AgentSession> {
 	/**
 	 * Tries a clean catch-up of the task's branch with `main` (decision 0003 §4), in the
 	 * task's queue with its submissions and deliveries, and hands the merge back to the
-	 * sandbox while the session runs. Nothing calls it automatically yet: noticing that
-	 * `main` has moved belongs to the orchestrator (decision 0003 §4, build step 4). A
-	 * verifier session has no branch of its own, and rejects.
+	 * sandbox while the session runs. The orchestrator calls it once `main` or the branch
+	 * has moved while the task's doer session runs (decision 0007 §5), and catches a task
+	 * with no session up itself. A verifier session has no branch of its own, and rejects.
 	 */
 	catchUp(): Promise<CatchUpOutcome>;
 	/** What the workspace was filled from: the base, or the task's branch at `head`, with `main` at `refs/sf/main`. */

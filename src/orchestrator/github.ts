@@ -4,14 +4,14 @@ import { isRecord } from "../util/guards";
 
 /**
  * What the orchestrator reads from and writes to a task's repository on GitHub for its
- * gates and verification (decision 0007 §4), as the factory's GitHub App (L-0031), each
- * with a token for that repository and only the permissions it needs:
+ * gates, verification and branch sync (decision 0007 §4, §5), as the factory's GitHub App
+ * (L-0031), each with a token for that repository and only the permissions it needs:
  *
  * - the conclusions of the check runs GitHub Actions reported on a commit, with "Checks"
  *   read, a scope of its own: the control plane's publishing scope doesn't include it;
- * - a pull request's title and body, which the verifier gets as the doer's claims, and
- *   the comments the verdicts are posted as, with "Pull requests" write, which the
- *   publishing scope has too.
+ * - a pull request's title and body, which the verifier gets as the doer's claims; its
+ *   state, open, merged or closed; and the comments the verdicts and a not-done task's
+ *   closing are posted as, with "Pull requests" write, which the publishing scope has too.
  */
 
 /** One check run on a commit, as GitHub reports it. */
@@ -24,11 +24,16 @@ export interface CheckRun {
 	readonly conclusion: string | null;
 }
 
+/** A pull request's state on GitHub: open, merged with its merge commit, or closed without merging. */
+export type PullRequestState = { readonly state: "open" } | { readonly state: "merged"; readonly mergeCommit: string | null } | { readonly state: "closed" };
+
 export interface PullRequests {
 	/** The check runs GitHub Actions reported on `head`, the newest of each name. */
 	checkRuns(head: string): Promise<readonly CheckRun[]>;
 	/** The pull request's title and body as GitHub has them now. */
 	text(pullRequest: string): Promise<{ readonly title: string; readonly body: string }>;
+	/** Whether the pull request is open, merged or closed, as GitHub has it now. */
+	state(pullRequest: string): Promise<PullRequestState>;
 	/** Posts `body` as a comment on the pull request; returns the comment's id and link. */
 	comment(pullRequest: string, body: string): Promise<{ readonly id: number; readonly url: string }>;
 	/** A comment's body as GitHub has it now, by id; undefined if there is no such comment. */
@@ -66,6 +71,13 @@ export function latestActionsRuns(listing: unknown): CheckRun[] {
 	return [...latest.values()];
 }
 
+/** A pull request's state, from GitHub's pull request object: `merged` once merged, whatever else it says; then its `state`. */
+export function pullRequestState(found: unknown): PullRequestState {
+	if (!isRecord(found) || (found.state !== "open" && found.state !== "closed")) throw new GitHubError("GitHub returned a pull request without its state");
+	if (found.merged === true) return { state: "merged", mergeCommit: typeof found.merge_commit_sha === "string" ? found.merge_commit_sha : null };
+	return found.state === "open" ? { state: "open" } : { state: "closed" };
+}
+
 /** The factory App's view of `repo`'s pull requests and check runs. */
 export function githubPullRequests(repo: string): PullRequests {
 	const checks: TokenScope = { repo, permissions: { checks: "read", metadata: "read" } };
@@ -97,6 +109,9 @@ export function githubPullRequests(repo: string): PullRequests {
 			const found = await json(await request(pulls, "GET", `/pulls/${pullRequestNumber(repo, pullRequest)}`), `pull request ${pullRequest}`);
 			if (typeof found.title !== "string") throw new GitHubError(`GitHub returned pull request ${pullRequest} without its title`);
 			return { title: found.title, body: typeof found.body === "string" ? found.body : "" };
+		},
+		async state(pullRequest) {
+			return pullRequestState(await json(await request(pulls, "GET", `/pulls/${pullRequestNumber(repo, pullRequest)}`), `pull request ${pullRequest}`));
 		},
 		async comment(pullRequest, body) {
 			const found = await json(await request(pulls, "POST", `/issues/${pullRequestNumber(repo, pullRequest)}/comments`, { body }), `pull request ${pullRequest}`);

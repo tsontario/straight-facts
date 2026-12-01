@@ -1,7 +1,7 @@
 # 0003: Keeping task branches current with main
 
 - **Status:** accepted when merged.
-- **Level:** policy. It extends the submission rules of [decision 0002](0002-containment-runtime.md) §5 and stays within [L-0006](../../laws/L-0006-reserved-actions.md) §1.1: nothing it adds rewrites or deletes history. §2 is built in `submit_work` (`src/changes/submit.ts`), §3 in `update_from_main` (`src/changes/update.ts`), and §4 in `catchUp` (`src/changes/catch-up.ts`), which a launched session offers but nothing calls yet, since noticing that `main` has moved belongs to the orchestrator; nothing else described here exists yet.
+- **Level:** policy. It extends the submission rules of [decision 0002](0002-containment-runtime.md) §5 and stays within [L-0006](../../laws/L-0006-reserved-actions.md) §1.1: nothing it adds rewrites or deletes history. §2 is built in `submit_work` (`src/changes/submit.ts`), §3 in `update_from_main` (`src/changes/update.ts`), and §4 in `catchUp` (`src/changes/catch-up.ts`), which the orchestrator (`src/orchestrator/orchestrator.ts`) calls for every task with an open pull request once `main`, which it fetches every minute, or the task's branch has moved, as [decision 0007](0007-orchestrator.md) §5 describes. §5 is built in the launcher (`src/launcher/launcher.ts`), which fills every session after a task's first from the task's branch once it has been pushed, and in the orchestrator's `conflict` sessions. §6 is left to the approver: nothing builds it.
 
 ## Context
 

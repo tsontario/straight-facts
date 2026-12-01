@@ -115,7 +115,7 @@ describe("refusing a task before anything starts", () => {
 				return report;
 			},
 			clone: async () => unused(),
-			publisher: { push: unused, pullRequest: unused },
+			publisher: { push: unused, pullRequest: unused, endedPullRequest: unused },
 			scanner: { commits: unused, text: unused },
 			approvals: { open: unused, commentsSince: unused, comment: unused, issue: unused, reply: unused, close: unused },
 		};
@@ -462,7 +462,7 @@ describe.skipIf(!dockerAvailable)("a session started by the launcher", () => {
 			images,
 			rescanReport: async () => report,
 			clone: repo => ControlClone.open(join(clones, `${repo}.git`), seeded.remote),
-			publisher: { push: unused, pullRequest: unused },
+			publisher: { push: unused, pullRequest: unused, endedPullRequest: unused },
 			scanner: { commits: unused, text: unused },
 			approvals: issues,
 		};
@@ -687,6 +687,7 @@ describe.skipIf(!dockerAvailable)("a session started by the launcher", () => {
 				pullRequests.push({ branch, body });
 				return "https://example.invalid/pull/1";
 			},
+			endedPullRequest: async () => undefined,
 		};
 		const session = await launchTask({ ...plane, publisher, scanner: await betterleaks() }, task);
 		const published = (): string => sh(remote, ["rev-parse", `refs/heads/sf/${taskId}`]);
@@ -750,6 +751,7 @@ describe.skipIf(!dockerAvailable)("a session started by the launcher", () => {
 				await target.run(["push", "--quiet", target.remote, `${commit}:refs/heads/${branch}`]);
 			},
 			pullRequest: async () => "https://example.invalid/pull/2",
+			endedPullRequest: async () => undefined,
 		};
 		const session = await launchTask({ ...plane, publisher, scanner: await betterleaks() }, task);
 		const published = (): string => sh(remote, ["rev-parse", `refs/heads/sf/${taskId}`]);
