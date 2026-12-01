@@ -619,7 +619,7 @@ describe.skipIf(!dockerAvailable)("the console and a running sandbox", () => {
 		const console = serve();
 		await Bun.write(join(root, "lanes/0001-alpha.md"), "---\nid: lane-a\nbudget: [not, a, budget\n---\n");
 		const floorPage = await get(console, "/");
-		expect([floorPage.status, floorPage.body.includes("The factory&#39;s state can&#39;t be read"), floorPage.body.includes("The Stop page still raises a halt.")]).toEqual([500, true, true]);
+		expect([floorPage.status, floorPage.body.includes("The factory&#39;s state can&#39;t be read"), floorPage.body.includes("The Stop page says whether a halt can still be raised."), floorPage.body.includes("still raises a halt")]).toEqual([500, true, true, false]);
 		const page = await get(console, "/stop");
 		expect(page.status).toBe(200);
 		expect(page.body).toContain("The checkout can't be read (");

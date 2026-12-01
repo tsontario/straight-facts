@@ -192,7 +192,7 @@ export function startConsole(options: ConsoleOptions): RunningConsole {
 	}
 
 	function faultPage(at: number | undefined, message: string): Html {
-		return errorPage({ floor: undefined, at, fault: message }, "The factory's state can't be read", `${message}. Nothing on this console shows the factory until it can be read. The Stop page still raises a halt.`);
+		return errorPage({ floor: undefined, at, fault: message }, "The factory's state can't be read", `${message}. Nothing on this console shows the factory until it can be read. The Stop page says whether a halt can still be raised.`);
 	}
 
 	/**
