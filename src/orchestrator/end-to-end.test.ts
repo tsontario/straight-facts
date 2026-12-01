@@ -239,9 +239,8 @@ describe.skipIf(!dockerAvailable)("tasks run by the orchestrator through the con
 	test("runs two recorded tasks at once, end to end: recorded, started, submitted through the shared clone, each step an event", async () => {
 		const ids = [`e2e-a-${process.pid}`, `e2e-b-${process.pid}`];
 		script = committer(text => text.includes("## Acceptance criteria"));
-		// Recorded one after the other, as two `record` commands would be; their sessions run at once.
-		for (const id of ids) await record(plane, parseTaskFile(taskToml(model, { id }, { money_usd: 1000, tokens: 1_000_000_000 })), checks);
-		const results = await Promise.all(ids.map(id => follow(id)));
+		// Recorded at once, on a state directory with no clone yet: both create it.
+		const results = await Promise.all(ids.map(id => run(id)));
 		for (const [index, taskId] of ids.entries()) {
 			const result = results[index];
 			expect(result?.outcome).toBe("submitted");

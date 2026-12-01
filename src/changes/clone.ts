@@ -1,5 +1,5 @@
-import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { dirname, isAbsolute, join } from "node:path";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import { git, gitOk, GitError } from "./git";
 
 /**
@@ -16,6 +16,12 @@ import { git, gitOk, GitError } from "./git";
  * - Limit: two waiters that find the same dead holder at once can both remove the lock;
  *   the second can then remove the first's new one, and their fetches overlap, as every
  *   fetch could before the lock.
+ *
+ * A clone is created whole, then renamed into place, so processes that open the same new
+ * clone at once, two `record` commands on a fresh state directory say, never see one half
+ * made: each makes a bare repository in a fresh directory beside it and renames it to the
+ * clone's path. Renaming a directory onto one that holds anything fails, so the first
+ * rename wins; the others remove their own and open the winner's.
  */
 
 const SHA = /^[0-9a-f]{40}$/;
@@ -41,10 +47,7 @@ export class ControlClone {
 	/** Opens the clone at `dir`, creating an empty bare repository there if there is none. */
 	static async open(dir: string, remote: string, options: CloneOptions = {}): Promise<ControlClone> {
 		if (!remote.startsWith("https://") && !isAbsolute(remote)) throw new GitError(`a remote must be an https:// URL or an absolute path, not ${JSON.stringify(remote)}`);
-		if (!existsSync(join(dir, "HEAD"))) {
-			mkdirSync(dirname(dir), { recursive: true });
-			await gitOk(dirname(dir), ["init", "--bare", "--quiet", dir]);
-		}
+		if (!existsSync(join(dir, "HEAD"))) await create(dir);
 		return new ControlClone(dir, remote, options.lockWaitMs ?? LOCK_WAIT_MS);
 	}
 
@@ -126,6 +129,26 @@ export class ControlClone {
 	async show(commit: string, path: string): Promise<string | undefined> {
 		const result = await git(this.dir, ["cat-file", "blob", `${commit}:${path}`], { allowFile: this.#local });
 		return result.code === 0 ? result.stdout : undefined;
+	}
+}
+
+/**
+ * Creates an empty bare repository at `dir`: made in a fresh directory beside it, then
+ * renamed into place. If another process's rename got there first, this one's is removed
+ * and the existing clone kept, once git reads it as a bare repository.
+ */
+async function create(dir: string): Promise<void> {
+	mkdirSync(dirname(dir), { recursive: true });
+	const fresh = mkdtempSync(join(dirname(dir), `.${basename(dir)}.new-`));
+	try {
+		await gitOk(dirname(dir), ["init", "--bare", "--quiet", fresh]);
+		renameSync(fresh, dir);
+	} catch (error) {
+		rmSync(fresh, { recursive: true, force: true });
+		const lost = error instanceof Error && "code" in error && (error.code === "ENOTEMPTY" || error.code === "EEXIST");
+		if (!lost) throw error;
+		const bare = await git(dir, ["rev-parse", "--is-bare-repository"]);
+		if (bare.code !== 0 || bare.stdout.trim() !== "true") throw new GitError(`${dir} exists and is not a bare repository`);
 	}
 }
 
