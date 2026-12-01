@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ControlClone } from "../changes/clone";
 import { betterleaks, type Scanner } from "../changes/scan";
-import { EventLog } from "../event-log/event-log";
+import { EventLog, type EventInput } from "../event-log/event-log";
 import type { LaneCharter, Window } from "../model-proxy/budgets";
 import { loadPricePolicy, type Amount } from "../model-proxy/policy";
 import { loadTaxonomy, type Taxonomy } from "../tasks/taxonomy";
@@ -135,7 +135,6 @@ describe("recording a task", () => {
 	});
 
 	test("records a task it lets through as task.recorded, under the approver's handle, and nothing else", async () => {
-		const before = Date.now();
 		const { code, added } = await attempt(taskToml({ acceptance: ["one", "two"] }, { money_usd: 2.5, tokens: 300_000 }));
 		expect(code).toBeUndefined();
 		expect(structuredClone(added)).toEqual([
@@ -150,17 +149,13 @@ describe("recording a task", () => {
 					base: seeded.main,
 					model,
 					budget: { money_usd: 2.5, tokens: 300_000 },
-					deadline: expect.any(String),
+					// The minutes its sessions may run (decision 0007 §2), not a date: it may run long after it is recorded.
+					deadline_minutes: 10,
 					acceptance: ["one", "two"],
 					instructions: "Write docs/hand-run.md.\n",
 				},
 			],
 		]);
-		// The deadline is the recording's time plus the task's 10 minutes.
-		const payload = added[0]?.[4] as { deadline: string };
-		const deadline = Date.parse(payload.deadline);
-		expect(deadline).toBeGreaterThanOrEqual(before + 10 * 60_000);
-		expect(deadline).toBeLessThanOrEqual(Date.now() + 10 * 60_000);
 		// A base given as a commit on main is kept.
 		expect((await attempt(taskToml({ id: "t-docs-0002", base: seeded.main }))).added[0]?.[4]).toMatchObject({ base: seeded.main });
 	});
@@ -180,6 +175,42 @@ describe("recording a task", () => {
 		})();
 		expect((refused as TaskRefused).code).toBe("reused_id");
 		expect([...log.read()].map(event => event.type)).toEqual(["task.recorded", "task.refused"]);
+	});
+
+	test("refuses a task whose id another command records between its check and its record, recording it once", async () => {
+		const checked = await checkTask(plane, parseTaskFile(taskToml()), options);
+		// Another process, on its own connection, records the same id just before this one writes.
+		const rival = EventLog.open(join(dir, "events.sqlite"));
+		let raced = false;
+		const race = (input: EventInput): void => {
+			if (raced || input.type !== "task.recorded") return;
+			raced = true;
+			rival.append({ type: "task.recorded", actor: "@approver", task: "t-docs-0001", lane: "lane-0002", payload: {} });
+		};
+		const append = log.append.bind(log);
+		const appendIf = log.appendIf.bind(log);
+		log.append = input => {
+			race(input);
+			return append(input);
+		};
+		log.appendIf = (input, holds) => {
+			race(input);
+			return appendIf(input, holds);
+		};
+		const refused = (() => {
+			try {
+				recordTask(log, checked);
+			} catch (caught) {
+				return caught;
+			}
+		})();
+		rival.close();
+		expect(raced).toBe(true);
+		expect((refused as TaskRefused).code).toBe("reused_id");
+		expect([...log.read()].map(event => [event.type, event.actor])).toEqual([
+			["task.recorded", "@approver"],
+			["task.refused", "control-plane"],
+		]);
 	});
 
 	test("records nothing for an operator who is not on the roster", async () => {

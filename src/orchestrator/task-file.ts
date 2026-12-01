@@ -13,7 +13,7 @@ import { ID_PATTERN } from "../util/ids";
  *   kind = "docs"                # a kind declared in tasks/taxonomy.toml
  *   base = "main"                # "main", resolved when the task is recorded, or a commit on main
  *   model = "<model id>"         # a model in the price policy
- *   deadline_minutes = 60        # at most 24 days
+ *   deadline_minutes = 60        # the minutes its sessions may run: at most 24 days
  *   acceptance = [               # at least one, each checkable (L-0019)
  *     "docs/x.md explains ...",
  *   ]

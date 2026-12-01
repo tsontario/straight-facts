@@ -141,7 +141,7 @@ describe("running a checked task, up to its session", () => {
 		expect(payloads(log, "task.recorded", "t-fresh")).toHaveLength(1);
 		expect(payloads(log, "task.run_ended", "t-fresh")).toEqual([{ reason: "failed", pull_request: null, follow_ups: 0 }]);
 		// A hand run is the task's one session: nothing runs it again.
-		expect(taskState(log, "t-fresh")).toEqual({ state: "closed", outcome: "not_done", reason: "failed" });
+		expect(taskState(log, plane.approvers, "t-fresh")).toEqual({ state: "closed", outcome: "not_done", reason: "failed" });
 	});
 
 	test("refuses, recording only the refusal, a task whose id another run recorded after the task was checked", async () => {
@@ -198,7 +198,7 @@ describe("running a checked task, up to its session", () => {
 		expect(summary(result)).toStartWith("task t-during: interrupted\n");
 		expect(ofTask(log, "t-during").map(event => event.type)).toEqual(["task.recorded", "task.run_ended"]);
 		expect(payloads(log, "task.run_ended", "t-during")).toEqual([{ reason: "interrupted", pull_request: null, follow_ups: 0 }]);
-		expect(taskState(log, "t-during")).toEqual({ state: "closed", outcome: "not_done", reason: "interrupted" });
+		expect(taskState(log, plane.approvers, "t-during")).toEqual({ state: "closed", outcome: "not_done", reason: "interrupted" });
 	});
 });
 
@@ -387,10 +387,15 @@ describe.skipIf(!dockerAvailable)("a task run by hand through the containment", 
 			base: main,
 			model,
 			budget: { money_usd: 1000, tokens: 1_000_000_000 },
-			deadline: expect.any(String),
+			// Minutes, not a date: its session's deadline is set when it is launched.
+			deadline_minutes: 10,
 			acceptance: ["docs/hand-run.md exists and says how to run a task by hand"],
 			instructions: "Write docs/hand-run.md.\n",
 		});
+		const started = events(taskId).find(event => event.type === "sandbox.started");
+		const launchDeadline = Date.parse(String(isRecord(started?.payload) ? started.payload.deadline : ""));
+		expect(launchDeadline - Date.parse(record?.ts ?? "")).toBeGreaterThanOrEqual(10 * 60_000);
+		expect(launchDeadline - Date.parse(started?.ts ?? "")).toBeLessThanOrEqual(10 * 60_000);
 		expect(told.some(text => text.includes(`/workspace is the repository ${REPO}, on the branch sf/${taskId}, at commit ${main}`) && text.includes("1. docs/hand-run.md exists"))).toBe(true);
 		expect(recorded("task.run_ended", taskId)).toEqual([{ reason: "submitted", pull_request: "https://example.invalid/pull/1", follow_ups: 0 }]);
 		expect(recorded("sandbox.stopped", taskId)).toEqual([{ reason: "stopped", exit_code: expect.any(Number), wall_ms: expect.any(Number) }]);
@@ -398,7 +403,7 @@ describe.skipIf(!dockerAvailable)("a task run by hand through the containment", 
 		expect(sh(remote, ["show", `refs/heads/sf/${taskId}:docs/hand-run.md`])).toBe("Run a task by hand with bun src/launcher/run.ts.");
 		expect(containers(taskId)).toBe("");
 		// Submitted, awaiting its gates and verification: a hand run has no later session.
-		expect(taskState(plane.log, taskId)).toEqual({ state: "submitted" });
+		expect(taskState(plane.log, plane.approvers, taskId)).toEqual({ state: "submitted" });
 	}, 300_000);
 
 	test("sends one follow-up when the agent's turn ends without a submission, then ends the run as not submitted", async () => {
@@ -419,7 +424,7 @@ describe.skipIf(!dockerAvailable)("a task run by hand through the containment", 
 		expect(told.slice(before).filter(text => text.includes(FOLLOW_UP))).toHaveLength(1);
 		expect(recorded("task.run_ended", taskId)).toEqual([{ reason: "no_submission", pull_request: null, follow_ups: 1 }]);
 		expect(containers(taskId)).toBe("");
-		expect(taskState(plane.log, taskId)).toEqual({ state: "closed", outcome: "not_done", reason: "no_submission" });
+		expect(taskState(plane.log, plane.approvers, taskId)).toEqual({ state: "closed", outcome: "not_done", reason: "no_submission" });
 	}, 300_000);
 
 	test("waits while the agent's approval request is open, and goes on once the approved action is carried out", async () => {

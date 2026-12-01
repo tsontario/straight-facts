@@ -254,6 +254,50 @@ log.close();
 		expect(log.verify()).toEqual({ ok: true, count: 1 });
 		log.close();
 	});
+
+	test("appends an event only if the check holds, and records nothing when it doesn't", () => {
+		const log = EventLog.open(path);
+		const [first, second] = sample as [EventInput, EventInput];
+		log.append(first);
+		const seen: number[] = [];
+		const unused = (current: EventLog): boolean => {
+			seen.push([...current.read()].length);
+			return ![...current.read()].some(event => event.task === "task-1");
+		};
+		const appended = log.appendIf(second, unused);
+		expect(appended?.seq).toBe(2);
+		expect(log.appendIf(second, unused)).toBeUndefined();
+		// The check saw the log as it stood each time; the refused append left it unchanged.
+		expect(seen).toEqual([1, 2]);
+		expect([...log.read()].map(event => event.type)).toEqual(["lane.opened", "task.started"]);
+		expect(log.verify()).toEqual({ ok: true, count: 2 });
+		// An invalid event is refused before the check runs.
+		expect(() => log.appendIf({ ...second, type: "Bad" }, () => true)).toThrow(EventLogError);
+		expect(seen).toEqual([1, 2]);
+		log.close();
+	});
+
+	test("holds the log's write lock while the check runs, so no other connection appends between the check and the append", () => {
+		const log = EventLog.open(path);
+		const other = new Database(path);
+		other.run("PRAGMA busy_timeout = 0");
+		let blocked: unknown;
+		log.appendIf(sample[0] as EventInput, () => {
+			try {
+				other.run("BEGIN IMMEDIATE");
+				other.run("ROLLBACK");
+			} catch (error) {
+				blocked = error;
+			}
+			return true;
+		});
+		expect(String(blocked)).toMatch(/database is locked|busy/i);
+		// Once the append is done, the other connection can write again.
+		other.run("BEGIN IMMEDIATE");
+		other.run("ROLLBACK");
+		other.close();
+		log.close();
+	});
 });
 
 describe("canonicalJson", () => {

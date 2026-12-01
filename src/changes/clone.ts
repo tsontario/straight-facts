@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
 import { git, gitOk, GitError } from "./git";
 
@@ -6,25 +6,43 @@ import { git, gitOk, GitError } from "./git";
  * The control plane's own clone of a task's repository (decision 0002 §5): bare, so no
  * work tree is ever checked out and no repository content is ever run, and fetched only
  * from the repository's fixed remote or from a bundle the control plane itself wrote.
+ *
+ * Fetches into a clone are serialized, across processes, by the lock file
+ * `sf-fetch.lock` in it: `record` and a session's `submit_work` or catch-up can fetch into
+ * the same clone at once. The lock holds the process id of its holder; a lock whose holder
+ * no longer runs is removed. A fetch waits for the lock for at most `lockWaitMs`, two
+ * minutes by default, then fails, naming the lock file.
+ * - Limit: two waiters that find the same dead holder at once can both remove the lock;
+ *   the second can then remove the first's new one, and their fetches overlap, as every
+ *   fetch could before the lock.
  */
 
 const SHA = /^[0-9a-f]{40}$/;
+const FETCH_LOCK = "sf-fetch.lock";
+const LOCK_WAIT_MS = 120_000;
+const LOCK_POLL_MS = 25;
+
+export interface CloneOptions {
+	/** How long a fetch waits for another's lock; two minutes by default. */
+	readonly lockWaitMs?: number;
+}
 
 export class ControlClone {
 	private constructor(
 		readonly dir: string,
 		/** The repository's fixed remote: an `https://` URL, or a local path in tests. */
 		readonly remote: string,
+		private readonly lockWaitMs: number,
 	) {}
 
 	/** Opens the clone at `dir`, creating an empty bare repository there if there is none. */
-	static async open(dir: string, remote: string): Promise<ControlClone> {
+	static async open(dir: string, remote: string, options: CloneOptions = {}): Promise<ControlClone> {
 		if (!remote.startsWith("https://") && !isAbsolute(remote)) throw new GitError(`a remote must be an https:// URL or an absolute path, not ${JSON.stringify(remote)}`);
 		if (!existsSync(join(dir, "HEAD"))) {
 			mkdirSync(dirname(dir), { recursive: true });
 			await gitOk(dirname(dir), ["init", "--bare", "--quiet", dir]);
 		}
-		return new ControlClone(dir, remote);
+		return new ControlClone(dir, remote, options.lockWaitMs ?? LOCK_WAIT_MS);
 	}
 
 	/** Whether the remote is reached through git's local file transport (tests only). */
@@ -40,7 +58,7 @@ export class ControlClone {
 	async fetchBranch(branch: string, ref: string): Promise<string | undefined> {
 		const listed = await this.run(["ls-remote", "--heads", this.remote, `refs/heads/${branch}`]);
 		if (listed.trim() === "") return undefined;
-		await this.run(["fetch", "--quiet", "--no-tags", this.remote, `+refs/heads/${branch}:${ref}`]);
+		await this.#fetching(() => this.run(["fetch", "--quiet", "--no-tags", this.remote, `+refs/heads/${branch}:${ref}`]));
 		return this.commit(ref);
 	}
 
@@ -64,8 +82,33 @@ export class ControlClone {
 
 	/** Fetches a bundle's `HEAD` into `ref` and returns its commit. The bundle is a file the control plane wrote. */
 	async fetchBundle(file: string, ref: string): Promise<string> {
-		await this.run(["fetch", "--quiet", "--no-tags", file, `+HEAD:${ref}`], { allowFile: true });
+		await this.#fetching(() => this.run(["fetch", "--quiet", "--no-tags", file, `+HEAD:${ref}`], { allowFile: true }));
 		return this.commit(ref);
+	}
+
+	/** Runs `work` holding the clone's fetch lock, taken once no running process holds it. */
+	async #fetching<T>(work: () => Promise<T>): Promise<T> {
+		const path = join(this.dir, FETCH_LOCK);
+		const until = Date.now() + this.lockWaitMs;
+		for (;;) {
+			try {
+				writeFileSync(path, `${process.pid}\n`, { flag: "wx" });
+				break;
+			} catch (error) {
+				if (!(error instanceof Error && "code" in error && error.code === "EEXIST")) throw error;
+			}
+			if (!holderRuns(path)) {
+				rmSync(path, { force: true });
+				continue;
+			}
+			if (Date.now() >= until) throw new GitError(`another fetch into ${this.dir} has held ${path} for ${this.lockWaitMs / 1000}s; if no fetch is going, remove that file`);
+			await Bun.sleep(LOCK_POLL_MS);
+		}
+		try {
+			return await work();
+		} finally {
+			rmSync(path, { force: true });
+		}
 	}
 
 	/**
@@ -85,5 +128,27 @@ export class ControlClone {
 	async show(commit: string, path: string): Promise<string | undefined> {
 		const result = await git(this.dir, ["cat-file", "blob", `${commit}:${path}`], { allowFile: this.#local });
 		return result.code === 0 ? result.stdout : undefined;
+	}
+}
+
+/**
+ * Whether the process a lock file names still runs. A file without a process id is taken
+ * as held: its holder may be writing it.
+ */
+function holderRuns(path: string): boolean {
+	let pid: number;
+	try {
+		pid = Number.parseInt(readFileSync(path, "utf8"), 10);
+	} catch {
+		// Released meanwhile: not held.
+		return false;
+	}
+	if (!Number.isInteger(pid) || pid <= 0) return true;
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (error) {
+		// EPERM: the process runs, under another user.
+		return !(error instanceof Error && "code" in error && error.code === "ESRCH");
 	}
 }

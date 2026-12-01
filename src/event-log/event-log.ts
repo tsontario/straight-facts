@@ -120,34 +120,40 @@ export class EventLog {
 
 	/** Validates and appends one event, chaining it to the newest event. */
 	append(input: EventInput): LoggedEvent {
-		validate(input);
-		const payloadJson = canonicalJson(input.payload);
-		// Hash what is stored, not the caller's object, so the hash and the stored text cannot drift apart.
-		const payload = JSON.parse(payloadJson) as JsonValue;
-		const insert = this.#db.transaction((): LoggedEvent => {
-			const last = this.#db
-				.query<{ seq: number; hash: string }, []>("SELECT seq, hash FROM events ORDER BY seq DESC LIMIT 1")
-				.get();
-			const event: UnhashedEvent = {
-				seq: (last?.seq ?? 0) + 1,
-				id: this.#newId(),
-				ts: this.#now().toISOString(),
-				type: input.type,
-				actor: input.actor,
-				lane: input.lane ?? null,
-				task: input.task ?? null,
-				payload,
-				prevHash: last?.hash ?? GENESIS_HASH,
-			};
-			const hash = hashEvent(event);
-			this.#db
-				.query(
-					"INSERT INTO events (seq, id, ts, type, actor, lane, task, payload, prev_hash, hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-				)
-				.run(event.seq, event.id, event.ts, event.type, event.actor, event.lane, event.task, payloadJson, event.prevHash, hash);
-			return { ...event, hash };
-		});
-		return insert.immediate();
+		const prepared = prepare(input);
+		return this.#db.transaction((): LoggedEvent => this.#insertNext(input, prepared)).immediate();
+	}
+
+	/**
+	 * Appends one event, as `append` does, only if `holds` returns true. `holds` runs inside
+	 * the append's IMMEDIATE transaction, so no other connection appends between the check
+	 * and the append. Returns the event, or undefined, appending nothing, if `holds`
+	 * returned false. `holds` reads the log it is given; it must not append to it.
+	 */
+	appendIf(input: EventInput, holds: (log: EventLog) => boolean): LoggedEvent | undefined {
+		const prepared = prepare(input);
+		return this.#db.transaction((): LoggedEvent | undefined => (holds(this) ? this.#insertNext(input, prepared) : undefined)).immediate();
+	}
+
+	/** Inserts the next event, chained to the newest; the caller holds the write transaction. */
+	#insertNext(input: EventInput, { payload, payloadJson }: Prepared): LoggedEvent {
+		const last = this.#db.query<{ seq: number; hash: string }, []>("SELECT seq, hash FROM events ORDER BY seq DESC LIMIT 1").get();
+		const event: UnhashedEvent = {
+			seq: (last?.seq ?? 0) + 1,
+			id: this.#newId(),
+			ts: this.#now().toISOString(),
+			type: input.type,
+			actor: input.actor,
+			lane: input.lane ?? null,
+			task: input.task ?? null,
+			payload,
+			prevHash: last?.hash ?? GENESIS_HASH,
+		};
+		const hash = hashEvent(event);
+		this.#db
+			.query("INSERT INTO events (seq, id, ts, type, actor, lane, task, payload, prev_hash, hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+			.run(event.seq, event.id, event.ts, event.type, event.actor, event.lane, event.task, payloadJson, event.prevHash, hash);
+		return { ...event, hash };
 	}
 
 	/** Yields events in order, starting at `fromSeq`. */
@@ -203,6 +209,19 @@ export class EventLog {
 			)
 			.iterate(fromSeq);
 	}
+}
+
+interface Prepared {
+	readonly payload: JsonValue;
+	readonly payloadJson: string;
+}
+
+/** Validates an event, and gives its payload as it is stored. */
+function prepare(input: EventInput): Prepared {
+	validate(input);
+	const payloadJson = canonicalJson(input.payload);
+	// Hash what is stored, not the caller's object, so the hash and the stored text cannot drift apart.
+	return { payload: JSON.parse(payloadJson) as JsonValue, payloadJson };
 }
 
 function validate(input: EventInput): void {

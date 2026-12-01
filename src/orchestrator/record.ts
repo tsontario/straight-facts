@@ -118,7 +118,7 @@ export async function checkTask(plane: CheckPlane, task: TaskFile, options: Chec
 	if (!kind) throw refuse("undeclared_kind", `${task.kind} is not a kind declared in tasks/taxonomy.toml (L-0009 §1)`);
 	const lane = options.lanes.get(task.lane);
 	if (!lane?.open) throw refuse("no_lane", `${task.lane} has no open charter in lanes/ (L-0008 §3)`);
-	refuseIfUsed(plane.log, task);
+	if (used(plane.log, task.id)) throw refuseReused(plane.log, task);
 	if (!options.models.has(task.model)) throw refuse("unknown_model", `${task.model} is not a model in the price policy`);
 	if (new HaltState(plane.log, plane.approvers).refresh().covers({ lane: task.lane, repo: options.repo })) throw refuse("halted", `a halt covers lane ${task.lane} or ${options.repo}`);
 	const now = options.now ?? new Date();
@@ -140,31 +140,33 @@ export async function checkTask(plane: CheckPlane, task: TaskFile, options: Chec
 /**
  * Records a checked task as `task.recorded`, under the operator's roster handle: the
  * person's words, the criteria and instructions, with the resolved base, model, budget
- * and deadline. Checks the id again first, since another command may have recorded it
- * since the task was checked, and throws `TaskRefused` after recording `task.refused` if
- * so. Returns the deadline it recorded: now plus the task's `deadline_minutes`.
+ * and `deadline_minutes`, the minutes its sessions may run (decision 0007 §2, §3). Checks
+ * the id again in the same transaction as the append, since another command may have
+ * recorded it since the task was checked, and throws `TaskRefused` after recording
+ * `task.refused` if so.
  */
-export function recordTask(log: EventLog, checked: CheckedTask): Date {
+export function recordTask(log: EventLog, checked: CheckedTask): void {
 	const { task, repo, kind, base } = checked;
-	refuseIfUsed(log, task);
-	const deadline = new Date(Date.now() + task.deadlineMinutes * 60_000);
-	log.append({
-		type: "task.recorded",
-		actor: checked.by,
-		task: task.id,
-		lane: task.lane,
-		payload: {
-			repo,
-			kind: kind.name,
-			base,
-			model: task.model,
-			budget: { money_usd: task.budget.moneyUsd, tokens: task.budget.tokens },
-			deadline: deadline.toISOString(),
-			acceptance: [...task.acceptance],
-			instructions: task.instructions,
+	const recorded = log.appendIf(
+		{
+			type: "task.recorded",
+			actor: checked.by,
+			task: task.id,
+			lane: task.lane,
+			payload: {
+				repo,
+				kind: kind.name,
+				base,
+				model: task.model,
+				budget: { money_usd: task.budget.moneyUsd, tokens: task.budget.tokens },
+				deadline_minutes: task.deadlineMinutes,
+				acceptance: [...task.acceptance],
+				instructions: task.instructions,
+			},
 		},
-	});
-	return deadline;
+		current => !used(current, task.id),
+	);
+	if (recorded === undefined) throw refuseReused(log, task);
 }
 
 /** Checks a task and records it: what `bun src/orchestrator/cli.ts record` does. */
@@ -199,11 +201,14 @@ function refuseTask(log: EventLog, task: TaskFile, code: TaskRefusalCode, messag
 	return new TaskRefused(code, message);
 }
 
-/** Refuses a task whose id was used before: any event of the task's but a refusal (L-0019 §4). */
-function refuseIfUsed(log: EventLog, task: TaskFile): void {
-	if ([...log.read()].some(event => event.task === task.id && event.type !== "task.refused")) {
-		throw refuseTask(log, task, "reused_id", `task ${task.id} has been recorded before: a task id is used once (L-0019 §4)`);
-	}
+/** Whether a task id was used: any event of the task's but a refusal (L-0019 §4). */
+function used(log: EventLog, taskId: string): boolean {
+	return [...log.read()].some(event => event.task === taskId && event.type !== "task.refused");
+}
+
+/** Records the refusal of a task whose id was used before, and returns it to throw (L-0019 §4). */
+function refuseReused(log: EventLog, task: TaskFile): TaskRefused {
+	return refuseTask(log, task, "reused_id", `task ${task.id} has been recorded before: a task id is used once (L-0019 §4)`);
 }
 
 /** Whether a window is known and has not closed at `now`. */

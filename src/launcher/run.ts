@@ -48,7 +48,7 @@ import { fetchRescanReport } from "./rescan";
  * 2. `runTask` records the task with `recordTask`, as `record` does, which checks the id
  *    again, since another command may have recorded it meanwhile, then records
  *    `task.recorded` under the operator's roster handle: the person's words, the criteria
- *    and instructions, with the resolved base, model, budget and deadline;
+ *    and instructions, with the resolved base, model, budget and deadline minutes;
  * 3. launches the task through the launcher, in a fresh workspace, and gives the agent the
  *    task in one prompt;
  * 4. stays with the session until the agent has submitted, its turn has ended without a
@@ -137,13 +137,15 @@ export async function runTask(plane: ControlPlane, checked: CheckedTask, options
 	const { task, repo, kind, base } = checked;
 	const target = { lane: task.lane, repo };
 	if (options.signal?.aborted) throw new RunError("interrupted before the task was recorded");
-	const deadline = recordTask(plane.log, checked);
+	recordTask(plane.log, checked);
 
 	let session: Session;
 	try {
 		mkdirSync(options.workspaces, { recursive: true, mode: 0o700 });
 		const workspace = await mkdtemp(join(options.workspaces, `${task.id}-`));
 		const budget = taskBudget(task);
+		// The task records its minutes; its one session may run that long from its launch.
+		const deadline = new Date(Date.now() + task.deadlineMinutes * 60_000);
 		session = await launchTask(plane, { taskId: task.id, laneId: task.lane, repo, kind, base, workspace, model: task.model, budget, deadline });
 	} catch (error) {
 		const code = error instanceof LaunchRefused ? error.code : undefined;

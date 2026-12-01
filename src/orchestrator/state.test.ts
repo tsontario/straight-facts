@@ -9,6 +9,8 @@ import { taskState, type TaskState } from "./state";
 const TASK = "t-docs-0001";
 const HEAD_A = "a".repeat(40);
 const HEAD_B = "b".repeat(40);
+/** The roster's handles. */
+const APPROVERS: ReadonlySet<string> = new Set(["@approver"]);
 
 describe("a task's state, rebuilt from its recorded events", () => {
 	let dir: string;
@@ -30,7 +32,7 @@ describe("a task's state, rebuilt from its recorded events", () => {
 		// Rebuilt from the log, as a restarted orchestrator would, not carried from the last call.
 		const reopened = EventLog.open(join(dir, "events.sqlite"));
 		try {
-			return taskState(reopened, TASK);
+			return taskState(reopened, APPROVERS, TASK);
 		} finally {
 			reopened.close();
 		}
@@ -43,7 +45,7 @@ describe("a task's state, rebuilt from its recorded events", () => {
 	};
 
 	test("follows a task through every state of decision 0007's table, in order", () => {
-		expect(taskState(log, TASK)).toBeUndefined();
+		expect(taskState(log, APPROVERS, TASK)).toBeUndefined();
 		// A refusal isn't a task.
 		expect(after("task.refused", { code: "no_lane" })).toBeUndefined();
 		expect(recorded()).toEqual({ state: "queued" });
@@ -81,6 +83,17 @@ describe("a task's state, rebuilt from its recorded events", () => {
 		expect(after("verification.started", { head: HEAD_A })).toEqual({ state: "verifying" });
 	});
 
+	test("moves a gate wait held by a halt back to gating once its gates are read again", () => {
+		recorded();
+		session(1);
+		submit(HEAD_A);
+		after("task.session_ended", { reason: "submitted" });
+		after("gate.result", { gate: "checks", head: HEAD_A, conclusion: "timed_out" });
+		expect(after("task.held", { code: "halted" })).toEqual({ state: "held", code: "halted" });
+		// Nothing records the lift: the gates' next result is the end of the hold.
+		expect(after("gate.result", { gate: "checks", head: HEAD_A, conclusion: "passed" })).toEqual({ state: "gating" });
+	});
+
 	test("queues a task again when a doer session ends without a submission, until the next session or its closing", () => {
 		recorded();
 		session(1);
@@ -107,8 +120,12 @@ describe("a task's state, rebuilt from its recorded events", () => {
 		expect(after("task.session_started", { role: "doer" }, "control-plane", "t-other")).toEqual({ state: "queued" });
 	});
 
-	test("counts the first task.recorded only: a later one doesn't queue the task again", () => {
-		recorded();
+	test("starts a task only from a task.recorded by an approver on the roster, and from its first only", () => {
+		// Anyone can append an event; only an approver records a task (decision 0007 §2), and only by recording it.
+		expect(after("approval.granted", { request: "r-1" }, "@approver")).toBeUndefined();
+		expect(after("task.recorded", { kind: "docs" }, "@someone")).toBeUndefined();
+		expect(after("task.recorded", { kind: "docs" }, "control-plane")).toBeUndefined();
+		expect(recorded()).toEqual({ state: "queued" });
 		session(1);
 		expect(after("task.recorded", {}, "@approver")).toEqual({ state: "working" });
 	});
@@ -164,11 +181,16 @@ describe("a task's state, rebuilt from its recorded events", () => {
 				log.append({ type: "task.recorded", actor: "@approver", task, lane: "lane-0002", payload: {} });
 				log.append({ type: "sandbox.started", actor: "control-plane", task, lane: "lane-0002", payload: {} });
 				log.append({ type: "task.run_ended", actor: "control-plane", task, lane: "lane-0002", payload: { reason, pull_request: null, follow_ups: 0 } });
-				expect(taskState(log, task)).toEqual({ state: "closed", outcome: "not_done", reason });
+				expect(taskState(log, APPROVERS, task)).toEqual({ state: "closed", outcome: "not_done", reason });
 			}
 			// A launch that failed before its sandbox started.
 			recorded();
 			expect(after("task.run_ended", { reason: "failed", pull_request: null, follow_ups: 0 })).toEqual({ state: "closed", outcome: "not_done", reason: "failed" });
+		});
+
+		test("reads a hand run's older task.recorded, which gives a deadline date, not minutes, like a new one", () => {
+			expect(after("task.recorded", { kind: "docs", deadline: "2026-11-30T12:00:00.000Z" }, "@approver")).toEqual({ state: "queued" });
+			expect(after("sandbox.started", {})).toEqual({ state: "working" });
 		});
 	});
 });
