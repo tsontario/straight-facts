@@ -1,5 +1,5 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { syncChannel } from "../approvals/channel";
@@ -10,38 +10,32 @@ import { betterleaks, type Scanner } from "../changes/scan";
 import { EventLog, type LoggedEvent } from "../event-log/event-log";
 import { writeHaltFile } from "../halt/halt";
 import { testImage } from "../images/images";
-import { loadLaneCharters, type LaneCharter } from "../model-proxy/budgets";
+import type { LaneCharter } from "../model-proxy/budgets";
 import { loadPricePolicy, type Amount } from "../model-proxy/policy";
 import { ModelProxy } from "../model-proxy/proxy";
+import { TaskRefused, checkTask, type CheckOptions } from "../orchestrator/record";
+import { taskState } from "../orchestrator/state";
+import { parseTaskFile } from "../orchestrator/task-file";
+import { seedRemote, sh, taskToml as taskFile, type Seeded } from "../orchestrator/test-support";
 import { loadTaxonomy, type Taxonomy } from "../tasks/taxonomy";
 import { isRecord } from "../util/guards";
 import type { ControlPlane } from "./launcher";
 import type { ScanSummary } from "./rescan";
-import {
-	FOLLOW_UP,
-	RunError,
-	TaskFileError,
-	TaskRefused,
-	checkTask,
-	keyCheckFailure,
-	lockRuns,
-	parseTaskFile,
-	runTask,
-	summary,
-	taskPrompt,
-	type CheckOptions,
-	type RunOptions,
-	type RunResult,
-} from "./run";
+import { FOLLOW_UP, RunError, keyCheckFailure, lockRuns, runTask, summary, taskPrompt, type RunOptions, type RunResult } from "./run";
 
 const dockerAvailable = Bun.spawnSync(["docker", "info"], { stdout: "ignore", stderr: "ignore" }).exitCode === 0;
 if (process.env.CI && !dockerAvailable) throw new Error("Docker is required for the run tests in CI");
 
 const LARGE = { nanoUsd: 1_000_000_000_000, tokens: 1_000_000_000 };
 const REPO = "tsontario/straight-facts";
+/** A window opened yesterday, for a week: open whenever the tests run. */
+const OPEN_WINDOW = { start: new Date(Date.now() - 86_400_000), weeks: 1 };
+/** More than any test's tasks together reserve, which can be LARGE each. */
+const UNREACHED = { nanoUsd: Number.MAX_SAFE_INTEGER, tokens: Number.MAX_SAFE_INTEGER };
+/** Lane-0002, open, with a budget no test reaches: the run tests check what the run does, `src/orchestrator/` what recording refuses. */
+const LANES: ReadonlyMap<string, LaneCharter> = new Map([["lane-0002", { open: true, budget: UNREACHED, window: OPEN_WINDOW }]]);
 
 let taxonomy: Taxonomy;
-let lanes: ReadonlyMap<string, LaneCharter>;
 let models: ReadonlySet<string>;
 /** The first model in the real price policy, so no model id is written into source (L-0018). */
 let model: string;
@@ -49,8 +43,6 @@ let scanner: Scanner;
 
 beforeAll(async () => {
 	taxonomy = await loadTaxonomy();
-	// The real charters: lane-0002 is open, lane-0001 closed.
-	lanes = await loadLaneCharters();
 	const policy = await loadPricePolicy();
 	models = new Set(policy.models.keys());
 	model = [...models][0] ?? "";
@@ -58,105 +50,14 @@ beforeAll(async () => {
 });
 
 /** A task file's text: a valid docs task, with `fields` replacing or adding top-level keys, `[budget]` last. */
-function taskToml(fields: Readonly<Record<string, unknown>> = {}, budget = { money_usd: 2, tokens: 2_000_000 }): string {
-	const all: Record<string, unknown> = {
-		id: "t-docs-0001",
-		lane: "lane-0002",
-		kind: "docs",
-		base: "main",
-		model,
-		deadline_minutes: 10,
-		acceptance: ["docs/hand-run.md exists and says how to run a task by hand"],
-		instructions: "Write docs/hand-run.md.\n",
-		...fields,
-	};
-	const lines = Object.entries(all)
-		.filter(([, value]) => value !== undefined)
-		.map(([key, value]) => `${key} = ${JSON.stringify(value)}`);
-	return `${lines.join("\n")}\n[budget]\nmoney_usd = ${budget.money_usd}\ntokens = ${budget.tokens}\n`;
-}
-
-/** Plain git, for building the tests' own repositories. */
-function sh(dir: string, args: string[]): string {
-	const identity = { GIT_AUTHOR_NAME: "Someone", GIT_AUTHOR_EMAIL: "someone@example.com", GIT_COMMITTER_NAME: "Someone", GIT_COMMITTER_EMAIL: "someone@example.com" };
-	const result = Bun.spawnSync(["git", "-C", dir, ...args], { env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", ...identity } });
-	if (result.exitCode !== 0) throw new Error(`git ${args.join(" ")}: ${result.stderr.toString()}`);
-	return result.stdout.toString().trim();
-}
-
-interface Seeded {
-	readonly remote: string;
-	/** main's one commit. */
-	readonly main: string;
-	/** A commit only on the branch `side`. */
-	readonly side: string;
-}
-
-/** A bare repository whose `main` has one commit, and a commit pushed only to `side`. */
-function seedRemote(root: string): Seeded {
-	const seed = join(root, "seed");
-	mkdirSync(seed, { recursive: true });
-	sh(seed, ["init", "--quiet", "--initial-branch=main"]);
-	writeFileSync(join(seed, "README.md"), "a repository\n");
-	sh(seed, ["add", "--all"]);
-	sh(seed, ["commit", "--quiet", "-m", "first"]);
-	const main = sh(seed, ["rev-parse", "HEAD"]);
-	const remote = join(root, "remote.git");
-	sh(root, ["clone", "--quiet", "--bare", seed, remote]);
-	sh(seed, ["commit", "--quiet", "--allow-empty", "-m", "not on main"]);
-	const side = sh(seed, ["rev-parse", "HEAD"]);
-	sh(seed, ["push", "--quiet", remote, "HEAD:refs/heads/side"]);
-	return { remote, main, side };
-}
+const taskToml = (fields: Readonly<Record<string, unknown>> = {}, budget?: { money_usd: number; tokens: number }): string => taskFile(model, fields, budget);
+/** What checking a task takes, for the approver `@approver`. */
+const checkOptions = (): CheckOptions => ({ by: "@approver", repo: REPO, taxonomy, lanes: LANES, factory: { budget: UNREACHED, window: OPEN_WINDOW }, models });
 
 const ofTask = (log: EventLog, taskId: string): LoggedEvent[] => [...log.read()].filter(event => event.task === taskId);
 const payloads = (log: EventLog, type: string, taskId: string): unknown[] => ofTask(log, taskId).filter(event => event.type === type).map(event => event.payload);
 
-describe("a task file", () => {
-	test("is read into the task it states", () => {
-		const task = parseTaskFile(taskToml({ acceptance: ["one", "two"], instructions: "Do it.\nCarefully.\n" }));
-		expect({ ...task, source: "" }).toEqual({
-			id: "t-docs-0001",
-			lane: "lane-0002",
-			kind: "docs",
-			base: "main",
-			model,
-			deadlineMinutes: 10,
-			budget: { moneyUsd: 2, tokens: 2_000_000 },
-			acceptance: ["one", "two"],
-			instructions: "Do it.\nCarefully.\n",
-			source: "",
-		});
-		// No criteria is the run's refusal to make (L-0019 §1), not a malformed file.
-		expect(parseTaskFile(taskToml({ acceptance: undefined })).acceptance).toEqual([]);
-	});
-
-	test("is refused, with every problem at once, if it is malformed or has keys of its own", () => {
-		const problems = (text: string): readonly string[] => {
-			const error = (() => {
-				try {
-					parseTaskFile(text);
-				} catch (caught) {
-					return caught;
-				}
-			})();
-			expect(error).toBeInstanceOf(TaskFileError);
-			return (error as TaskFileError).problems;
-		};
-		expect(problems(taskToml({ priority: 1, id: "T 1", base: "HEAD~1", deadline_minutes: 0, acceptance: ["ok", " "] }))).toEqual([
-			"unknown key: priority",
-			'id must be lowercase letters, digits and hyphens, at most 63: "T 1"',
-			'base must be "main" or a full commit id: "HEAD~1"',
-			"deadline_minutes must be a whole number of minutes from 1 to 34560",
-			"acceptance must be a list of non-empty strings",
-		]);
-		// Keys after [budget] belong to it, in TOML: said so, not taken as the task's.
-		const late = `${taskToml({ instructions: undefined })}instructions = "Do it."\nretries = 2\n`;
-		expect(problems(late)).toEqual(["instructions must be a non-empty string", "instructions is inside [budget]: put [budget] after every other key", "unknown key: budget.retries"]);
-		expect(problems(taskToml().replace("money_usd = 2\n", "money_usd = -1\n"))).toEqual(["budget.money_usd must be a positive number of US dollars"]);
-		expect(problems("id = ")[0]).toStartWith("TOML Parse error");
-	});
-
+describe("a task's prompt", () => {
 	test("becomes one prompt: the fixed preamble, the instructions, and the criteria numbered, verbatim", () => {
 		const task = parseTaskFile(taskToml({ acceptance: ["first `thing`", "second"], instructions: "Do it.\n" }));
 		const prompt = taskPrompt(task, REPO, "a".repeat(40));
@@ -176,7 +77,7 @@ describe("a failed key check", () => {
 	});
 });
 
-describe("checking a task before anything runs", () => {
+describe("running a checked task, up to its session", () => {
 	let dir: string;
 	let log: EventLog;
 	let launches: number;
@@ -214,7 +115,7 @@ describe("checking a task before anything runs", () => {
 			scanner,
 			approvals: { open: launched, commentsSince: launched, comment: launched, issue: launched, reply: launched, close: launched },
 		};
-		checks = { by: "@approver", repo: REPO, taxonomy, lanes, models };
+		checks = checkOptions();
 		runs = { workspaces: join(dir, "workspaces") };
 	});
 
@@ -226,43 +127,6 @@ describe("checking a task before anything runs", () => {
 	/** Checks a task, and runs it if it passes. */
 	const checkAndRun = async (fields: Readonly<Record<string, unknown>> = {}, options: RunOptions = runs): Promise<RunResult> =>
 		runTask(plane, await checkTask(plane, parseTaskFile(taskToml(fields)), checks), options);
-
-	test("refuses each task the laws or the record forbid, recording only the refusal, and launching nothing", async () => {
-		// A secret, put together here so this file holds none.
-		const secret = ["gh", "p_", "aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3zA5"].join("");
-		const cases: [string, Readonly<Record<string, unknown>>, () => void][] = [
-			["no_criteria", { acceptance: [] }, () => {}],
-			["no_criteria", { acceptance: undefined }, () => {}],
-			["undeclared_kind", { kind: "anything" }, () => {}],
-			// A closed lane's charter, and no charter at all.
-			["no_lane", { lane: "lane-0001" }, () => {}],
-			["no_lane", { lane: "lane-9999" }, () => {}],
-			["unknown_model", { model: "no-such-model" }, () => {}],
-			["secret", { instructions: `Use ${secret} to publish.` }, () => {}],
-			["base_not_on_main", { base: seeded.side }, () => {}],
-			["base_not_on_main", { base: "b".repeat(40) }, () => {}],
-			["halted", {}, () => log.append({ type: "halt.raised", actor: "@approver", payload: { scope: "lane:lane-0002", reason: "test" } })],
-		];
-		for (const [code, fields, before] of cases) {
-			before();
-			const seen = [...log.read()].length;
-			const refused = await checkAndRun(fields).catch((error: unknown) => error);
-			expect(refused).toBeInstanceOf(TaskRefused);
-			expect((refused as TaskRefused).code).toBe(code as TaskRefused["code"]);
-			const added = [...log.read()].slice(seen);
-			expect(added.map(event => [event.type, event.actor, event.task, event.payload])).toEqual([["task.refused", "control-plane", "t-docs-0001", { code }]]);
-		}
-		expect(launches).toBe(0);
-	});
-
-	test("lets a task through without recording anything, so its id stays free until the run records it", async () => {
-		const checked = await checkTask(plane, parseTaskFile(taskToml()), checks);
-		expect([checked.base, checked.kind.name, checked.by, checked.repo]).toEqual([seeded.main, "docs", "@approver", REPO]);
-		expect([...log.read()]).toEqual([]);
-		// Say the keychain refused the model proxy here: the same task passes again.
-		await checkTask(plane, parseTaskFile(taskToml()), checks);
-		expect([...log.read()]).toEqual([]);
-	});
 
 	test("refuses a task id recorded before, whoever recorded it, but not one only refused before", async () => {
 		const reused = "t-reused";
@@ -276,6 +140,8 @@ describe("checking a task before anything runs", () => {
 		expect(ran.reason).toBe("failed");
 		expect(payloads(log, "task.recorded", "t-fresh")).toHaveLength(1);
 		expect(payloads(log, "task.run_ended", "t-fresh")).toEqual([{ reason: "failed", pull_request: null, follow_ups: 0 }]);
+		// A hand run is the task's one session: nothing runs it again.
+		expect(taskState(log, plane.approvers, "t-fresh")).toEqual({ state: "closed", outcome: "not_done", reason: "failed" });
 	});
 
 	test("refuses, recording only the refusal, a task whose id another run recorded after the task was checked", async () => {
@@ -317,15 +183,6 @@ describe("checking a task before anything runs", () => {
 		release();
 	});
 
-	test("records nothing for an operator who is not on the roster", async () => {
-		for (const by of ["@someone-else", "control-plane"]) {
-			const error = await checkTask(plane, parseTaskFile(taskToml()), { ...checks, by }).catch((caught: unknown) => caught);
-			expect(error).toBeInstanceOf(RunError);
-		}
-		expect([...log.read()]).toEqual([]);
-		expect(launches).toBe(0);
-	});
-
 	test("records nothing for a run interrupted before its task is recorded, and ends one interrupted during its launch as interrupted", async () => {
 		const before = new AbortController();
 		before.abort();
@@ -341,6 +198,7 @@ describe("checking a task before anything runs", () => {
 		expect(summary(result)).toStartWith("task t-during: interrupted\n");
 		expect(ofTask(log, "t-during").map(event => event.type)).toEqual(["task.recorded", "task.run_ended"]);
 		expect(payloads(log, "task.run_ended", "t-during")).toEqual([{ reason: "interrupted", pull_request: null, follow_ups: 0 }]);
+		expect(taskState(log, plane.approvers, "t-during")).toEqual({ state: "closed", outcome: "not_done", reason: "interrupted" });
 	});
 });
 
@@ -479,7 +337,8 @@ describe.skipIf(!dockerAvailable)("a task run by hand through the containment", 
 			scanner,
 			approvals: issues,
 		};
-		checks = { by: "@approver", repo: REPO, taxonomy, lanes, models };
+		// Not the real charters, whose budgets are less than these tests' tasks: what limits spend here is the model proxy's LARGE budgets.
+		checks = checkOptions();
 		runs = { workspaces: join(dir, "workspaces"), pollMs: 200 };
 	}, 600_000);
 
@@ -528,16 +387,23 @@ describe.skipIf(!dockerAvailable)("a task run by hand through the containment", 
 			base: main,
 			model,
 			budget: { money_usd: 1000, tokens: 1_000_000_000 },
-			deadline: expect.any(String),
+			// Minutes, not a date: its session's deadline is set when it is launched.
+			deadline_minutes: 10,
 			acceptance: ["docs/hand-run.md exists and says how to run a task by hand"],
 			instructions: "Write docs/hand-run.md.\n",
 		});
+		const started = events(taskId).find(event => event.type === "sandbox.started");
+		const launchDeadline = Date.parse(String(isRecord(started?.payload) ? started.payload.deadline : ""));
+		expect(launchDeadline - Date.parse(record?.ts ?? "")).toBeGreaterThanOrEqual(10 * 60_000);
+		expect(launchDeadline - Date.parse(started?.ts ?? "")).toBeLessThanOrEqual(10 * 60_000);
 		expect(told.some(text => text.includes(`/workspace is the repository ${REPO}, on the branch sf/${taskId}, at commit ${main}`) && text.includes("1. docs/hand-run.md exists"))).toBe(true);
 		expect(recorded("task.run_ended", taskId)).toEqual([{ reason: "submitted", pull_request: "https://example.invalid/pull/1", follow_ups: 0 }]);
 		expect(recorded("sandbox.stopped", taskId)).toEqual([{ reason: "stopped", exit_code: expect.any(Number), wall_ms: expect.any(Number) }]);
 		// The work is on the task's branch, and the session and its sandbox are gone.
 		expect(sh(remote, ["show", `refs/heads/sf/${taskId}:docs/hand-run.md`])).toBe("Run a task by hand with bun src/launcher/run.ts.");
 		expect(containers(taskId)).toBe("");
+		// Submitted, awaiting its gates and verification: a hand run has no later session.
+		expect(taskState(plane.log, plane.approvers, taskId)).toEqual({ state: "submitted" });
 	}, 300_000);
 
 	test("sends one follow-up when the agent's turn ends without a submission, then ends the run as not submitted", async () => {
@@ -558,6 +424,7 @@ describe.skipIf(!dockerAvailable)("a task run by hand through the containment", 
 		expect(told.slice(before).filter(text => text.includes(FOLLOW_UP))).toHaveLength(1);
 		expect(recorded("task.run_ended", taskId)).toEqual([{ reason: "no_submission", pull_request: null, follow_ups: 1 }]);
 		expect(containers(taskId)).toBe("");
+		expect(taskState(plane.log, plane.approvers, taskId)).toEqual({ state: "closed", outcome: "not_done", reason: "no_submission" });
 	}, 300_000);
 
 	test("waits while the agent's approval request is open, and goes on once the approved action is carried out", async () => {

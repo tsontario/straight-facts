@@ -1,6 +1,6 @@
 # The event log
 
-The factory's record of truth ([L-0016](../laws/L-0016-event-log.md)): an append-only, hash-chained log of events in SQLite, written through `EventLog.append` in [`src/event-log/event-log.ts`](../src/event-log/event-log.ts). This page is for someone reading the log or building on it. It lists every event type that code under `src/` (outside test files) appends, when each is appended, and the payload it writes.
+The factory's record of truth ([L-0016](../laws/L-0016-event-log.md)): an append-only, hash-chained log of events in SQLite, written through `EventLog.append` in [`src/event-log/event-log.ts`](../src/event-log/event-log.ts), or through `EventLog.appendIf`, which appends only if a check over the log holds, made in the same write transaction. This page is for someone reading the log or building on it. It lists every event type that code under `src/` (outside test files) appends, when each is appended, and the payload it writes.
 
 ## What every event carries
 
@@ -36,21 +36,21 @@ The types are grouped by the part of the factory that appends them:
 
 ### `task.refused`
 
-Source: [`src/launcher/run.ts`](../src/launcher/run.ts) (`refuseTask`, called by `checkTask` and `refuseIfUsed`).
+Source: [`src/orchestrator/record.ts`](../src/orchestrator/record.ts) (`refuseTask`, called by `checkTask` and `recordTask`). `checkTask` is run by `record` ([`src/orchestrator/cli.ts`](../src/orchestrator/cli.ts)) and by the hand-run command ([`src/launcher/run.ts`](../src/launcher/run.ts)).
 
-Appended when a task is refused before it is recorded; the refusal is thrown after the append. `checkTask` checks, in this order: no acceptance criteria, a kind not in the taxonomy, a lane with no open charter, an id already used, a model not in the price policy, a halt covering the task's lane or repository, a secret or personal data found in the task file by the scanner, and a base commit that is not on `main`. `runTask` repeats the id check before it records the task. Nothing else is written to the payload.
+Appended when a task is refused before it is recorded; the refusal is thrown after the append. `checkTask` checks, in this order: no acceptance criteria, a kind not in the taxonomy, a lane with no open charter, an id already used, a model not in the price policy, a halt covering the task's lane or repository, a lane wall-clock window that has closed or that its charter doesn't give, the same of the factory's, a money or token budget that doesn't fit what remains of the lane's budget, the same of the factory's, a secret or personal data found in the task file by the scanner, and a base commit that is not on `main`. `recordTask` repeats the id check, in the same transaction as its append of `task.recorded`. Nothing else is written to the payload.
 
 Actor: `control-plane`. Lane and task: both set, from the task file.
 
 | Field | Present | Holds |
 | --- | --- | --- |
-| `code` | always | One of `no_criteria`, `undeclared_kind`, `no_lane`, `reused_id`, `unknown_model`, `halted`, `secret`, `base_not_on_main`. `reused_id` is given when the log already holds any event with this task id other than a `task.refused`. |
+| `code` | always | One of `no_criteria`, `undeclared_kind`, `no_lane`, `reused_id`, `unknown_model`, `halted`, `lane_window`, `factory_window`, `lane_budget`, `factory_budget`, `secret`, `base_not_on_main`. `reused_id` is given when the log already holds any event with this task id other than a `task.refused`. A window closes at the start of its start date (UTC) plus its weeks. What remains of a budget is the budget less the spend the log records: each settled `model.call`'s cost, and each `model.reserved` without a settlement in full. |
 
 ### `task.recorded`
 
-Source: [`src/launcher/run.ts`](../src/launcher/run.ts) (`runTask`).
+Source: [`src/orchestrator/record.ts`](../src/orchestrator/record.ts) (`recordTask`, called by `record` and by `runTask` in [`src/launcher/run.ts`](../src/launcher/run.ts)).
 
-Appended once `runTask` has checked the task id again and found that the run was not aborted, before the workspace is created and before the task is launched.
+Appended with `EventLog.appendIf`, only if the log still holds no event of the task's id but a `task.refused`; the check and the append are one transaction, so two commands recording one id can't both record it. When the check fails, `task.refused` with `reused_id` is appended instead. `record` appends it right after `checkTask`, and exits. `runTask` appends it once it has found that the run was not aborted, before the workspace is created and before the task is launched.
 
 Actor: the operator's approver roster handle (`checked.by`). Lane and task: both set, from the task file.
 
@@ -61,7 +61,8 @@ Actor: the operator's approver roster handle (`checked.by`). Lane and task: both
 | `base` | always | The base commit, with `main` resolved to the commit it was at when the task was checked. |
 | `model` | always | The model id from the task file. |
 | `budget` | always | An object: `money_usd` (number of US dollars) and `tokens` (number), from the task file. |
-| `deadline` | always | ISO 8601 string: the time of this append plus the task's `deadline_minutes`. |
+| `deadline_minutes` | in records from decision 0007's step 1 on | A whole number: the minutes the task's sessions may run (decision 0007 §2), from the task file. The hand-run command sets its one session's deadline to its launch time plus these minutes. |
+| `deadline` | only in older records, from the hand-run command before that step | ISO 8601 string: the time of the append plus the task's `deadline_minutes`. Such records have no `deadline_minutes`. |
 | `acceptance` | always | The task file's acceptance criteria, as an array of strings. |
 | `instructions` | always | The task file's instructions text. |
 

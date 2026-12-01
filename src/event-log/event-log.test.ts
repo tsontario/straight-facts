@@ -254,6 +254,80 @@ log.close();
 		expect(log.verify()).toEqual({ ok: true, count: 1 });
 		log.close();
 	});
+
+	test("appends an event only if the check holds, and records nothing when it doesn't", () => {
+		const log = EventLog.open(path);
+		const [first, second] = sample as [EventInput, EventInput];
+		log.append(first);
+		const seen: number[] = [];
+		const unused = (current: EventLog): boolean => {
+			seen.push([...current.read()].length);
+			return ![...current.read()].some(event => event.task === "task-1");
+		};
+		const appended = log.appendIf(second, unused);
+		expect(appended?.seq).toBe(2);
+		expect(log.appendIf(second, unused)).toBeUndefined();
+		// The check saw the log as it stood each time; the refused append left it unchanged.
+		expect(seen).toEqual([1, 2]);
+		expect([...log.read()].map(event => event.type)).toEqual(["lane.opened", "task.started"]);
+		expect(log.verify()).toEqual({ ok: true, count: 2 });
+		// An invalid event is refused before the check runs.
+		expect(() => log.appendIf({ ...second, type: "Bad" }, () => true)).toThrow(EventLogError);
+		expect(seen).toEqual([1, 2]);
+		log.close();
+	});
+
+	test("holds the log's write lock while the check runs, so no other connection appends between the check and the append", () => {
+		const log = EventLog.open(path);
+		const other = new Database(path);
+		other.run("PRAGMA busy_timeout = 0");
+		let blocked: unknown;
+		log.appendIf(sample[0] as EventInput, () => {
+			try {
+				other.run("BEGIN IMMEDIATE");
+				other.run("ROLLBACK");
+			} catch (error) {
+				blocked = error;
+			}
+			return true;
+		});
+		expect(String(blocked)).toMatch(/database is locked|busy/i);
+		// Once the append is done, the other connection can write again.
+		other.run("BEGIN IMMEDIATE");
+		other.run("ROLLBACK");
+		other.close();
+		log.close();
+	});
+
+	test("reads one task's events, in order, through the index on task", () => {
+		const log = EventLog.open(path);
+		for (const input of sample) log.append(input);
+		log.append({ type: "task.ended", actor: "agent-2", lane: "lane-0001", task: "task-2", payload: {} });
+		log.append({ type: "task.ended", actor: "agent-1", lane: "lane-0001", task: "task-1", payload: { ok: true } });
+		expect([...log.readTask("task-1")].map(event => [event.seq, event.type, event.payload])).toEqual([
+			[2, "task.started", { kind: "feature" }],
+			[3, "memory.write", { text: "ok", tags: ["a", "b"] }],
+			[5, "task.ended", { ok: true }],
+		]);
+		expect([...log.readTask("task-9")]).toEqual([]);
+		log.close();
+		const db = new Database(path);
+		const plan = db
+			.query<{ detail: string }, [string]>("EXPLAIN QUERY PLAN SELECT seq, id, ts, type, actor, lane, task, payload, prev_hash, hash FROM events WHERE task = ? ORDER BY seq")
+			.all("task-1")
+			.map(row => row.detail);
+		db.close();
+		expect(plan).toEqual(["SEARCH events USING INDEX events_task (task=?)"]);
+	});
+
+	test("adds the index on task to a log made before it existed", () => {
+		raw("CREATE TABLE events (seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, ts TEXT NOT NULL, type TEXT NOT NULL, actor TEXT NOT NULL, lane TEXT, task TEXT, payload TEXT NOT NULL, prev_hash TEXT NOT NULL, hash TEXT NOT NULL UNIQUE) STRICT");
+		EventLog.open(path).close();
+		const db = new Database(path);
+		const indexes = db.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'events' AND sql IS NOT NULL").all();
+		db.close();
+		expect(indexes.map(index => index.name)).toEqual(["events_task"]);
+	});
 });
 
 describe("canonicalJson", () => {
