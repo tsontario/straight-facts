@@ -10,6 +10,7 @@ import { loadFactoryBudget, loadFactoryWindow, loadLaneCharters, windowEnd, type
 import { Ledger } from "../model-proxy/ledger";
 import { loadPricePolicy, type Amount } from "../model-proxy/policy";
 import { loadTaxonomy, type TaskKind, type Taxonomy } from "../tasks/taxonomy";
+import { loadCriterionNumbers } from "./charter";
 import { taskBudget, type TaskFile } from "./task-file";
 
 /**
@@ -23,6 +24,8 @@ import { taskBudget, type TaskFile } from "./task-file";
  * - no acceptance criteria (`no_criteria`, L-0019 §1);
  * - a kind not declared in `tasks/taxonomy.toml` (`undeclared_kind`, L-0009 §1);
  * - a lane without an open charter in `lanes/` (`no_lane`, L-0008 §3);
+ * - a `serves` naming a number that isn't one of the lane charter's numbered success
+ *   criteria (`unknown_criterion`, decision 0005 §4);
  * - an id used before (`reused_id`: criteria can't change once work begins, L-0019 §4);
  * - a model outside the price policy (`unknown_model`);
  * - a halt covering its lane or repository (`halted`, L-0005);
@@ -48,6 +51,7 @@ export type TaskRefusalCode =
 	| "no_criteria"
 	| "undeclared_kind"
 	| "no_lane"
+	| "unknown_criterion"
 	| "reused_id"
 	| "unknown_model"
 	| "halted"
@@ -84,6 +88,8 @@ export interface CheckOptions {
 	readonly taxonomy: Taxonomy;
 	/** The lane charters, by lane id. */
 	readonly lanes: ReadonlyMap<string, LaneCharter>;
+	/** Each lane's numbered success criteria, by lane id, as `charterCriteria` reads its charter. */
+	readonly criteria: ReadonlyMap<string, readonly number[]>;
 	/** The factory's budget and its wall-clock window, which is undefined when the file gives none. */
 	readonly factory: { readonly budget: Amount; readonly window: Window | undefined };
 	/** The models in the price policy. */
@@ -116,6 +122,9 @@ export async function checkTask(plane: CheckPlane, task: TaskFile, options: Chec
 	if (!kind) throw refuse("undeclared_kind", `${task.kind} is not a kind declared in tasks/taxonomy.toml (L-0009 §1)`);
 	const lane = options.lanes.get(task.lane);
 	if (!lane?.open) throw refuse("no_lane", `${task.lane} has no open charter in lanes/ (L-0008 §3)`);
+	const numbers = options.criteria.get(task.lane) ?? [];
+	const unknown = task.serves.filter(number => !numbers.includes(number));
+	if (unknown.length > 0) throw refuse("unknown_criterion", `${task.lane}'s charter has no success criterion ${unknown.join(", ")}: serves names the lane's numbered criteria`);
 	if (used(plane.log, task.id)) throw refuseReused(plane.log, task);
 	if (!options.models.has(task.model)) throw refuse("unknown_model", `${task.model} is not a model in the price policy`);
 	if (new HaltState(plane.log, plane.approvers).refresh().covers({ lane: task.lane, repo: options.repo })) throw refuse("halted", `a halt covers lane ${task.lane} or ${options.repo}`);
@@ -137,9 +146,10 @@ export async function checkTask(plane: CheckPlane, task: TaskFile, options: Chec
 
 /**
  * Records a checked task as `task.recorded`, under the operator's roster handle: the
- * person's words, the criteria and instructions, with the resolved base, model, budget
- * and `deadline_minutes`, the minutes its sessions may run (decision 0007 §2, §3). Checks
- * the id again in the same transaction as the append, since another command may have
+ * person's words, the criteria and instructions, the lane criteria it serves, with the
+ * resolved base, model, budget and `deadline_minutes`, the minutes its sessions may run
+ * (decision 0007 §2, §3). Checks the id again in the same transaction as the append,
+ * since another command may have
  * recorded it since the task was checked, and throws `TaskRefused` after recording
  * `task.refused` if so.
  */
@@ -159,6 +169,7 @@ export function recordTask(log: EventLog, checked: CheckedTask): void {
 				budget: { money_usd: task.budget.moneyUsd, tokens: task.budget.tokens },
 				deadline_minutes: task.deadlineMinutes,
 				acceptance: [...task.acceptance],
+				serves: [...task.serves],
 				instructions: task.instructions,
 			},
 		},
@@ -179,6 +190,7 @@ export interface Policies {
 	readonly plane: CheckPlane;
 	readonly taxonomy: Taxonomy;
 	readonly lanes: ReadonlyMap<string, LaneCharter>;
+	readonly criteria: ReadonlyMap<string, readonly number[]>;
 	readonly factory: CheckOptions["factory"];
 	readonly models: ReadonlySet<string>;
 }
@@ -189,17 +201,18 @@ export interface Policies {
  * price policy, the pinned scanner, and the control plane's clones under `<state>/clones`.
  */
 export async function loadPolicies(log: EventLog): Promise<Policies> {
-	const [approvers, taxonomy, lanes, budget, window, policy, scanner] = await Promise.all([
+	const [approvers, taxonomy, lanes, criteria, budget, window, policy, scanner] = await Promise.all([
 		loadApprovers(),
 		loadTaxonomy(),
 		loadLaneCharters(),
+		loadCriterionNumbers(),
 		loadFactoryBudget(),
 		loadFactoryWindow(),
 		loadPricePolicy(),
 		betterleaks(),
 	]);
 	const clone = (name: string): Promise<ControlClone> => ControlClone.open(join(STATE_DIR, "clones", `${name}.git`), `https://github.com/${name}.git`);
-	return { plane: { log, approvers, scanner, clone }, taxonomy, lanes, factory: { budget, window }, models: new Set(policy.models.keys()) };
+	return { plane: { log, approvers, scanner, clone }, taxonomy, lanes, criteria, factory: { budget, window }, models: new Set(policy.models.keys()) };
 }
 
 /** What checking a task reads (`loadPolicies`), with the operator and the repository. */

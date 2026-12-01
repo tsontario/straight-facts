@@ -37,11 +37,14 @@ describe("a task file", () => {
 			deadlineMinutes: 10,
 			budget: { moneyUsd: 2, tokens: 2_000_000 },
 			acceptance: ["one", "two"],
+			serves: [],
 			instructions: "Do it.\nCarefully.\n",
 			source: "",
 		});
 		// No criteria is the check's refusal to make (L-0019 §1), not a malformed file.
 		expect(parseTaskFile(taskToml({ acceptance: undefined })).acceptance).toEqual([]);
+		// The lane criteria it serves; whether its lane's charter numbers them is the check's to say.
+		expect(parseTaskFile(taskToml({ serves: [4, 2] })).serves).toEqual([4, 2]);
 	});
 
 	test("is refused, with every problem at once, if it is malformed or has keys of its own", () => {
@@ -57,6 +60,9 @@ describe("a task file", () => {
 		expect(problems(late)).toEqual(["instructions must be a non-empty string", "instructions is inside [budget]: put [budget] after every other key", "unknown key: budget.retries"]);
 		expect(problems(taskToml().replace("money_usd = 2\n", "money_usd = -1\n"))).toEqual(["budget.money_usd must be a positive number of US dollars"]);
 		expect(problems("id = ")[0]).toStartWith("TOML Parse error");
+		for (const serves of [[0], [1.5], ["2"], [2, 2], 2]) {
+			expect([serves, problems(taskToml({ serves }))]).toEqual([serves, ["serves must be a list of different whole numbers from 1: the lane's criteria the task serves"]]);
+		}
 	});
 
 	test("takes a task id of 50 characters, and refuses one of 51, so a verifier's run sandbox's id still fits 63", () => {

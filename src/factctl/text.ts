@@ -4,8 +4,9 @@ import {
 	LAMP_WORDS,
 	NOT_RECORDED,
 	type BudgetGauge,
+	type CriterionProgress,
 	type DeskProjection,
-	type FloorProjection,
+	type FlowProjection,
 	type HaltInForce,
 	type HaltProjection,
 	type Lamp,
@@ -17,6 +18,7 @@ import {
 	type RulesProjection,
 	type Supervision,
 	type TaskProjection,
+	type VisionProjection,
 	type WindowGauge,
 } from "../read-model/types";
 
@@ -25,18 +27,40 @@ import {
  * computes none: every number and word comes from the projection itself.
  */
 
-export function floorText(floor: FloorProjection): string {
+export function visionText(vision: VisionProjection): string {
+	const history = vision.history;
 	return lines(
-		`factory: ${lampText(floor.lamp)}`,
-		reasonsText(floor.lamp, "  "),
-		positionText(floor.log, floor.asOf),
-		haltsText(floor.halts),
-		`budget: ${budgetText(floor.factory.budget)}`,
-		`window: ${windowText(floor.factory.window)}`,
-		supervisionText(floor.supervision),
-		`waiting on you: ${floor.waitingOnYou}; interruptions recorded: ${floor.interruptions.total}; time: ${floor.interruptions.time}`,
-		`stations: ${floor.stations.map(column => `${column.station}${column.recorded === "yes" ? "" : ` (${column.recorded === "no" ? NOT_RECORDED : "partly recorded"})`}`).join(" > ")}`,
-		...floor.lanes.map(lane => `\n${laneText(lane)}`),
+		positionText(vision.log, vision.asOf),
+		history === NOT_RECORDED
+			? `main's history: ${NOT_RECORDED}`
+			: `main's history: ${history.ref} at ${history.head}, ${history.commits} commits, ${history.pullRequests} merged pull requests, from the checkout`,
+		"a criterion's status comes from the work linked to it; met is never shown: the approver attests it (L-0008 §4)",
+		...vision.lanes.map(lane =>
+			lines(
+				`\n${lane.id} ${lane.title} [${lane.status}, priority ${lane.priority}]: ${lampText(lane.lamp)}; ${progressText(lane)}`,
+				...lane.criteria.map(criterion => criterionText(criterion, "  ")),
+				lane.upkeep.length === 0 ? undefined : `  upkeep, serving no criterion: ${lane.upkeep.join(", ")}`,
+			),
+		),
+		`\nmerged, linked to no criterion: ${vision.unlinked.length}`,
+		...vision.unlinked.map(pr => `  #${pr.number} ${pr.date.slice(0, 10)} ${pr.title}`),
+		vision.problems.length === 0 ? undefined : `links that don't resolve: ${vision.problems.length}`,
+		...vision.problems.map(problem => `  #${problem.pullRequest}: ${problem.problem}`),
+	);
+}
+
+export function flowText(flow: FlowProjection): string {
+	return lines(
+		`factory: ${lampText(flow.lamp)}`,
+		reasonsText(flow.lamp, "  "),
+		positionText(flow.log, flow.asOf),
+		haltsText(flow.halts),
+		`budget: ${budgetText(flow.factory.budget)}`,
+		`window: ${windowText(flow.factory.window)}`,
+		supervisionText(flow.supervision),
+		`waiting on you: ${flow.waitingOnYou}; interruptions recorded: ${flow.interruptions.total}; time: ${flow.interruptions.time}`,
+		`stations: ${flow.stations.map(column => `${column.station}${column.recorded === "yes" ? "" : ` (${column.recorded === "no" ? NOT_RECORDED : "partly recorded"})`}`).join(" > ")}`,
+		...flow.lanes.map(lane => `\n${laneText(lane)}`),
 	);
 }
 
@@ -47,7 +71,8 @@ export function laneProjectionText(projection: LaneProjection): string {
 		positionText(projection.log, projection.asOf),
 		`sponsor: ${charter.sponsor}; opened: ${charter.opened}; closed: ${charter.closed}`,
 		`\n## Goal\n\n${charter.goal}`,
-		`\n## Success criteria\n\n${charter.successCriteria}`,
+		"\n## Success criteria\n",
+		...projection.lane.criteria.map(criterion => criterionText(criterion, "")),
 		`\n## Scope\n\n${charter.scope}`,
 	);
 }
@@ -64,22 +89,46 @@ export function taskText(projection: TaskProjection): string {
 			: lines(
 					`recorded by ${recorded.by} at event ${recorded.seq} (${recorded.ts}): ${recorded.title}`,
 					`repo: ${recorded.repo}; kind: ${recorded.kind}; base: ${recorded.base}; model: ${recorded.model}; deadline minutes: ${recorded.deadlineMinutes}; deadline: ${recorded.deadline}`,
+					`serves: ${recorded.serves === NOT_RECORDED ? NOT_RECORDED : recorded.serves.length === 0 ? "no criterion (upkeep)" : recorded.serves.map(number => `#${number}`).join(", ")}`,
 					"acceptance criteria:",
-					...recorded.acceptance.map(criterion => `  ${criterion.number}. ${criterion.text} (shown: ${criterion.shown})`),
+					...recorded.acceptance.map(
+						criterion =>
+							`  ${criterion.number}. ${criterion.text} (verdict: ${
+								criterion.verdict === NOT_RECORDED
+									? NOT_RECORDED
+									: `${criterion.verdict.value}, verification ${criterion.verdict.verification} at event ${criterion.verdict.seq}; comment ${criterion.verdict.comment ? "recorded" : NOT_RECORDED}`
+							})`,
+					),
 				),
 		`budget: ${projection.budget === NOT_RECORDED ? NOT_RECORDED : budgetText(projection.budget)}`,
 		"stamps:",
 		...projection.stamps.map(stamp => `  ${stamp.station} (${stateText(stamp.state)}) at event ${stamp.seq}, ${stamp.ts}`),
 		"sessions:",
-		...projection.sessions.map(
-			session =>
-				`  started at event ${session.seq}, ${session.started}; model ${session.model}; ${minutes(session.elapsedMs)}; spent ${amountText(session.spent)}; stop: ${
-					session.stop === NOT_RECORDED ? NOT_RECORDED : `event ${session.stop.seq}, ${session.stop.ts}, reason ${session.stop.reason}, exit code ${session.stop.exitCode}`
+		...projection.sessions.map(session =>
+			lines(
+				`  session ${session.number}; purpose ${session.purpose}; started at event ${session.seq}, ${session.started}; minutes allowed ${session.minutes}; model ${session.model}; ${minutes(session.elapsedMs)} in its sandbox; spent ${amountText(session.spent)}`,
+				`    stop: ${session.stop === NOT_RECORDED ? NOT_RECORDED : `event ${session.stop.seq}, ${session.stop.ts}, reason ${session.stop.reason}, exit code ${session.stop.exitCode}`}; ended: ${
+					session.ended === NOT_RECORDED ? NOT_RECORDED : `event ${session.ended.seq}, reason ${session.ended.reason}, ${session.ended.minutes} minutes used`
 				}`,
+			),
 		),
+		"gates:",
+		...projection.gates.map(gate => `  ${gate.gate} on ${gate.head}: ${gate.result} (event ${gate.seq})`),
+		"verifications:",
+		...projection.verifications.map(verification =>
+			lines(
+				`  verification ${verification.number} (${verification.session}) at event ${verification.seq}: head ${verification.head}; model ${verification.model}; cap ${verification.budget === NOT_RECORDED ? NOT_RECORDED : budgetText(verification.budget)}`,
+				`    runs: ${verification.runs.length === 0 ? "none" : verification.runs.map(run => `${run.run}: ${run.timedOut ? "timed out" : run.exitCode === null ? "killed" : `exit ${run.exitCode}`} (event ${run.seq})`).join(", ")}`,
+				...verification.refusals.map(refusal => `    ${refusal.type}: ${refusal.code} (event ${refusal.seq})`),
+				`    verdict: ${verification.verdict === NOT_RECORDED ? NOT_RECORDED : `${verification.verdict.outcome} [${verification.verdict.criteria.join(", ")}] at event ${verification.verdict.seq}`}`,
+				`    ended: ${verification.ended === NOT_RECORDED ? NOT_RECORDED : `${verification.ended.reason} at event ${verification.ended.seq}`}`,
+			),
+		),
+		`verified: ${projection.verified === NOT_RECORDED ? NOT_RECORDED : `head ${projection.verified.head} by verification ${projection.verified.verification} at event ${projection.verified.seq}`}`,
+		`closed: ${projection.closed === NOT_RECORDED ? NOT_RECORDED : `${projection.closed.outcome}, ${projection.closed.reason} at event ${projection.closed.seq}`}`,
 		`pull request: ${projection.pullRequest}`,
 		`run ended: ${projection.endReason}`,
-		`events: ${projection.events.map(event => `${event.seq} ${event.type}`).join(", ")}`,
+		`events: ${projection.events.map(event => `${event.seq} ${event.type}${event.task === projection.id ? "" : ` (${event.task})`}`).join(", ")}`,
 	);
 }
 
@@ -126,7 +175,7 @@ export function haltText(projection: HaltProjection): string {
 		positionText(projection.log),
 		...projection.inForce.map(halt => `  ${haltLine(halt)}`),
 		`sessions with no stop recorded: ${projection.sessions.length}`,
-		...projection.sessions.map(session => `  ${session.task} (lane ${session.lane}, repo ${session.repo}), started at event ${session.seq}, ${session.started}`),
+		...projection.sessions.map(session => `  ${session.task}${session.session === session.task ? "" : ` (${session.session})`} (lane ${session.lane}, repo ${session.repo}), started at event ${session.seq}, ${session.started}`),
 		`scopes: ${projection.scopes.join(", ")}`,
 		"factctl does not lift a halt: an approver replies /lift on its approvals issue.",
 	);
@@ -151,12 +200,34 @@ function laneText(lane: LaneLine): string {
 		reasonsText(lane.lamp, "    "),
 		`  budget: ${budgetText(lane.budget)}`,
 		`  window: ${windowText(lane.window)}`,
-		"  progress against success criteria:",
-		...(lane.criteria.length === 0 ? [`    ${NOT_RECORDED}`] : lane.criteria.map(criterion => `    ${criterion.number}. ${criterion.title}: ${criterion.progress}`)),
+		`  progress: ${progressText(lane)}`,
+		...lane.criteria.map(criterion => `    ${criterion.number}. ${criterion.title}: ${criterion.status}`),
 		`  breaker: ${lane.breaker}; recent defects: ${lane.recentDefects}; open decisions: ${lane.openDecisions}`,
 		`  tasks: ${lane.tasks.length}`,
 		...lane.tasks.map(task => `    ${task.id}  ${task.station}  ${stateText(task.state)}  ${lampText(task.lamp)}  ${task.title}`),
 	);
+}
+
+/** A criterion with its status and the work linked to it. */
+function criterionText(criterion: CriterionProgress, indent: string): string {
+	return lines(
+		`${indent}${criterion.number}. ${criterion.title} — ${criterion.status}; met: ${criterion.met}`,
+		...criterion.decisions.map(
+			decision =>
+				`${indent}   decision ${decision.decision} (${decision.title}): ${
+					decision.steps === NOT_RECORDED ? `build order ${NOT_RECORDED}` : decision.steps.map(step => `step ${step.step} ${step.built ? `built by ${step.builtBy.map(by => `#${by.number}`).join(" ")}` : "not built"}`).join("; ")
+				}`,
+		),
+		...criterion.pullRequests.map(pr => `${indent}   merged #${pr.number} ${pr.date.slice(0, 10)} ${pr.title} (via ${pr.via.join(", ")})`),
+		...criterion.tasks.map(
+			task => `${indent}   task ${task.id}: ${task.station}, ${stateText(task.state)}, ${lampText(task.lamp)}${task.verdicts.map(verdict => `; verdict ${verdict.verification}: ${verdict.outcome}`).join("")}`,
+		),
+	);
+}
+
+function progressText(lane: LaneLine): string {
+	const { progress } = lane;
+	return `${lane.criteria.length} criteria: ${progress.built} built, ${progress.inProgress} in progress, ${progress.notStarted} not started${progress.notRecorded > 0 ? `, ${progress.notRecorded} ${NOT_RECORDED}` : ""}; met: ${progress.met}`;
 }
 
 function positionText(log: LogPosition, asOf?: string): string {

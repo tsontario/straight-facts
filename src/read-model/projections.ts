@@ -7,7 +7,8 @@ import { HaltState } from "../halt/halt";
 import { windowEnd, type Window } from "../model-proxy/budgets";
 import { Ledger } from "../model-proxy/ledger";
 import type { Amount } from "../model-proxy/policy";
-import { taskState, type TaskState } from "../orchestrator/state";
+import { charterCriteria, charterSections } from "../orchestrator/charter";
+import { HEAD_MOVES, taskState, type TaskState } from "../orchestrator/state";
 import { isRecord } from "../util/guards";
 import type { CharterFile, Checkout, MarkdownFile } from "./checkout";
 import type { LogSnapshot } from "./log";
@@ -19,11 +20,14 @@ import {
 	PROJECTION_VERSION,
 	type AmendmentEntry,
 	type BudgetGauge,
+	type CriteriaCount,
 	type CriterionProgress,
 	type DecisionEntry,
+	type DecisionProgress,
 	type DecisionSlip,
 	type DeskProjection,
-	type FloorProjection,
+	type FlowProjection,
+	type GateView,
 	type HaltInForce,
 	type HaltProjection,
 	type InterruptionCount,
@@ -36,16 +40,20 @@ import {
 	type LedgerFilter,
 	type LedgerProjection,
 	type LogPosition,
+	type MergedPullRequest,
 	type QuietItem,
 	type Recorded,
 	type RulesProjection,
 	type SessionView,
 	type StationColumn,
 	type StationStamp,
+	type StepProgress,
 	type Supervision,
 	type TaskProjection,
 	type TaskStation,
 	type TaskTag,
+	type VerificationView,
+	type VisionProjection,
 	type WindowGauge,
 } from "./types";
 
@@ -53,12 +61,15 @@ import {
  * The read model (decision 0005 §1): pure functions from the log up to an event and the
  * checkout to the projections in `types.ts`. They keep no state and read nothing else:
  * no file, no clock, no network. The caller reads the log (`log.ts`) and the checkout
- * (`checkout.ts`), and says what time it is.
+ * (`checkout.ts`, with `main`'s history), and says what time it is.
  *
  * Every figure is replayed from the log by the code that enforces it: spend by `Ledger`,
  * halts by `HaltState`, a task's state by `taskState`, approval requests by
  * `channelState`. Only the control plane's events count, besides a task's recording by an
  * approver and the halt events `HaltState` honours.
+ *
+ * A verifier session's events are under its own id, `<task>--v<n>`, and its runs' under
+ * `<task>--v<n>--r<m>` (decision 0007 §4): they are the task's verification, not tasks.
  */
 
 export interface ReadModelInput {
@@ -71,27 +82,69 @@ export interface ReadModelInput {
 /** The laws L-0037 §1 waits on: while any is advisory, every merge needs an approver. */
 export const SUPERVISING_LAWS: readonly string[] = ["L-0001", "L-0005", "L-0006", "L-0024", "L-0027"];
 
+/** Main is reached by `task.closed` with `outcome: "merged"`, which nothing on main records yet. */
 export const STATIONS: readonly StationColumn[] = [
 	{ station: "Orders", recorded: "yes" },
 	{ station: "Cells", recorded: "yes" },
-	{ station: "Gates", recorded: "partly" },
-	{ station: "Assay", recorded: "no" },
-	{ station: "Dock", recorded: "no" },
+	{ station: "Gates", recorded: "yes" },
+	{ station: "Assay", recorded: "yes" },
+	{ station: "Dock", recorded: "yes" },
 	{ station: "Main", recorded: "no" },
 ];
 
-/** Events by the control plane that mark a task's work as off normal: refusals, conflicts, kills that failed, stale pins. */
-const OFF_NORMAL: readonly string[] = ["launch.refused", "change.refused", "model.refused", "approval.request_refused", "change.conflicted", "sandbox.kill_failed", "image.pin_stale"];
+/** Progress past a refusal: work submitted, an approval asked for, a verdict given. */
+const PROGRESS: readonly string[] = ["change.submitted", "approval.requested", "verification.verdict"];
+/**
+ * Events by the control plane that mark a task's work as off normal, each with the later
+ * events that show the task got past it. A kill that failed stays off normal while the task is open.
+ */
+const OFF_NORMAL: Readonly<Record<string, readonly string[]>> = {
+	"launch.refused": [...PROGRESS, "sandbox.started"],
+	"change.refused": PROGRESS,
+	"model.refused": PROGRESS,
+	"approval.request_refused": PROGRESS,
+	"verification.run_refused": PROGRESS,
+	"verification.verdict_refused": PROGRESS,
+	"change.conflicted": [...PROGRESS, "change.synced"],
+	"image.pin_stale": [...PROGRESS, "sandbox.started"],
+	"sandbox.kill_failed": [],
+};
 /** States in which a task's work is under way. */
 const RUNNING_STATES: readonly string[] = ["working", "gating", "verifying"];
 /** Enforcement states that count as in force for L-0037 (laws/README.md); anything else, misspellings included, does not. */
 const ENFORCED: readonly string[] = ["runtime", "ci", "review"];
+/** A verifier session's id, `<task>--v<n>`, or one of its runs', `<task>--v<n>--r<m>`: a task id has no `--`. */
+const VERIFIER_ID = /^(.+?)--v\d+(?:--r\d+)?$/;
+/**
+ * A criterion names a decision by linking its record. A link to one of its sections, with
+ * `§` in its text or just after it, cites a part of the decision rather than naming it.
+ */
+const DECISION_LINK = /\[([^\]]*)\]\([^)\s]*docs\/decisions\/(\d{4})-[\w.-]*\.md\)(\s*§)?/g;
 const DAY_MS = 86_400_000;
 const NANO_PER_USD = 1_000_000_000;
 const TITLE_LIMIT = 80;
 const CONTROL_PLANE = "control-plane";
 
-export function floor(input: ReadModelInput): FloorProjection {
+export function vision(input: ReadModelInput): VisionProjection {
+	const replay = replayLog(input);
+	const { checkout } = input;
+	const lanes = sortLanes(checkout.lanes).map(charter => laneLine(replay, charter));
+	const history = checkout.history;
+	const pullRequests = history === NOT_RECORDED ? [] : history.pullRequests;
+	const linked = new Set(lanes.flatMap(line => line.criteria.flatMap(criterion => criterion.pullRequests.map(pr => pr.number))));
+	return {
+		version: PROJECTION_VERSION,
+		room: "vision",
+		log: position(input.log),
+		asOf: input.asOf.toISOString(),
+		history: history === NOT_RECORDED ? NOT_RECORDED : { ref: history.ref, head: history.head, commits: history.commits, pullRequests: pullRequests.length },
+		lanes,
+		unlinked: pullRequests.filter(pr => !linked.has(pr.number)).map(pr => ({ number: pr.number, title: pr.title, date: pr.date })),
+		problems: pullRequests.flatMap(pr => linkProblems(checkout, pr).map(problem => ({ pullRequest: pr.number, problem }))),
+	};
+}
+
+export function flow(input: ReadModelInput): FlowProjection {
 	const replay = replayLog(input);
 	const { checkout, asOf } = input;
 	const lanes = sortLanes(checkout.lanes).map(charter => laneLine(replay, charter));
@@ -111,7 +164,7 @@ export function floor(input: ReadModelInput): FloorProjection {
 	];
 	return {
 		version: PROJECTION_VERSION,
-		room: "floor",
+		room: "flow",
 		log: position(input.log),
 		asOf: asOf.toISOString(),
 		lamp: lamp(reasons),
@@ -130,7 +183,7 @@ export function lane(input: ReadModelInput, id: string): LaneProjection {
 	const charter = input.checkout.lanes.find(candidate => candidate.id === id);
 	if (!charter) throw new ProjectionError(`no lane charter with id ${id}`);
 	const front = charter.front ?? {};
-	const sections = markdownSections(charter.text);
+	const sections = charterSections(charter.text);
 	return {
 		version: PROJECTION_VERSION,
 		room: "lane",
@@ -148,19 +201,25 @@ export function lane(input: ReadModelInput, id: string): LaneProjection {
 	};
 }
 
-/** A task's traveler; throws if no event up to `at` names the task. */
+/** A task's traveler; throws if no event up to `at` names the task, or for a verifier session's id, which names no task. */
 export function task(input: ReadModelInput, id: string): TaskProjection {
 	const replay = replayLog(input);
 	const facts = replay.tasks.get(id);
-	if (!facts) throw new ProjectionError(`no event names task ${id}`);
+	if (!facts) throw new ProjectionError(`no event names task ${id}${VERIFIER_ID.test(id) ? `: ${id} is a verifier session or run, whose events are its task's` : ""}`);
 	const view = taskView(replay, facts);
 	const recorded = facts.recorded;
 	const payload = recorded && isRecord(recorded.payload) ? recorded.payload : {};
 	const budget = taskBudget(payload.budget);
-	const submissions = controlPlane(facts.events, "change.submitted").filter(event => isRecord(event.payload) && typeof event.payload.pull_request === "string");
-	const runEnds = controlPlane(facts.events, "task.run_ended");
-	const pullRequest = submissions.at(-1)?.payload;
+	const own = controlPlaneEvents(facts.events);
+	const runEnds = own.filter(event => event.type === "task.run_ended");
 	const endReason = runEnds.at(-1)?.payload;
+	const verifications = verificationViews(replay, facts);
+	const verifiedBy = verifications.findLast(verification => verification.verdict !== NOT_RECORDED);
+	const newestVerdict = verifiedBy === undefined || verifiedBy.verdict === NOT_RECORDED ? undefined : { ...verifiedBy.verdict, verification: verifiedBy.number };
+	const verified = own.findLast(event => event.type === "task.verified");
+	const verifiedPayload = verified && isRecord(verified.payload) ? verified.payload : {};
+	const closed = own.find(event => event.type === "task.closed");
+	const closedPayload = closed && isRecord(closed.payload) ? closed.payload : {};
 	return {
 		version: PROJECTION_VERSION,
 		room: "task",
@@ -181,20 +240,40 @@ export function task(input: ReadModelInput, id: string): TaskProjection {
 					deadlineMinutes: typeof payload.deadline_minutes === "number" ? payload.deadline_minutes : NOT_RECORDED,
 					deadline: text(payload.deadline),
 					instructions: text(payload.instructions),
+					serves: view.tag.serves,
 					acceptance: (Array.isArray(payload.acceptance) ? payload.acceptance : [])
 						.filter(criterion => typeof criterion === "string")
-						.map((criterion, index) => ({ number: index + 1, text: criterion, shown: NOT_RECORDED })),
+						.map((criterion, index) => {
+							const value = newestVerdict?.criteria[index];
+							return {
+								number: index + 1,
+								text: criterion,
+								verdict:
+									newestVerdict === undefined || value === undefined
+										? NOT_RECORDED
+										: { value, verification: newestVerdict.verification, seq: newestVerdict.seq, comment: newestVerdict.comment },
+							};
+						}),
 				}
 			: NOT_RECORDED,
 		state: view.state ?? NOT_RECORDED,
 		station: view.tag.station,
 		lamp: view.tag.lamp,
 		stamps: view.stamps,
-		sessions: sessions(replay, facts),
+		sessions: doerSessions(replay, facts),
 		budget: budget ? gauge(budget, replay.ledger.spent({ task: id })) : NOT_RECORDED,
-		pullRequest: isRecord(pullRequest) && typeof pullRequest.pull_request === "string" ? pullRequest.pull_request : NOT_RECORDED,
+		gates: own
+			.filter(event => event.type === "gate.result")
+			.map((event): GateView => {
+				const result = isRecord(event.payload) ? event.payload : {};
+				return { seq: event.seq, ts: event.ts, gate: text(result.gate), head: text(result.head), result: text(result.result) };
+			}),
+		verifications,
+		verified: verified ? { seq: verified.seq, ts: verified.ts, head: text(verifiedPayload.head), verification: numberOf(verifiedPayload.verification) } : NOT_RECORDED,
+		closed: closed ? { seq: closed.seq, ts: closed.ts, outcome: text(closedPayload.outcome), reason: text(closedPayload.reason) } : NOT_RECORDED,
+		pullRequest: view.tag.pullRequest,
 		endReason: isRecord(endReason) ? text(endReason.reason) : NOT_RECORDED,
-		events: facts.events.map(event => ({ seq: event.seq, type: event.type, actor: event.actor })),
+		events: [...facts.events, ...facts.verifier].sort((a, b) => a.seq - b.seq).map(event => ({ seq: event.seq, type: event.type, actor: event.actor, task: event.task ?? id })),
 	};
 }
 
@@ -220,8 +299,8 @@ export function halt(input: ReadModelInput): HaltProjection {
 	for (const facts of replay.tasks.values()) {
 		const repo = repoOf(facts);
 		if (repo !== undefined) repos.add(`repo:${repo}`);
-		for (const session of sessions(replay, facts)) {
-			if (session.stop === NOT_RECORDED) running.push({ task: facts.id, lane: facts.lane ?? NOT_RECORDED, repo: repo ?? NOT_RECORDED, seq: session.seq, started: session.started });
+		for (const { start, stop } of sandboxes([...facts.events, ...facts.verifier])) {
+			if (stop === undefined) running.push({ task: facts.id, session: start.task ?? facts.id, lane: facts.lane ?? NOT_RECORDED, repo: repo ?? NOT_RECORDED, seq: start.seq, started: start.ts });
 		}
 	}
 	return {
@@ -246,8 +325,8 @@ export function rules(checkout: Checkout): RulesProjection {
 		return { id: text(front.id), title: text(front.title), kind: text(front.kind), status: text(front.status), proposed: text(front.proposed), approved: text(front.approved), file: amendment.file };
 	});
 	const decisions: DecisionEntry[] = checkout.decisions.map(decision => ({
-		number: decision.file.split("/").pop()?.slice(0, 4) ?? decision.file,
-		title: /^# \d{4}: (.+)$/m.exec(decision.text)?.[1]?.trim() ?? NOT_RECORDED,
+		number: decisionNumber(decision),
+		title: decisionTitle(decision),
 		status: /^- \*\*Status:\*\* *(.+)$/m.exec(decision.text)?.[1]?.trim() ?? NOT_RECORDED,
 		file: decision.file,
 	}));
@@ -272,6 +351,8 @@ interface TaskFacts {
 	readonly id: string;
 	/** Every event naming the task. */
 	readonly events: readonly LoggedEvent[];
+	/** Every event naming one of its verifier sessions or their runs. */
+	readonly verifier: readonly LoggedEvent[];
 	/** Its first `task.recorded` by an approver on the roster. */
 	readonly recorded: LoggedEvent | undefined;
 	/** The lane its recording names, or else the first lane an event of it names. */
@@ -289,17 +370,20 @@ function replayLog(input: ReadModelInput): Replay {
 		// HaltState put the scope in force, so a `halt.raised` of it exists.
 		return { scope, by: raised?.actor ?? "", reason: typeof payload.reason === "string" ? payload.reason : "", seq: raised?.seq ?? 0, ts: raised?.ts ?? "" };
 	});
-	const byTask = new Map<string, LoggedEvent[]>();
+	const byTask = new Map<string, { own: LoggedEvent[]; verifier: LoggedEvent[] }>();
 	for (const event of events) {
 		if (event.task === null) continue;
-		const list = byTask.get(event.task) ?? [];
-		list.push(event);
-		byTask.set(event.task, list);
+		const verifierOf = VERIFIER_ID.exec(event.task)?.[1];
+		const id = verifierOf ?? event.task;
+		const lists = byTask.get(id) ?? { own: [], verifier: [] };
+		(verifierOf === undefined ? lists.own : lists.verifier).push(event);
+		byTask.set(id, lists);
 	}
 	const tasks = new Map<string, TaskFacts>();
-	for (const [id, list] of byTask) {
-		const recorded = list.find(event => event.type === "task.recorded" && approvers.has(event.actor));
-		tasks.set(id, { id, events: list, recorded, lane: recorded?.lane ?? list.find(event => event.lane !== null)?.lane ?? null });
+	for (const [id, { own, verifier }] of byTask) {
+		const recorded = own.find(event => event.type === "task.recorded" && approvers.has(event.actor));
+		const lane = recorded?.lane ?? own.find(event => event.lane !== null)?.lane ?? verifier.find(event => event.lane !== null)?.lane ?? null;
+		tasks.set(id, { id, events: own, verifier, recorded, lane });
 	}
 	return { input, ledger: Ledger.fromLog(log), halts, channel: channelState(log, approvers), tasks };
 }
@@ -331,6 +415,8 @@ function laneLine(replay: Replay, charter: CharterFile): LaneLine {
 		...views.flatMap(view => view.tag.lamp.reasons.filter(reason => view.open || reason.color === "blue").map(reason => ({ ...reason, text: `${view.tag.id}: ${reason.text}` }))),
 	];
 	const laneLamp = lamp(reasons);
+	const tags = views.map(view => view.tag);
+	const criteria = laneCriteria(replay.input.checkout, charter, tags);
 	return {
 		id: charter.id,
 		title: text(front.title),
@@ -340,12 +426,95 @@ function laneLine(replay: Replay, charter: CharterFile): LaneLine {
 		quiet: laneLamp.color === "white" || laneLamp.color === "green",
 		budget,
 		window,
-		criteria: criteria(markdownSections(charter.text).get("Success criteria")),
+		criteria,
+		progress: criteriaCount(criteria),
 		breaker: NOT_RECORDED,
 		recentDefects: NOT_RECORDED,
 		openDecisions: openRequests(replay.channel).filter(record => record.lane === charter.id).length,
-		tasks: views.map(view => view.tag),
+		tasks: tags,
+		upkeep: tags.filter(tag => tag.serves === NOT_RECORDED || tag.serves.length === 0).map(tag => tag.id),
 	};
+}
+
+/**
+ * Each of the charter's criteria with the work linked to it: the merged pull requests whose
+ * `Serves` lines name it or that build a step of a decision it names, and the tasks whose
+ * records name it. Never `met`: only the approver attests that (L-0008 §4).
+ */
+function laneCriteria(checkout: Checkout, charter: CharterFile, tags: readonly TaskTag[]): CriterionProgress[] {
+	const history = checkout.history;
+	const pullRequests = history === NOT_RECORDED ? [] : history.pullRequests;
+	return charterCriteria(charter.text).map(criterion => {
+		const named = [...new Set([...criterion.text.matchAll(DECISION_LINK)].filter(match => match[3] === undefined && !(match[1] ?? "").includes("§")).map(match => match[2] as string))];
+		const decisions = named.map(decision => decisionProgress(checkout, decision));
+		const linked = pullRequests.flatMap(pr => {
+			const via = [
+				...(pr.serves.some(link => link.lane === charter.id && link.criterion === criterion.number) ? ["Serves"] : []),
+				...pr.builds.filter(link => named.includes(link.decision)).map(link => `decision ${link.decision} step ${link.step}`),
+			];
+			return via.length === 0 ? [] : [{ number: pr.number, title: pr.title, date: pr.date, via }];
+		});
+		const tasks = tags.filter(tag => tag.serves !== NOT_RECORDED && tag.serves.includes(criterion.number));
+		const built = decisions.length > 0 && decisions.every(decision => decision.built);
+		return {
+			number: criterion.number,
+			title: criterion.title,
+			text: criterion.text,
+			status: built ? "built" : linked.length > 0 || tasks.length > 0 ? "in progress" : history === NOT_RECORDED ? NOT_RECORDED : "not started",
+			met: NOT_RECORDED,
+			decisions,
+			pullRequests: linked,
+			tasks,
+		};
+	});
+}
+
+function criteriaCount(criteria: readonly CriterionProgress[]): CriteriaCount {
+	const count = (status: CriterionProgress["status"]): number => criteria.filter(criterion => criterion.status === status).length;
+	return { notStarted: count("not started"), inProgress: count("in progress"), built: count("built"), notRecorded: count(NOT_RECORDED), met: NOT_RECORDED };
+}
+
+/** A decision's build order, each step with the merged pull requests that build it: `6a` and `6b` build step 6. */
+function decisionProgress(checkout: Checkout, decision: string): DecisionProgress {
+	const file = checkout.decisions.find(candidate => decisionNumber(candidate) === decision);
+	const steps = file === undefined ? [] : buildSteps(file);
+	if (file === undefined || steps.length === 0) return { decision, title: file === undefined ? NOT_RECORDED : decisionTitle(file), steps: NOT_RECORDED, built: false };
+	const history = checkout.history;
+	const pullRequests = history === NOT_RECORDED ? [] : history.pullRequests;
+	const progress: StepProgress[] = steps.map(step => {
+		const builtBy = pullRequests.flatMap(pr => pr.builds.filter(link => link.decision === decision && Number.parseInt(link.step, 10) === step.step).map(link => ({ number: pr.number, step: link.step })));
+		return { step: step.step, title: step.title, builtBy, built: builtBy.length > 0 };
+	});
+	return { decision, title: decisionTitle(file), steps: progress, built: progress.every(step => step.built) };
+}
+
+/** The numbered items at the start of a line in a decision's `## Build order` section. */
+function buildSteps(file: MarkdownFile): { readonly step: number; readonly title: string }[] {
+	const section = charterSections(file.text).get("Build order") ?? "";
+	return [...section.matchAll(/^(\d+)\. +(.+)$/gm)].map(match => {
+		const line = match[2] as string;
+		const lead = /^\*\*(.+?)\*\*/.exec(line)?.[1] ?? line;
+		return { step: Number(match[1]), title: lead.replace(/[.,:]+$/, "") };
+	});
+}
+
+/** What a merged pull request's links name that the checkout doesn't have, and the link lines it ignored. */
+function linkProblems(checkout: Checkout, pr: MergedPullRequest): string[] {
+	const problems: string[] = [];
+	for (const link of pr.serves) {
+		const charter = checkout.lanes.find(candidate => candidate.id === link.lane);
+		if (charter === undefined) problems.push(`Serves: ${link.lane} #${link.criterion}: no lane charter has the id ${link.lane}`);
+		else if (!charterCriteria(charter.text).some(criterion => criterion.number === link.criterion)) problems.push(`Serves: ${link.lane} #${link.criterion}: ${link.lane} has no criterion ${link.criterion}`);
+	}
+	for (const link of pr.builds) {
+		const file = checkout.decisions.find(candidate => decisionNumber(candidate) === link.decision);
+		const steps = file === undefined ? [] : buildSteps(file);
+		if (file === undefined) problems.push(`decision ${link.decision} step ${link.step}: no decision ${link.decision} in docs/decisions`);
+		else if (steps.length === 0) problems.push(`decision ${link.decision} step ${link.step}: decision ${link.decision} has no numbered build order`);
+		else if (!steps.some(step => step.step === Number.parseInt(link.step, 10))) problems.push(`decision ${link.decision} step ${link.step}: decision ${link.decision} has no step ${Number.parseInt(link.step, 10)}`);
+	}
+	for (const line of pr.malformed) problems.push(`ignored, as it doesn't parse: ${line}`);
+	return problems;
 }
 
 interface TaskView {
@@ -373,12 +542,13 @@ function taskView(replay: Replay, facts: TaskFacts): TaskView {
 	const open = state !== undefined && state.state !== "closed";
 	const payload = facts.recorded && isRecord(facts.recorded.payload) ? facts.recorded.payload : {};
 	const repo = repoOf(facts);
+	const own = controlPlaneEvents(facts.events);
 	const reasons: LampReason[] = [];
 	/** The event that put the task in its present state. */
 	const last = stamps.at(-1);
 	const entered = last ? { seq: last.seq } : {};
 	if (state === undefined) {
-		for (const event of controlPlane(facts.events, "task.refused")) reasons.push({ color: "amber", text: `recording refused: ${codeOf(event)}`, seq: event.seq });
+		for (const event of own.filter(candidate => candidate.type === "task.refused")) reasons.push({ color: "amber", text: `recording refused: ${codeOf(event)}`, seq: event.seq });
 	} else if (state.state === "closed" && state.outcome === "not_done") {
 		reasons.push({ color: "amber", text: `closed, not done: ${state.reason}`, ...entered });
 	} else if (open) {
@@ -386,18 +556,16 @@ function taskView(replay: Replay, facts: TaskFacts): TaskView {
 			if (scopeCovers(halt.scope, { lane: facts.lane ?? "", repo: repo ?? "" })) reasons.push({ color: "red", text: `halt in force: ${halt.scope}`, seq: halt.seq });
 		}
 		if (state.state === "held") reasons.push({ color: "red", text: `held: ${state.code}`, ...entered });
-		const since = facts.recorded?.seq ?? 0;
-		for (const event of facts.events) {
-			if (event.seq > since && event.actor === CONTROL_PLANE && OFF_NORMAL.includes(event.type)) reasons.push({ color: "amber", text: `${event.type}${isRecord(event.payload) && typeof event.payload.code === "string" ? `: ${event.payload.code}` : ""}`, seq: event.seq });
-		}
+		reasons.push(...offNormal(facts), ...failedChecks(own));
 		if (RUNNING_STATES.includes(state.state)) reasons.push({ color: "green", text: state.state, ...entered });
 	}
 	for (const record of openRequests(replay.channel).filter(candidate => candidate.task === facts.id)) {
 		reasons.push({ color: "blue", text: `approval requested on issue #${record.issue}` });
 	}
-	for (const session of sessions(replay, facts)) {
-		if (session.stop === NOT_RECORDED) reasons.push({ color: "green", text: "session started; no stop recorded", seq: session.seq });
+	for (const { start, stop } of sandboxes([...facts.events, ...facts.verifier])) {
+		if (stop === undefined) reasons.push({ color: "green", text: `${start.task === facts.id ? "session" : `${start.task ?? ""} session`} started; no stop recorded`, seq: start.seq });
 	}
+	const submission = own.findLast(event => event.type === "change.submitted" && isRecord(event.payload) && typeof event.payload.pull_request === "string");
 	return {
 		tag: {
 			id: facts.id,
@@ -407,11 +575,62 @@ function taskView(replay: Replay, facts: TaskFacts): TaskView {
 			state: state ?? NOT_RECORDED,
 			station: state ? stationOf(state, submitted) : NOT_RECORDED,
 			lamp: lamp(reasons),
+			serves: Array.isArray(payload.serves) && payload.serves.every(number => typeof number === "number") ? (payload.serves as number[]) : NOT_RECORDED,
+			verdicts: own
+				.filter(event => event.type === "verification.verdict")
+				.map(event => {
+					const verdict = isRecord(event.payload) ? event.payload : {};
+					return { verification: typeof verdict.verification === "number" ? verdict.verification : 0, outcome: text(verdict.outcome), seq: event.seq };
+				}),
+			pullRequest: submission && isRecord(submission.payload) ? text(submission.payload.pull_request) : NOT_RECORDED,
 		},
 		state,
 		stamps,
 		open,
 	};
+}
+
+/**
+ * Amber reasons for an open task's off-normal events after its recording, its verifier
+ * sessions' included: each until a later event shows the task got past it. A launch
+ * refused is past once a sandbox of the same session starts; anything else once work is
+ * submitted, an approval asked for, or a verdict given.
+ */
+function offNormal(facts: TaskFacts): LampReason[] {
+	const since = facts.recorded?.seq ?? 0;
+	const events = controlPlaneEvents([...facts.events, ...facts.verifier]).sort((a, b) => a.seq - b.seq);
+	const reasons: LampReason[] = [];
+	for (const event of events) {
+		const clearedBy = OFF_NORMAL[event.type];
+		if (event.seq <= since || clearedBy === undefined) continue;
+		const past = events.some(later => later.seq > event.seq && clearedBy.includes(later.type) && (later.type !== "sandbox.started" || later.task === event.task));
+		if (!past) reasons.push({ color: "amber", text: `${event.type}${isRecord(event.payload) && typeof event.payload.code === "string" ? `: ${event.payload.code}` : ""}`, seq: event.seq });
+	}
+	return reasons;
+}
+
+/**
+ * Amber reasons for gates and a verdict that failed on the branch's current head: the newest
+ * result of each gate, and the newest verdict. A push that moves the head leaves them behind,
+ * the new head awaiting its gates.
+ */
+function failedChecks(own: readonly LoggedEvent[]): LampReason[] {
+	const move = own.findLast(event => HEAD_MOVES.includes(event.type) && isRecord(event.payload) && typeof event.payload.commit === "string");
+	const head = move && isRecord(move.payload) ? move.payload.commit : undefined;
+	const onHead = (event: LoggedEvent): boolean => isRecord(event.payload) && event.payload.head === head;
+	const reasons: LampReason[] = [];
+	const newestByGate = new Map<string, LoggedEvent>();
+	for (const event of own) {
+		if (event.type === "gate.result" && onHead(event) && isRecord(event.payload)) newestByGate.set(String(event.payload.gate), event);
+	}
+	for (const [gate, event] of newestByGate) {
+		const result = isRecord(event.payload) ? event.payload.result : undefined;
+		if (result !== "passed") reasons.push({ color: "amber", text: `gate ${gate}: ${typeof result === "string" ? result : NOT_RECORDED}`, seq: event.seq });
+	}
+	const verdict = own.findLast(event => event.type === "verification.verdict" && onHead(event));
+	const outcome = verdict && isRecord(verdict.payload) ? verdict.payload.outcome : undefined;
+	if (verdict && outcome !== "pass") reasons.push({ color: "amber", text: `verdict: ${typeof outcome === "string" ? outcome : NOT_RECORDED}`, seq: verdict.seq });
+	return reasons;
 }
 
 /** Where a task in `state` is along its lane. A held task waits where it was: at its gates once it has submitted. */
@@ -435,31 +654,123 @@ function stationOf(state: TaskState, submitted: boolean): TaskStation {
 	}
 }
 
-/** The task's sessions: each control-plane `sandbox.started`, with the first `sandbox.stopped` after it and before the next start. */
-function sessions(replay: Replay, facts: TaskFacts): SessionView[] {
-	const { asOf } = replay.input;
-	const marks = facts.events.filter(event => event.actor === CONTROL_PLANE && (event.type === "sandbox.started" || event.type === "sandbox.stopped"));
-	const views: SessionView[] = [];
-	marks.forEach((event, index) => {
-		if (event.type !== "sandbox.started") return;
-		const next = marks[index + 1];
-		const stop = next?.type === "sandbox.stopped" ? next : undefined;
-		const started = isRecord(event.payload) ? event.payload : {};
-		const stopped = stop && isRecord(stop.payload) ? stop.payload : {};
-		const end = stop ? Date.parse(stop.ts) : asOf.getTime();
-		const last = stop?.seq ?? replay.input.log.at;
-		const spend = Ledger.fromLog(source(facts.events.filter(candidate => candidate.seq >= event.seq && candidate.seq <= last)));
-		views.push({
-			seq: event.seq,
-			started: event.ts,
-			model: text(started.model),
-			deadline: text(started.deadline),
-			stop: stop ? { seq: stop.seq, ts: stop.ts, reason: text(stopped.reason), exitCode: typeof stopped.exit_code === "number" ? stopped.exit_code : NOT_RECORDED } : NOT_RECORDED,
-			elapsedMs: Math.max(0, end - Date.parse(event.ts)),
-			spent: spend.spent({ task: facts.id }),
-		});
+/** Each control-plane `sandbox.started` among `events`, with the first `sandbox.stopped` of the same id after it and before that id's next start. */
+function sandboxes(events: readonly LoggedEvent[]): { readonly start: LoggedEvent; readonly stop: LoggedEvent | undefined }[] {
+	const marks = controlPlaneEvents(events)
+		.filter(event => event.type === "sandbox.started" || event.type === "sandbox.stopped")
+		.sort((a, b) => a.seq - b.seq);
+	return marks.flatMap((event, index) => {
+		if (event.type !== "sandbox.started") return [];
+		const next = marks.slice(index + 1).find(candidate => candidate.task === event.task);
+		return [{ start: event, stop: next?.type === "sandbox.stopped" ? next : undefined }];
 	});
-	return views;
+}
+
+/**
+ * The task's doer sessions: each `task.session_started`, with the sandbox, stop and
+ * `task.session_ended` recorded before the next session started. A hand run recorded none:
+ * each of its sandboxes is a session.
+ */
+function doerSessions(replay: Replay, facts: TaskFacts): SessionView[] {
+	const { asOf, log } = replay.input;
+	const own = controlPlaneEvents(facts.events);
+	const spentBetween = (from: number, to: number): Amount => Ledger.fromLog(source(facts.events.filter(event => event.seq >= from && event.seq <= to))).spent({ task: facts.id });
+	const elapsed = (start: LoggedEvent, stop: LoggedEvent | undefined): number => Math.max(0, (stop ? Date.parse(stop.ts) : asOf.getTime()) - Date.parse(start.ts));
+	const stopOf = (stop: LoggedEvent | undefined): SessionView["stop"] => {
+		if (stop === undefined) return NOT_RECORDED;
+		const stopped = isRecord(stop.payload) ? stop.payload : {};
+		return { seq: stop.seq, ts: stop.ts, reason: text(stopped.reason), exitCode: typeof stopped.exit_code === "number" ? stopped.exit_code : NOT_RECORDED };
+	};
+	const starts = own.filter(event => event.type === "task.session_started");
+	if (starts.length === 0) {
+		return sandboxes(facts.events).map(({ start, stop }) => {
+			const started = isRecord(start.payload) ? start.payload : {};
+			return {
+				seq: start.seq,
+				started: start.ts,
+				number: NOT_RECORDED,
+				purpose: NOT_RECORDED,
+				minutes: NOT_RECORDED,
+				model: text(started.model),
+				deadline: text(started.deadline),
+				sandbox: { seq: start.seq, ts: start.ts },
+				stop: stopOf(stop),
+				ended: NOT_RECORDED,
+				elapsedMs: elapsed(start, stop),
+				spent: spentBetween(start.seq, stop?.seq ?? log.at),
+			};
+		});
+	}
+	return starts.map((start, index) => {
+		const opened = isRecord(start.payload) ? start.payload : {};
+		const until = starts[index + 1]?.seq ?? Number.POSITIVE_INFINITY;
+		const within = own.filter(event => event.seq > start.seq && event.seq < until);
+		const sandbox = within.find(event => event.type === "sandbox.started");
+		const stop = sandbox === undefined ? undefined : within.find(event => event.type === "sandbox.stopped" && event.seq > sandbox.seq);
+		const ended = within.find(event => event.type === "task.session_ended");
+		const endedPayload = ended && isRecord(ended.payload) ? ended.payload : {};
+		const sandboxPayload = sandbox && isRecord(sandbox.payload) ? sandbox.payload : {};
+		return {
+			seq: start.seq,
+			started: start.ts,
+			number: numberOf(opened.session),
+			purpose: text(opened.purpose),
+			minutes: numberOf(opened.minutes),
+			model: text(sandboxPayload.model),
+			deadline: text(sandboxPayload.deadline),
+			sandbox: sandbox ? { seq: sandbox.seq, ts: sandbox.ts } : NOT_RECORDED,
+			stop: stopOf(stop),
+			ended: ended ? { seq: ended.seq, ts: ended.ts, reason: text(endedPayload.reason), minutes: numberOf(endedPayload.minutes) } : NOT_RECORDED,
+			elapsedMs: sandbox ? elapsed(sandbox, stop) : 0,
+			spent: spentBetween(start.seq, ended?.seq ?? log.at),
+		};
+	});
+}
+
+/** The task's verifications: each `verification.started`, with the events of the same number, and its session's spend. */
+function verificationViews(replay: Replay, facts: TaskFacts): VerificationView[] {
+	const own = controlPlaneEvents(facts.events);
+	return own
+		.filter(event => event.type === "verification.started")
+		.map(start => {
+			const started = isRecord(start.payload) ? start.payload : {};
+			const number = typeof started.verification === "number" ? started.verification : 0;
+			const of = (type: string): LoggedEvent[] => own.filter(event => event.type === type && isRecord(event.payload) && event.payload.verification === number);
+			const session = text(started.session);
+			const cap = taskBudget(started.budget);
+			const verdict = of("verification.verdict")[0];
+			const verdictPayload = verdict && isRecord(verdict.payload) ? verdict.payload : {};
+			const ended = of("verification.ended")[0];
+			const endedPayload = ended && isRecord(ended.payload) ? ended.payload : {};
+			return {
+				number,
+				seq: start.seq,
+				ts: start.ts,
+				session,
+				head: text(started.head),
+				model: text(started.model),
+				budget: cap === undefined || session === NOT_RECORDED ? NOT_RECORDED : gauge(cap, replay.ledger.spent({ task: session })),
+				minutes: numberOf(started.minutes),
+				runMinutes: numberOf(started.run_minutes),
+				runs: of("verification.run").map(event => {
+					const run = isRecord(event.payload) ? event.payload : {};
+					const exit = run.exit_code;
+					return { run: numberOf(run.run), seq: event.seq, exitCode: typeof exit === "number" || exit === null ? exit : NOT_RECORDED, timedOut: run.timed_out === true, wallMs: numberOf(run.wall_ms) };
+				}),
+				refusals: [...of("verification.run_refused"), ...of("verification.verdict_refused")].sort((a, b) => a.seq - b.seq).map(event => ({ seq: event.seq, type: event.type, code: codeOf(event) })),
+				verdict: verdict
+					? {
+							seq: verdict.seq,
+							ts: verdict.ts,
+							outcome: text(verdictPayload.outcome),
+							criteria: Array.isArray(verdictPayload.criteria) ? verdictPayload.criteria.map(value => String(value)) : [],
+							gates: (Array.isArray(verdictPayload.gates) ? verdictPayload.gates : []).flatMap(gate => (isRecord(gate) ? [{ gate: String(gate.gate), value: String(gate.value) }] : [])),
+							comment: typeof verdictPayload.comment === "string" && verdictPayload.comment !== "",
+						}
+					: NOT_RECORDED,
+				ended: ended ? { seq: ended.seq, ts: ended.ts, reason: text(endedPayload.reason), minutes: numberOf(endedPayload.minutes), runs: numberOf(endedPayload.runs) } : NOT_RECORDED,
+			};
+		});
 }
 
 /** The Desk's lists and the interruption count. */
@@ -567,7 +878,7 @@ function windowGauge(window: Window | undefined, asOf: Date): Recorded<WindowGau
 	};
 }
 
-/** A task budget as `task.recorded` writes it, in US dollars and tokens. */
+/** A budget as `task.recorded` and `verification.started` write it, in US dollars and tokens. */
 function taskBudget(value: unknown): Amount | undefined {
 	if (!isRecord(value) || typeof value.money_usd !== "number" || typeof value.tokens !== "number") return undefined;
 	return { nanoUsd: Math.round(value.money_usd * NANO_PER_USD), tokens: value.tokens };
@@ -585,8 +896,21 @@ function titleOf(instructions: unknown): string {
 	return line.length > TITLE_LIMIT ? `${line.slice(0, TITLE_LIMIT - 1)}…` : line;
 }
 
+/** A decision record's number, from its file name. */
+function decisionNumber(decision: MarkdownFile): string {
+	return decision.file.split("/").pop()?.slice(0, 4) ?? decision.file;
+}
+
+function decisionTitle(decision: MarkdownFile): Recorded<string> {
+	return /^# \d{4}: (.+)$/m.exec(decision.text)?.[1]?.trim() ?? NOT_RECORDED;
+}
+
 function controlPlane(events: readonly LoggedEvent[], type: string): LoggedEvent[] {
 	return events.filter(event => event.type === type && event.actor === CONTROL_PLANE);
+}
+
+function controlPlaneEvents(events: readonly LoggedEvent[]): LoggedEvent[] {
+	return events.filter(event => event.actor === CONTROL_PLANE);
 }
 
 function codeOf(event: LoggedEvent): string {
@@ -597,6 +921,10 @@ function text(value: unknown): Recorded<string> {
 	return typeof value === "string" && value !== "" ? value : NOT_RECORDED;
 }
 
+function numberOf(value: unknown): Recorded<number> {
+	return typeof value === "number" && Number.isFinite(value) ? value : NOT_RECORDED;
+}
+
 function strings(value: unknown): Recorded<readonly string[]> {
 	return Array.isArray(value) && value.every(item => typeof item === "string") ? value : NOT_RECORDED;
 }
@@ -604,23 +932,4 @@ function strings(value: unknown): Recorded<readonly string[]> {
 function sortLanes(lanes: readonly CharterFile[]): CharterFile[] {
 	const priority = (charter: CharterFile): number => (typeof charter.front?.priority === "number" ? charter.front.priority : Number.POSITIVE_INFINITY);
 	return [...lanes].sort((a, b) => priority(a) - priority(b) || a.id.localeCompare(b.id));
-}
-
-/** A Markdown file's `## ` sections, by heading, each trimmed. */
-function markdownSections(markdown: string): ReadonlyMap<string, string> {
-	const sections = new Map<string, string>();
-	const parts = markdown.split(/^## +(.+)$/m);
-	for (let index = 1; index + 1 < parts.length; index += 2) sections.set((parts[index] as string).trim(), (parts[index + 1] as string).trim());
-	return sections;
-}
-
-/** The numbered criteria of a charter's Success criteria section. */
-function criteria(section: string | undefined): CriterionProgress[] {
-	const found: CriterionProgress[] = [];
-	for (const match of (section ?? "").matchAll(/^(\d+)\. +(.+)$/gm)) {
-		const line = match[2] as string;
-		const title = /^\*\*(.+?)\*\*/.exec(line)?.[1] ?? line.split(/(?<=\.) /)[0] ?? line;
-		found.push({ number: Number(match[1]), title, progress: NOT_RECORDED });
-	}
-	return found;
 }

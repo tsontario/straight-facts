@@ -25,6 +25,8 @@ export interface RecordedTask {
 	readonly budget: Amount;
 	readonly deadlineMinutes: number;
 	readonly acceptance: readonly string[];
+	/** The numbers of its lane's criteria it serves; empty when its record names none. */
+	readonly serves: readonly number[];
 	readonly instructions: string;
 }
 
@@ -46,7 +48,7 @@ export function recordedTasks(log: EventLog, approvers: ReadonlySet<string>): Re
 function readRecord(event: LoggedEvent): RecordedTask | undefined {
 	const payload = event.payload;
 	if (event.task === null || event.lane === null || !isRecord(payload)) return undefined;
-	const { repo, kind, base, model, budget, deadline_minutes: minutes, acceptance, instructions } = payload;
+	const { repo, kind, base, model, budget, deadline_minutes: minutes, acceptance, serves, instructions } = payload;
 	if (typeof repo !== "string" || typeof kind !== "string" || typeof base !== "string" || typeof model !== "string" || typeof instructions !== "string") return undefined;
 	if (typeof minutes !== "number" || !(minutes > 0)) return undefined;
 	if (!isRecord(budget) || typeof budget.money_usd !== "number" || typeof budget.tokens !== "number") return undefined;
@@ -62,6 +64,8 @@ function readRecord(event: LoggedEvent): RecordedTask | undefined {
 		budget: { nanoUsd: Math.round(budget.money_usd * NANO_PER_USD), tokens: budget.tokens },
 		deadlineMinutes: minutes,
 		acceptance: acceptance as string[],
+		// Records from before `serves` was recorded name no criterion.
+		serves: Array.isArray(serves) ? serves.filter(number => typeof number === "number") : [],
 		instructions,
 	};
 }

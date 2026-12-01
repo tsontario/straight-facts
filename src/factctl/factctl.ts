@@ -8,9 +8,9 @@ import { HaltError, raiseHaltAsApprover } from "../halt/halt";
 import { CHECKOUT_ROOT, CheckoutError, loadCheckout } from "../read-model/checkout";
 import { readInput } from "../read-model/input";
 import { ReplayError } from "../read-model/log";
-import { desk, floor, halt, lane, ledger, ProjectionError, rules, task } from "../read-model/projections";
+import { desk, flow, halt, lane, ledger, ProjectionError, rules, task, vision } from "../read-model/projections";
 import type { LedgerFilter, Projection } from "../read-model/types";
-import { deskText, floorText, haltText, laneProjectionText, ledgerText, rulesText, taskText } from "./text";
+import { deskText, flowText, haltText, laneProjectionText, ledgerText, rulesText, taskText, visionText } from "./text";
 
 /**
  * `factctl`, the control plane's command line (decision 0005 §2): one entry point with a
@@ -26,7 +26,8 @@ import { deskText, floorText, haltText, laneProjectionText, ledgerText, rulesTex
 
 export const USAGE = [
 	"usage: bun src/factctl/factctl.ts <command> [--json]",
-	"  floor [--at <event>]",
+	"  vision [--at <event>]",
+	"  flow [--at <event>]",
 	"  lane <lane id> [--at <event>]",
 	"  task <task id> [--at <event>]",
 	"  desk [--at <event>]",
@@ -62,7 +63,8 @@ const OPTIONS = {
 
 /** Which options each command takes, besides `--json`. */
 const ACCEPTS: Readonly<Record<string, readonly string[]>> = {
-	floor: ["at"],
+	vision: ["at"],
+	flow: ["at"],
 	lane: ["at"],
 	task: ["at"],
 	desk: ["at"],
@@ -149,8 +151,10 @@ async function run(args: readonly string[], context: FactctlContext): Promise<nu
 	const input = await readInput({ ...context, at: values.at === undefined ? undefined : eventNumber(values.at) });
 	const snapshot = input.log;
 	switch (command) {
-		case "floor":
-			return print(floor(input), floorText, values.json, context);
+		case "vision":
+			return print(vision(input), visionText, values.json, context);
+		case "flow":
+			return print(flow(input), flowText, values.json, context);
 		case "lane":
 			return print(lane(input, argument as string), laneProjectionText, values.json, context);
 		case "task":

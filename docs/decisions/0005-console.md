@@ -58,7 +58,7 @@ flowchart LR
   HALT -- "halt.raised" --> LOG
 ```
 
-- **The read model** is control-plane code. It turns the event log, up to a given event, and the declarative files in git into projections: the floor, a lane, a task, the desk, the ledger and the rulebook. It keeps no state. Anything it caches can be rebuilt from the log (L-0016 §3).
+- **The read model** is control-plane code. It turns the event log, up to a given event, and the declarative files in git into projections: the vision, the flow, a lane, a task, the desk, the ledger and the rulebook. It keeps no state. Anything it caches can be rebuilt from the log (L-0016 §3). It also reads `main`'s history in the checkout, with git, for the pull requests merged (§6).
 - **It cannot write.** It opens the log read-only. Today `EventLog.open` creates the file and can append, so a read-only way of opening is added to `src/event-log/`, which is protected core.
 - **Both surfaces print projections.** Neither `factctl` nor the console computes a figure of its own. `factctl <room> --json` prints the projection itself, and the console's server returns the same JSON.
 - **Nothing is estimated.** A fact the log doesn't record is shown as "not recorded", never as zero and never as a guess (L-0003 §5).
@@ -106,24 +106,25 @@ The console is organised by how work moves, not by kinds of record.
 
 | Station | A task is here when | Recorded today? |
 |---|---|---|
-| Orders | it is recorded with its lane, kind, base commit and acceptance criteria, and has no session yet | No. Lane-0002's orchestrator records it. |
-| Cells | a session is working on it in a sandbox | Yes: `sandbox.started`, `sandbox.stopped`, `launch.refused`, and its model calls. |
-| Gates | its work is submitted and its kind's gates are running | Partly: `change.submitted`, `change.refused`, `change.pushed`. Gate results are not events. |
-| Assay | the independent verifier is judging it ([L-0020](../../laws/L-0020-independent-verification.md)) | No. Lane-0002's criterion 2. |
-| Dock | its pull request waits for an approver's review ([L-0039](../../laws/L-0039-merge-authority.md)) | No. Reviews are not events. |
+| Orders | it is recorded with its lane, kind, base commit and acceptance criteria, and has no session yet | Yes, since decision 0007's step 1: `task.recorded`. |
+| Cells | a session is working on it in a sandbox | Yes: `task.session_started`, `task.session_ended`, `sandbox.started`, `sandbox.stopped`, `launch.refused`, and its model calls. |
+| Gates | its work is submitted and its kind's gates are running | Yes, since decision 0007's step 3: `change.submitted`, `change.refused`, `change.pushed`, `gate.result`. |
+| Assay | the independent verifier is judging it ([L-0020](../../laws/L-0020-independent-verification.md)) | Yes, since the same step: `verification.started`, `.run`, `.verdict`, `.ended`. The verifier's session and its runs have ids of their own, `<task>--v<n>` and `<task>--v<n>--r<m>`; their events are the task's verification, not tasks. |
+| Dock | its pull request waits for an approver's review ([L-0039](../../laws/L-0039-merge-authority.md)) | Its arrival is: `task.verified`. Reviews are not events. |
 | Main | it is merged | No. Merges are not events. |
 
 **Two views of one lane.**
 
-- The Floor shows every lane by flow: which task is at which station, and which of them needs the approver.
-- A lane's own screen shows it by what its charter asks: each success criterion with the tasks that serve it. Work that serves no criterion is listed apart, as upkeep.
+- The Vision, the console's home, shows every lane by what its charter asks: each success criterion with the work linked to it, and how far that work has come (§6). Work that serves no criterion is listed apart, as upkeep.
+- The Flow, first drawn as the Floor, shows every lane by flow: which task is at which station, and which of them needs the approver. A lane's own screen shows its charter, with each criterion as the Vision shows it, beside its lamp, budget and tasks.
 
-  Value is verified progress on criteria (L-0033 §1). So on this screen a merged task counts for nothing until a criterion is shown to be met.
+  Value is verified progress on criteria (L-0033 §1). So a merged pull request counts for nothing until a criterion is shown to be met, and neither surface says that (§6).
 
 **A task's screen is its traveler:** the tag that rode with it down the line.
 
-- It lists the task's acceptance criteria ([L-0019](../../laws/L-0019-acceptance-criteria.md)), each marked shown or not yet.
+- It lists the task's acceptance criteria ([L-0019](../../laws/L-0019-acceptance-criteria.md)), each with its value in the newest verdict (`met`, `not met` or `not checkable`), that verdict's verification and event, and whether its comment is recorded.
 - It carries one stamp for each station passed. Every stamp opens the events behind it ([L-0030](../../laws/L-0030-traceability.md)).
+- It shows each doer session with its purpose, minutes and spend; the gates' results; and each verification with its verifier session, runs, spend against its cap, verdict and end.
 - While a session runs, the screen also shows the session's time and spend against the task's budget.
 
 **Panel and paper.** State that the machine reports is drawn as a dark instrument panel, with lamps and gauges. Anything a person reads, signs or decides is drawn as paper: a charter, a traveler, a decision slip, an amendment. The approver can tell at a glance whether they are looking at a measurement or a document.
@@ -135,11 +136,11 @@ The console is organised by how work moves, not by kinds of record.
 | White | idle |
 | Green | running |
 | Blue | needs the approver |
-| Amber | off normal: a refusal, a retry, a failed verdict, a stale pin |
+| Amber | off normal: a refusal the task hasn't got past, a failed gate or verdict on its current head, a task closed not done, a stale pin |
 | Red | stopped: a halt, a tripped breaker, a spent budget |
 
 - Blue means "needs the approver" and nothing else. It is lit only for the four reasons of L-0032 §2.
-- Every lamp carries a word, and an off-normal state has its own shape. Colour is never the only signal.
+- A refusal lights amber until the task gets past it: a later submission, approval request or verdict, or, for a launch refused, a sandbox of the same session starting. A refusal that blocks the task stays lit. The task's page and the ledger keep every refusal.
 
 **Quiet lanes fold.** A lane where nothing needs the approver and nothing is off normal is drawn as one line of text.
 
@@ -147,8 +148,9 @@ The console is organised by how work moves, not by kinds of record.
 
 | Room | Shows | Command | What it needs |
 |---|---|---|---|
-| Floor | every lane as a line, and the factory's halt state, budgets and supervision ([L-0037](../../laws/L-0037-bootstrap-supervision.md)) | `factctl floor` | Budgets, halts and sessions: today. Tasks at stations: lane-0002. |
-| Lane | the charter, each criterion with its tasks, the budget, the breaker | `factctl lane <id>` | Charter and budget: today. Criteria progress and breaker state: not recorded. |
+| Vision | every lane by its charter: each success criterion with its status and the work linked to it, merged pull requests linked to nothing, and links that name nothing (§6) | `factctl vision` | The log, the charters and decisions, and `main`'s history in the checkout. |
+| Flow | every lane as a line, and the factory's halt state, budgets and supervision ([L-0037](../../laws/L-0037-bootstrap-supervision.md)) | `factctl flow` | Budgets, halts and sessions: today. Tasks at stations: lane-0002. |
+| Lane | the charter, each criterion as the Vision shows it, the budget, the breaker | `factctl lane <id>` | Charter and budget: today. Breaker state: not recorded. |
 | Task | the traveler, and the session while it runs | `factctl task <id>` | Sessions, model calls and submissions: today. The rest: lane-0002. |
 | Desk | what waits on the approver, each as a full decision slip, and what waits quietly | `factctl desk` | `interruption.pending`: today. Approval requests: step 6b. |
 | Stop | the scope, what it will stop, the reason, and what a stop looks like afterwards | `factctl halt` | Today. |
@@ -163,8 +165,26 @@ The design names three later rooms and does not design them: the plant (images, 
   - "Waiting on you" holds the interruptions recorded under L-0032 §2. Each is drawn as a slip with the decision, the options, the factory's recommendation and the evidence (L-0032 §3), and the date it expires.
   - "Waiting quietly" holds what blocks no work, such as a proposal. It is shown and never pushed.
 - **The count of interruptions** is computed from the log and shown (L-0032 §4).
-- **Human time is not part of this decision.** A browser can time how long a slip stays open. Deciding what that measures defines a protected metric (L-0033 §4): it has to handle an idle tab, and the time an approver spends reading on GitHub or on a phone. Until a decision defines it, both surfaces show the count of interruptions and "time: not recorded".
 - **The objective is shown with its guardrails** (L-0033 §5): escaped defects, time from defect to detection, cost, and breaker trips. Only cost is recorded today.
+
+### 6. Which criterion work serves, and how far a criterion has come
+
+Open question 5 asked how a task names the lane criterion it serves, and who records a criterion as shown. The approver settled it on 2026-12-01.
+
+- **The home view is the Vision:** lane, then success criterion, then the work. The Floor stays as a room, renamed the Flow.
+- **Links live on the work itself.**
+  - A task file may give `serves = [2, 4]`: the numbers of its lane's success criteria, as the numbered items of the charter's Success criteria section number them. `record` refuses any other number with `unknown_criterion`. `task.recorded` records the list, empty when the file gives none, and such a task is upkeep.
+  - The control plane ends the body of each pull request it publishes for a task with a `Serves: <lane> #<n>` line for each of them. It drops any line of the agent's own that starts `Serves:` or `Builds:`: only the approver's record links a task's work to a criterion.
+  - Every other pull request ends its body with `Serves: lane-NNNN #N` lines, and may add `Builds: decision NNNN step N` lines. The repository squash-merges a pull request with its body as the commit message, so these lines land in `main`'s history.
+  - The read model reads `main`'s first-parent history from the checkout with git, never from GitHub. A commit whose title ends `(#N)` is merged pull request N. For history from before this convention, a title's `decision NNNN step N`, with or without a comma, counts as a `Builds:` line, and `lane-NNNN, criterion N` as a `Serves:` line. A link line that doesn't parse is ignored and listed.
+- **A criterion's status is derived, and never says met** ([L-0008](../../laws/L-0008-lane-charter.md) §4):
+  - _not started:_ no merged pull request and no task is linked to it;
+  - _in progress:_ some are, shown with their states: queued, working, submitted, gating, verifying, done or closed;
+  - _built:_ the criterion's text links one or more records in `docs/decisions/`, and every step of each one's Build order has a merged pull request that builds it. A step written `6a` builds step 6. A decision with no numbered build order is never built. A link to a section of a decision, with `§` in its text or right after it, cites that part and doesn't name the decision: lane-0003's criterion 4 cites decision 0002 §5 for the approval channel, and isn't built by decision 0002's steps;
+  - _met:_ no charter marks a criterion met yet, so both surfaces show "met: not recorded", and say that the approver attests it.
+  - Where the checkout is not a git checkout, nothing is known of merged pull requests: a criterion no task serves is "not recorded".
+- **Its evidence is shown under it:** each merged pull request, with its number, title, date and how it links; each task, with its station, lamp and verdicts; and each step of each decision it names, built by which pull request or not built. Merged pull requests linked to no criterion, and links that name no lane, criterion, decision or step the checkout has, are listed apart.
+- **Limits.** A pull request is credited with the step its line names: nothing checks that it built all of that step. "Built" says each step has merged work, not that the criterion is shown. A link line is its author's claim, which review checks.
 
 ## Alternatives
 
@@ -209,7 +229,7 @@ Each step is one pull request and carries its tests. Every task belongs to a lan
 2. **The name.** `factctl` is the approver's working name. Decision 0002 §4 calls the halt command `straight-facts halt`, and L-0005's Enforcement section names `src/halt/cli.ts`. One command line should carry one name.
 3. **Who is stopping?** `--by @handle` is typed, not proven. Raising a halt only tightens, so this matters less than it would for a lift. The record still names someone who may not have acted.
 4. **Should the console ever approve?** The mock-ups show an Approve button and a `factctl approve` command. This decision adopts neither. An untested idea: the browser signs an approval with a passkey held on the approver's Mac, and the control plane verifies the signature against a key listed with the roster. That could authenticate an approval against a session on the approver's own Mac, which a reply on GitHub cannot (decision 0002 §7). It would change decision 0002 §5, and probably [L-0004](../../laws/L-0004-approver-roster.md). Nothing about it has been tried.
-5. **Which criterion does a task serve?** The lane screen needs each task to name the lane criterion it serves, or none. Lane-0002's task record doesn't carry that. It also needs an event that records a criterion as shown, with its evidence. Who records that, and on what evidence, is undecided (L-0008 §4).
+5. **Which criterion does a task serve?** Settled in §6.
 6. **Is a proposal an interruption?** The Desk lists a proposal under "waiting quietly". If L-0032 §2.1 counts a proposed lane or amendment as a request for approval, it is recorded as an interruption and moves to the first list. The console shows what the log says. The rule belongs to L-0032.
 7. **Gateway decisions.** The task screen would show what a task's gateway refused. Those decisions are in each gateway's own log. Decision 0004 asks the same question.
 8. **What is protected?** The read model computes what the approver relies on, and will compute the objective (L-0033 §4). The assistant's suggestion: list the read model and the console's server in `.github/CODEOWNERS` from the start, and leave the pages unlisted. Until [L-0037](../../laws/L-0037-bootstrap-supervision.md) lifts, every pull request needs an approver either way.

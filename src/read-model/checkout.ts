@@ -4,10 +4,13 @@ import { parseApprovers } from "../control-plane/roster";
 import { loadFactoryBudget, loadFactoryWindow, loadLaneCharters, type LaneCharter, type Window } from "../model-proxy/budgets";
 import type { Amount } from "../model-proxy/policy";
 import { isRecord } from "../util/guards";
+import { loadHistory } from "./history";
+import type { MainHistory, Recorded } from "./types";
 
 /**
  * The declarative files in git that the read model reads (decision 0005 §1): the roster,
- * the lane charters and the factory budget, the laws, the amendments and the decisions.
+ * the lane charters and the factory budget, the laws, the amendments and the decisions;
+ * and `main`'s history, for the pull requests merged (`history.ts`).
  * Loading only reads files; what they mean is worked out in `projections.ts`. Replay moves
  * only the log's position: these are always as they are in the checkout.
  */
@@ -34,6 +37,8 @@ export interface Checkout {
 	readonly laws: readonly MarkdownFile[];
 	readonly amendments: readonly MarkdownFile[];
 	readonly decisions: readonly MarkdownFile[];
+	/** Not recorded when the checkout is not a git checkout. */
+	readonly history: Recorded<MainHistory>;
 }
 
 /** The checkout this file is in. */
@@ -65,6 +70,7 @@ export async function loadCheckout(root: string = CHECKOUT_ROOT): Promise<Checko
 			laws: await markdownFiles(root, "laws", name => /^L-\d{4}-/.test(name)),
 			amendments: await markdownFiles(root, "amendments", name => /^\d{4}-/.test(name)),
 			decisions: await markdownFiles(root, "docs/decisions", name => /^\d{4}-/.test(name)),
+			history: await loadHistory(root),
 		};
 	} catch (error) {
 		throw new CheckoutError(`cannot read the checkout at ${root}: ${error instanceof Error ? error.message : String(error)}`);

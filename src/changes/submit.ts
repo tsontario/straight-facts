@@ -25,7 +25,7 @@ import {
 	rewriteLockfile,
 	unexpectedHeaders,
 } from "./checks";
-import type { Publisher } from "./publish";
+import { withServes, type Publisher } from "./publish";
 import type { Scanner } from "./scan";
 
 /**
@@ -56,7 +56,8 @@ import type { Scanner } from "./scan";
  *    other media in the pull request;
  * 7. checks that the push fast-forwards the task's own branch, then pushes it; hands any
  *    commit of its own back to the sandbox, so the agent's next submission still
- *    fast-forwards the branch; and opens or updates the branch's pull request. If the
+ *    fast-forwards the branch; and opens or updates the branch's pull request, its body
+ *    ending with the control plane's `Serves:` lines for the task (`withServes`). If the
  *    work doesn't fast-forward the branch, say because it has moved on GitHub, it hands
  *    the branch's head back instead, for the agent to merge, and refuses the work. Either
  *    way, if neither the work nor the branch contains `main`, it says so, pointing the
@@ -74,6 +75,8 @@ export interface SubmitTask {
 	/** The commit the task's workspace started from. */
 	readonly base: string;
 	readonly kind: TaskKind;
+	/** The numbers of its lane's criteria the task serves: its pull request's body ends with a `Serves:` line for each (`withServes`). */
+	readonly serves: readonly number[];
 }
 
 export type ExportResult = "ok" | "empty" | "too_large" | "failed";
@@ -279,7 +282,7 @@ export async function submitWork(context: SubmitContext, submission: Submission)
 		// The commit the control plane added must reach the sandbox before anything else can fail.
 		const workspace = head === incoming ? "unchanged" : await handBack(context, incoming, head, dir);
 		if (halted()) return refuse("halted", pushedOnly);
-		const pullRequest = await context.publisher.pullRequest(branch, title, body);
+		const pullRequest = await context.publisher.pullRequest(branch, title, withServes(body, task.laneId, task.serves));
 		const lockfileRewritten = head !== incoming;
 		record("change.submitted", { branch, commit: head, commits: commits.length, paths: paths.length, lockfile_rewritten: lockfileRewritten, workspace, pull_request: pullRequest });
 		return { ok: true, pullRequest, commit: head, lockfileRewritten, workspace, behindMain };
@@ -459,7 +462,7 @@ async function rewriteLockfiles(context: SubmitContext, incoming: string, change
  * `incoming`, or the task branch's head once it has moved on. The sandbox fast-forwards to
  * it only if its HEAD is still `incoming` and `head` descends from it.
  */
-export async function handBack(context: Pick<SubmitContext, "clone" | "task" | "handBack">, incoming: string, head: string, dir: string): Promise<HandBackResult> {
+export async function handBack(context: Pick<SubmitContext, "clone" | "handBack"> & { readonly task: Pick<SubmitTask, "taskId"> }, incoming: string, head: string, dir: string): Promise<HandBackResult> {
 	const ref = `refs/sf/published/${context.task.taskId}`;
 	const file = join(dir, "published.bundle");
 	await context.clone.run(["update-ref", ref, head]);

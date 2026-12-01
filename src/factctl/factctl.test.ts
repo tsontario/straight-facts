@@ -7,7 +7,7 @@ import { CHECKOUT_ROOT, loadCheckout, type Checkout } from "../read-model/checko
 import { EventLog, type LoggedEvent } from "../event-log/event-log";
 import { HALT_FILE_NAME } from "../gateway/halt";
 import { readLog } from "../read-model/log";
-import { desk, floor, halt, lane, ledger, rules, task, type ReadModelInput } from "../read-model/projections";
+import { desk, flow, halt, lane, ledger, rules, task, vision, type ReadModelInput } from "../read-model/projections";
 import { APPROVER, AS_OF, EVENTS, eventTime, recordLog, writeCheckout } from "../read-model/test-support";
 import { factctl, USAGE } from "./factctl";
 
@@ -84,7 +84,8 @@ describe("factctl's rooms", () => {
 	test("--json prints each room's projection itself, as the read model computes it", async () => {
 		const read = readModel();
 		const cases: [string[], unknown][] = [
-			[["floor"], floor(read)],
+			[["vision"], vision(read)],
+			[["flow"], flow(read)],
 			[["lane", "lane-a"], lane(read, "lane-a")],
 			[["task", "t-1"], task(read, "t-1")],
 			[["desk"], desk(read)],
@@ -101,26 +102,31 @@ describe("factctl's rooms", () => {
 	});
 
 	test("--at replays to an event: the figures are as of that event, and its time", async () => {
-		const result = await run("floor", "--at", "8", "--json");
-		expect(JSON.parse(result.out)).toEqual(floor(readModel(8)));
+		const result = await run("flow", "--at", "8", "--json");
+		expect(JSON.parse(result.out)).toEqual(flow(readModel(8)));
+		expect(JSON.parse((await run("vision", "--at", "8", "--json")).out)).toEqual(vision(readModel(8)));
 		const text = await run("ledger", "--at", "4");
 		expect(text.out.split("\n").slice(0, 2)).toEqual(["replay: event 4 of 21; charters and laws as in the checkout; chain verified (21 events)", "4 of 4 matching events"]);
 		expect(text.out.split("\n").slice(2).map(line => Number(line.split("  ")[0]))).toEqual([1, 2, 3, 4]);
-		expect(await run("floor", "--at", "22")).toEqual({ code: 1, out: "", err: "factctl: the log holds 21 events, so there is no event 22" });
+		expect(await run("flow", "--at", "22")).toEqual({ code: 1, out: "", err: "factctl: the log holds 21 events, so there is no event 22" });
 	});
 
 	test("the text form prints what the log lacks as not recorded, never as 0", async () => {
-		const floorLines = (await run("floor")).out.split("\n");
-		expect(floorLines).toContain("  window: not recorded");
-		expect(floorLines).toContain("    1. Alpha works.: not recorded");
-		expect(floorLines).toContain("  breaker: not recorded; recent defects: not recorded; open decisions: 1");
-		expect(floorLines).toContain("waiting on you: 2; interruptions recorded: 3; time: not recorded");
-		expect(floorLines).toContain("supervision (L-0037): in force; L-0001 [review], L-0005 [ci], L-0006 [advisory], L-0024 [review, ci], L-0027 not recorded");
-		expect(floorLines).toContain("    t-3  not recorded  not recorded  amber (off normal)  not recorded");
+		const flowLines = (await run("flow")).out.split("\n");
+		expect(flowLines).toContain("  window: not recorded");
+		expect(flowLines).toContain("    1. Alpha works.: not recorded");
+		expect(flowLines).toContain("  breaker: not recorded; recent defects: not recorded; open decisions: 1");
+		expect(flowLines).toContain("waiting on you: 2; interruptions recorded: 3; time: not recorded");
+		expect(flowLines).toContain("supervision (L-0037): in force; L-0001 [review], L-0005 [ci], L-0006 [advisory], L-0024 [review, ci], L-0027 not recorded");
+		expect(flowLines).toContain("    t-3  not recorded  not recorded  amber (off normal)  not recorded");
+		const visionLines = (await run("vision")).out.split("\n");
+		expect(visionLines).toContain("main's history: not recorded");
+		expect(visionLines).toContain("  1. Alpha works. — not recorded; met: not recorded");
 		const taskLines = (await run("task", "t-2")).out.split("\n");
 		expect(taskLines).toContain("pull request: not recorded");
 		expect(taskLines).toContain("run ended: not recorded");
-		expect(taskLines.find(line => line.startsWith("  started at event 13"))?.endsWith("stop: not recorded")).toBe(true);
+		const session = taskLines.findIndex(line => line.startsWith("  session not recorded; purpose not recorded; started at event 13"));
+		expect(taskLines[session + 1]).toBe("    stop: not recorded; ended: not recorded");
 		const deskLines = (await run("desk")).out.split("\n");
 		expect(deskLines).toContain("    decision: not recorded; options: not recorded; recommendation: not recorded; evidence: not recorded");
 	});
@@ -141,8 +147,9 @@ describe("factctl's rooms", () => {
 		const json = await run("ledger", "--json");
 		expect([json.code, JSON.parse(json.out).log.chain]).toEqual([1, { ok: false, seq: 6, reason: "hash does not match the event's contents" }]);
 		// Every room that reads the log says so.
-		const floorRun = await run("floor");
-		expect([floorRun.code, floorRun.out.split("\n").find(line => line.includes("chain"))]).toEqual([1, `event 21 of 21; chain broken at event 6: hash does not match the event's contents; as of ${AS_OF.toISOString()}`]);
+		const flowRun = await run("flow");
+		expect([flowRun.code, flowRun.out.split("\n").find(line => line.includes("chain"))]).toEqual([1, `event 21 of 21; chain broken at event 6: hash does not match the event's contents; as of ${AS_OF.toISOString()}`]);
+		expect((await run("vision")).code).toBe(1);
 	});
 
 	test("the ledger reports a payload that isn't JSON as the break, and lists the events before it", async () => {
@@ -164,7 +171,7 @@ describe("factctl's rooms", () => {
 	});
 
 	test("prints spend as the spend the model proxy recorded", async () => {
-		expect((await run("floor")).out.split("\n")).toContain("  budget: recorded spend $0.15 of $10.00, $9.85 left; 700 of 1,000,000 tokens, 999,300 left");
+		expect((await run("flow")).out.split("\n")).toContain("  budget: recorded spend $0.15 of $10.00, $9.85 left; 700 of 1,000,000 tokens, 999,300 left");
 	});
 
 	test("no read leaves the log any different", async () => {
@@ -172,7 +179,7 @@ describe("factctl's rooms", () => {
 		// The reader may create an empty WAL file where the last writer's close removed it.
 		await run("ledger");
 		const before = files();
-		for (const args of [["floor"], ["lane", "lane-b"], ["task", "t-1"], ["desk"], ["ledger", "--json"], ["halt", "status"], ["rules"], ["floor", "--at", "3"]]) {
+		for (const args of [["vision"], ["flow"], ["lane", "lane-b"], ["task", "t-1"], ["desk"], ["ledger", "--json"], ["halt", "status"], ["rules"], ["flow", "--at", "3"]]) {
 			expect((await run(...args)).code).toBe(0);
 		}
 		expect(files()).toEqual(before);
@@ -198,7 +205,7 @@ describe("factctl halt", () => {
 		await Bun.write(join(root, "lanes/0001-alpha.md"), "---\nid: lane-a\nbudget: [not, a, budget\n---\n");
 		await Bun.write(join(root, "lanes/factory-budget.yml"), "money_usd: [\n");
 		rmSync(join(root, "amendments"), { recursive: true });
-		expect((await run("floor")).code).not.toBe(0);
+		expect((await run("flow")).code).not.toBe(0);
 		const scope = `repo:sf-factctl-test/broken-${process.pid}`;
 		expect(await run("halt", scope, "--by", APPROVER, "--reason", "checkout broken")).toEqual({ code: 0, out: `halted ${scope}; stopped 0 container(s)`, err: "" });
 		expect(logged().at(-1)?.payload).toEqual({ scope, reason: "checkout broken" });
@@ -240,14 +247,14 @@ describe("factctl halt", () => {
 describe("factctl's usage", () => {
 	test("a command it doesn't know, or an option a command doesn't take, prints the usage and exits 2", async () => {
 		recorded();
-		for (const args of [[], ["status"], ["rules", "--at", "3"], ["floor", "extra"], ["lane"], ["ledger", "--limit", "x"], ["floor", "--verbose"]]) {
+		for (const args of [[], ["status"], ["rules", "--at", "3"], ["flow", "extra"], ["vision", "extra"], ["floor"], ["lane"], ["ledger", "--limit", "x"], ["flow", "--verbose"]]) {
 			const result = await run(...args);
 			expect([args, result.code, result.out, result.err.endsWith(USAGE)]).toEqual([args, 2, "", true]);
 		}
 	});
 
 	test("a room that reads the log says when there is none, and creates nothing", async () => {
-		expect(await run("floor")).toEqual({ code: 1, out: "", err: `factctl: no event log at ${logPath}` });
+		expect(await run("vision")).toEqual({ code: 1, out: "", err: `factctl: no event log at ${logPath}` });
 		expect(existsSync(join(dir, "state"))).toBe(false);
 		expect((await run("rules")).code).toBe(0);
 	});

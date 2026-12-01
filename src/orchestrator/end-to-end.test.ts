@@ -212,7 +212,7 @@ describe.skipIf(!dockerAvailable)("tasks run by the orchestrator through the con
 			scanner,
 			approvals: issues,
 		};
-		checks = { by: "@approver", repo: REPO, taxonomy, lanes: LANES, factory: { budget: UNREACHED, window: OPEN_WINDOW }, models: new Set(policy.models.keys()) };
+		checks = { by: "@approver", repo: REPO, taxonomy, lanes: LANES, criteria: new Map([["lane-0002", [1, 2, 3]]]), factory: { budget: UNREACHED, window: OPEN_WINDOW }, models: new Set(policy.models.keys()) };
 		const channelLog = log;
 		const pass = (): Promise<void> =>
 			syncChannel({

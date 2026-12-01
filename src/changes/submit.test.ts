@@ -119,6 +119,8 @@ interface Options {
 	readonly onExport?: () => void;
 	/** Runs when the control plane hands a commit back to the sandbox. */
 	readonly onHandBack?: () => void;
+	/** The lane criteria the task serves. */
+	readonly serves?: readonly number[];
 }
 
 /** Submits the work repository's commits. */
@@ -163,7 +165,7 @@ async function submit(kind: TaskKind, options: Options = {}) {
 			return scanner.text(text);
 		},
 	};
-	const task = { taskId: "t-1", laneId: "lane-0001", repo: "o/r", base, kind };
+	const task = { taskId: "t-1", laneId: "lane-0001", repo: "o/r", base, kind, serves: options.serves ?? [] };
 	const context: SubmitContext = { log, approvers: new Set(["@approver"]), task, clone, publisher, scanner: scanning, exportBundle, handBack };
 	return submitWork(context, options.submission ?? { title: "Do the thing", body: "What and why." });
 }
@@ -178,6 +180,14 @@ test("pushes the factory bot's work to the task's branch and opens its pull requ
 	expect(pullRequests).toEqual([{ branch: "sf/t-1", title: "Do the thing", body: "What and why." }]);
 	const submitted = [...log.read()].filter(event => event.type === "change.submitted").map(event => event.payload);
 	expect(submitted).toEqual([{ branch: "sf/t-1", commit: head, commits: 1, paths: 1, lockfile_rewritten: false, workspace: "unchanged", pull_request: "https://example.invalid/pull/1" }]);
+});
+
+test("ends the pull request's body with a Serves line for each criterion the task serves, and drops the agent's own", async () => {
+	commit({ "src/feature.ts": "export const x = 1;\n" });
+	const body = "What and why.\n\nServes: lane-0001 #9\n  builds: decision 0007 step 4\nServesNothing: stays\n";
+	const outcome = await submit(kindOf(KINDS, "feature"), { serves: [2, 4], submission: { title: "Do the thing", body } });
+	expect(outcome).toMatchObject({ ok: true });
+	expect(pullRequests.map(pr => pr.body)).toEqual(["What and why.\n\nServesNothing: stays\n\nServes: lane-0001 #2\nServes: lane-0001 #4\n"]);
 });
 
 test("refuses commits that anyone but the factory bot authored or committed", async () => {

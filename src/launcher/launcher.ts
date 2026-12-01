@@ -144,6 +144,8 @@ export interface TaskSpec {
 	readonly queue?: TaskQueue;
 	/** Set exactly when the session is a verifier's: what it verifies, and its host tools. */
 	readonly verifier?: VerifierLaunch;
+	/** The numbers of its lane's criteria the task serves, which its pull request names; none when undefined. */
+	readonly serves?: readonly number[];
 }
 
 /** Why a session ended: the agent exited, it was stopped, its deadline came, or a halt covered it. */
@@ -271,7 +273,7 @@ export async function launchTask(plane: ControlPlane, spec: TaskSpec, runtime: A
 	if (main === undefined || !(await clone.isAncestor(spec.base, main).catch(() => false))) throw new LaunchError(`${spec.base} is not on ${spec.repo}'s main`);
 	const filled = await workspaceSource(spec, clone, main);
 
-	const task = { taskId: spec.taskId, laneId: spec.laneId, repo: spec.repo, base: spec.base, kind: spec.kind };
+	const task = { taskId: spec.taskId, laneId: spec.laneId, repo: spec.repo, base: spec.base, kind: spec.kind, serves: spec.serves ?? [] };
 	// A task's submissions, deliveries of main and catch-ups run one at a time.
 	const queue = spec.queue ?? taskQueue();
 	// The session's tools, made once. A runtime that takes them over MCP gets them from the MCP

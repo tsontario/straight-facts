@@ -11,10 +11,11 @@ import { writeHaltFile } from "../halt/halt";
 import { testImage } from "../images/images";
 import { loadCheckout } from "../read-model/checkout";
 import { readLog } from "../read-model/log";
-import { APPROVER, AS_OF, EVENTS, recordLog, writeCheckout } from "../read-model/test-support";
+import { APPROVER, AS_OF, EVENTS, recordLog, VISION_EVENTS, writeCheckout, writeVisionCheckout } from "../read-model/test-support";
 import { startTaskNetwork, type TaskNetwork } from "../sandbox/network";
 import { startSandbox } from "../sandbox/sandbox";
 import { startConsole, type RunningConsole } from "./server";
+import { inline, markdown } from "./markdown";
 import { findChrome, launchChrome } from "./test-support";
 
 const dockerAvailable = Bun.spawnSync(["docker", "info"], { stdout: "ignore", stderr: "ignore" }).exitCode === 0;
@@ -132,7 +133,7 @@ function stateFiles(): Record<string, Buffer> {
 	return files;
 }
 
-const ROOMS = ["/", "/lane/lane-a", "/lane/lane-b", "/lane/lane-c", "/task/t-1", "/task/t-2", "/task/t-3", "/desk", "/ledger", "/ledger?task=t-1&type=model.reserved", "/rules", "/stop", "/?at=8", "/task/t-1?at=8", "/ledger?at=4"];
+const ROOMS = ["/", "/flow", "/lane/lane-a", "/lane/lane-b", "/lane/lane-c", "/task/t-1", "/task/t-2", "/task/t-3", "/desk", "/ledger", "/ledger?task=t-1&type=model.reserved", "/rules", "/stop", "/?at=8", "/flow?at=8", "/task/t-1?at=8", "/ledger?at=4"];
 /**
  * The scope a guard test asks to halt: a repository no container carries. Were a guard to
  * fail, as under a mutant, the halt would stop nothing outside the test.
@@ -167,7 +168,7 @@ describe("the console's guards", () => {
 			const answer = await get(console, "/", { host });
 			expect([host, answer.status, answer.body]).toEqual([host, 421, "refused: this server answers only to its own address\n"]);
 		}
-		const api = await get(console, "/api/floor.json", { host: "evil.example" });
+		const api = await get(console, "/api/vision.json", { host: "evil.example" });
 		expect(api.status).toBe(421);
 	});
 
@@ -256,7 +257,7 @@ describe("the console's guards", () => {
 		const before = stateFiles();
 		const token = await tokenFromStopPage(console);
 		const paths = [...ROOMS, "/console.css", "/favicon.svg", "/favicon.svg?at=3", "/nowhere", "/lane/lane-z", "/task/t-9", "/?at=99", "/?at=x", "/ledger?limit=x"];
-		const api = ["/api/floor.json", "/api/desk.json", "/api/halt.json", "/api/rules.json", "/api/ledger.json?type=halt.raised", "/api/lane/lane-a.json", "/api/task/t-1.json", "/api/floor.json?at=8", "/api/nothing.json"];
+		const api = ["/api/vision.json", "/api/flow.json", "/api/desk.json", "/api/halt.json", "/api/rules.json", "/api/ledger.json?type=halt.raised", "/api/lane/lane-a.json", "/api/task/t-1.json", "/api/flow.json?at=8", "/api/nothing.json"];
 		for (const path of [...paths, ...api]) await get(console, path);
 		for (const method of ["PUT", "DELETE", "PATCH", "POST"]) await send(console.port, method, "/", {}, "scope=factory");
 		await haltForm(console, { token: "", scope: GUARD_SCOPE, by: APPROVER });
@@ -276,7 +277,7 @@ describe("the console's guards", () => {
 			"cache-control": "no-store",
 			"x-frame-options": "DENY",
 		};
-		for (const path of [...ROOMS, "/console.css", "/favicon.svg", "/api/floor.json", "/nowhere"]) {
+		for (const path of [...ROOMS, "/console.css", "/favicon.svg", "/api/vision.json", "/api/flow.json", "/nowhere"]) {
 			const { headers } = await get(console, path);
 			expect([path, Object.fromEntries(Object.keys(expected).map(name => [name, headers[name]]))]).toEqual([path, expected]);
 		}
@@ -288,9 +289,10 @@ describe("the console's rooms", () => {
 	test("every room renders from a recorded log, with what the log lacks shown as not recorded", async () => {
 		const console = serve();
 		const expected: Record<string, readonly string[]> = {
-			"/": ["Floor", "lane-a", "Orders", "Assay", "Write the alpha docs.", "Halt in force on <span class=\"mono\">lane:lane-b</span>", "2 decisions wait on you", "54</span> <span class=\"dim\">days left", "quiet", "<span>recorded spend</span><span class=\"num\">$0.15 of $100.00</span>", "Printed by <code>bun src/factctl/factctl.ts floor</code>"],
+			"/": ["Vision", "lane-a", "Alpha works.", "main's history: <span class=\"nr\">not recorded</span>", "met: not recorded", "Printed by <code>bun src/factctl/factctl.ts vision</code>"],
+			"/flow": ["Flow", "lane-a", "Orders", "Assay", "Write the alpha docs.", "Halt in force on <span class=\"mono\">lane:lane-b</span>", "2 decisions wait on you", "54</span> <span class=\"dim\">days left", "quiet", "<span>recorded spend</span><span class=\"num\">$0.15 of $100.00</span>", "Printed by <code>bun src/factctl/factctl.ts flow</code>"],
 			"/lane/lane-a": ["Alpha works.", "Make alpha.", "Alpha only.", "12</span> <span class=\"dim\">days left"],
-			"/task/t-1": ["Write the alpha docs.", "docs are linked", "shown: not recorded", "Gates", "<span>pull request #7</span>", "event 11"],
+			"/task/t-1": ["Write the alpha docs.", "docs are linked", "verdict: not recorded", "Gates", "<span>pull request #7</span>", "event 11"],
 			"/task/t-2": ["stop <span class=\"nr\">not recorded</span>"],
 			"/desk": ["Approve: raise the task&#39;s budget by $1 and 1000 tokens?", "<code class=\"reply\">/approve until YYYY-MM-DD</code>", "<code class=\"reply\">/refuse</code>", "approvals issue #41", "Repin the sandbox image?", "&quot;age_days&quot;: 40"],
 			"/ledger": ["The hash chain verifies: 21 events", "halt.raised", "beta misbehaves"],
@@ -302,37 +304,39 @@ describe("the console's rooms", () => {
 			expect([path, answer.status, answer.headers["content-type"]]).toEqual([path, 200, "text/html; charset=utf-8"]);
 			for (const fragment of fragments) expect([path, answer.body.includes(fragment)]).toEqual([path, true]);
 		}
-		for (const path of ["/", "/lane/lane-a", "/task/t-2", "/desk", "/rules"]) {
+		for (const path of ["/", "/flow", "/lane/lane-a", "/task/t-2", "/desk", "/rules"]) {
 			expect([path, (await get(console, path)).body.includes('<span class="nr">not recorded</span>')]).toEqual([path, true]);
 		}
 		const lamp = await get(console, "/favicon.svg");
 		expect([lamp.headers["content-type"], lamp.body]).toEqual(["image/svg+xml", '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect x="5" y="5" width="22" height="22" rx="2" fill="#ff5a5f"/></svg>']);
-		expect((await get(console, "/")).body).toContain("<title>■ stopped · Floor · straight-facts</title>");
+		expect((await get(console, "/")).body).toContain("<title>■ stopped · Vision · straight-facts</title>");
+		expect((await get(console, "/flow")).body).toContain("<title>■ stopped · Flow · straight-facts</title>");
 	});
 
-	test("only the Floor and the Desk reload themselves, and not in a replay", async () => {
+	test("only the Vision, the Flow and the Desk reload themselves, and not in a replay", async () => {
 		const console = serve();
 		const refresh = '<meta http-equiv="refresh" content="10">';
-		for (const [path, reloads] of [["/", true], ["/desk", true], ["/ledger", false], ["/lane/lane-a", false], ["/task/t-1", false], ["/rules", false], ["/stop", false]] as const) {
+		for (const [path, reloads] of [["/", true], ["/flow", true], ["/desk", true], ["/ledger", false], ["/lane/lane-a", false], ["/task/t-1", false], ["/rules", false], ["/stop", false]] as const) {
 			expect([path, (await get(console, path)).body.includes(refresh)]).toEqual([path, reloads]);
 		}
 		const replay = await get(console, "/?at=8");
 		expect(replay.body).toContain("replay · event 8 of 21");
 		expect(replay.body).not.toContain('http-equiv="refresh"');
-		expect(replay.body).toContain("Printed by <code>bun src/factctl/factctl.ts floor --at 8</code>");
+		expect(replay.body).toContain("Printed by <code>bun src/factctl/factctl.ts vision --at 8</code>");
+		expect((await get(console, "/flow?at=8")).body).toContain("Printed by <code>bun src/factctl/factctl.ts flow --at 8</code>");
 		expect((await get(console, "/?at=99")).status).toBe(400);
 		expect((await get(console, "/?at=-1")).status).toBe(400);
 	});
 
-	test("the Floor shows the first reason for a lamp that isn't idle or running, with its event", async () => {
-		const { body } = await get(serve(), "/");
+	test("the Flow shows the first reason for a lamp that isn't idle or running, with its event", async () => {
+		const { body } = await get(serve(), "/flow");
 		expect(body).toContain('<div class="banner reason-line"><span class="lamp lamp-red" aria-hidden="true"></span><span>halt in force: lane:lane-b</span><a class="num" href="/ledger?at=17">event 17</a></div>');
 	});
 
 	test("an id with spaces or a slash links to its own page", async () => {
 		const id = "t a/b";
 		const console = serve([{ ...(EVENTS[0] as EventInput), task: id }]);
-		// A lane with nothing lit folds on the Floor; its own page lists its tasks.
+		// A lane with nothing lit folds on the Flow; its own page lists its tasks.
 		const lanePage = await get(console, "/lane/lane-a");
 		expect(lanePage.body).toContain('href="/task/t%20a%2Fb"');
 		const page = await get(console, "/task/t%20a%2Fb");
@@ -345,7 +349,7 @@ describe("the console's rooms", () => {
 			{ type: "change.refused", actor: "control-plane", lane: "lane-a", task, payload: { code: "empty" } },
 		];
 		const console = serve([...recorded("t-1"), ...recorded("t-2"), ...recorded("t-3")]);
-		const { body } = await get(console, "/");
+		const { body } = await get(console, "/flow");
 		expect(body).toContain('<section class="station-group"><h3 class="station-name">Orders · 3</h3><div class="tag-grid">');
 		expect(body).toContain('<span class="chip">3 tasks</span>');
 	});
@@ -360,8 +364,10 @@ describe("the console's rooms", () => {
 	test("each JSON answer is what factctl --json prints for the same log and position", async () => {
 		const console = serve();
 		const cases: [string, string[]][] = [
-			["/api/floor.json", ["floor"]],
-			["/api/floor.json?at=8", ["floor", "--at", "8"]],
+			["/api/vision.json", ["vision"]],
+			["/api/vision.json?at=8", ["vision", "--at", "8"]],
+			["/api/flow.json", ["flow"]],
+			["/api/flow.json?at=8", ["flow", "--at", "8"]],
 			["/api/lane/lane-a.json", ["lane", "lane-a"]],
 			["/api/task/t-1.json?at=9", ["task", "t-1", "--at", "9"]],
 			["/api/desk.json", ["desk"]],
@@ -377,7 +383,7 @@ describe("the console's rooms", () => {
 			expect([path, answer.status, JSON.parse(answer.body)]).toEqual([path, 200, JSON.parse(out.join("\n"))]);
 		}
 		expect((await get(console, "/api/lane/lane-z.json")).status).toBe(404);
-		for (const path of ["/api/lane/lane-a/extra.json", "/api/task/t-1/x.json", "/api/floor/x.json", "/api/lane.json", "/api/task/.json"]) {
+		for (const path of ["/api/lane/lane-a/extra.json", "/api/task/t-1/x.json", "/api/flow/x.json", "/api/floor.json", "/api/lane.json", "/api/task/.json"]) {
 			expect([path, (await get(console, path)).status]).toEqual([path, 404]);
 		}
 	});
@@ -446,21 +452,100 @@ describe("the console's rooms", () => {
 			{ type: "interruption.pending", actor: "control-plane", payload: { category: hostile, decision: hostile, options: [hostile], recommendation: hostile, evidence: { note: hostile } } },
 			{ type: "x.y", actor: hostile, lane: hostile, task: hostile, payload: { text: hostile } },
 		]);
-		for (const path of ["/", "/lane/lane-a", "/task/t-1", "/desk", "/ledger", "/stop", `/task/${encodeURIComponent(hostile)}`]) {
+		for (const path of ["/", "/flow", "/lane/lane-a", "/task/t-1", "/desk", "/ledger", "/stop", `/task/${encodeURIComponent(hostile)}`]) {
 			const { body } = await get(console, path);
 			expect([path, /<script|<img|href="javascript:/i.test(body)]).toEqual([path, false]);
-			expect([path, body.includes("&lt;script&gt;alert(1)&lt;/script&gt;")]).toEqual([path, true]);
+			// The Vision shows no task that serves no criterion, so none of the hostile text.
+			expect([path, body.includes("&lt;script&gt;alert(1)&lt;/script&gt;")]).toEqual([path, path !== "/"]);
 		}
+	});
+
+	test("the Vision shows each criterion's status and evidence, and never says met", async () => {
+		writeVisionCheckout(root);
+		const console = serve(VISION_EVENTS);
+		const { body } = await get(console, "/");
+		for (const fragment of [
+			'<li class="vcriterion status-none">',
+			'<li class="vcriterion status-progress">',
+			'<li class="vcriterion status-built">',
+			'<span class="stamp status-built">built</span>',
+			"met: not recorded",
+			'<li class="step built" title="First"><span class="pip" aria-hidden="true"></span><span class="step-n">step 1</span><span class="step-by">#2</span></li>',
+			'<span class="step-by">#5 (2a)</span>',
+			'<span class="step-by">not built</span>',
+			'<span class="pr-n">#3</span><span class="pr-title">Write the vision docs</span><span class="pr-date">2026-11-23</span><span class="pr-via">Serves</span>',
+			'<span class="verdict-chip verdict-fail">verdict 1: fail</span>',
+			"Upkeep, serving no criterion",
+			'<span class="mono">#3</span> Serves: lane-zz #1: no lane charter has the id lane-zz',
+			"Read from the checkout's <span class=\"mono\">main</span>",
+		]) {
+			expect([fragment, body.includes(fragment)]).toEqual([fragment, true]);
+		}
+		expect(body).not.toMatch(/stamp[^"]*">met</);
+		// The verifier's session and run are no tasks of their own, on any room.
+		for (const path of ["/", "/flow", "/lane/lane-v"]) expect([path, (await get(console, path)).body.includes("t-v1--v1</")]).toEqual([path, false]);
+		// Gates and Assay are recorded now: no station is drawn as partly recorded.
+		expect((await get(console, "/flow")).body).not.toContain("partly recorded");
+	});
+
+	test("a lane's charter is drawn as Markdown: escaped, with its links as text and no address off the console", async () => {
+		writeVisionCheckout(root);
+		const console = serve(VISION_EVENTS);
+		for (const path of ["/", "/lane/lane-v"]) {
+			const { body } = await get(console, path);
+			expect([path, namesAnotherHost(body), /<script/i.test(body), body.includes("example.com")]).toEqual([path, [], false, false]);
+		}
+		const { body } = await get(console, "/lane/lane-v");
+		for (const fragment of [
+			"<p>Show <strong>each criterion</strong> with its work. &lt;script&gt;alert(1)&lt;/script&gt; See <span class=\"ref\">the guide</span> and <code>src/x.ts</code>.</p>",
+			"<p><strong>In scope:</strong></p><ul><li>the vision;<ul><li>nested;</li></ul></li><li><span class=\"ref\">a link</span>.</li></ul>",
+			'<span class="md"><p><strong>Built.</strong> <span class="ref">Decision 0003</span> is built.</p><ul><li>Each of its steps is merged.</li></ul></span>',
+		]) {
+			expect([fragment, body.includes(fragment)]).toEqual([fragment, true]);
+		}
+		expect(body).not.toContain("**");
+	});
+
+	test("the Markdown subset escapes everything but its own tags, and links nowhere", () => {
+		expect(markdown('Raw <b onclick="x()">html</b> & "quotes"').toString()).toBe("<p>Raw &lt;b onclick=&quot;x()&quot;&gt;html&lt;/b&gt; &amp; &quot;quotes&quot;</p>");
+		expect(inline("[**bold** link](javascript:alert(1)) and [x](//evil.example/a)")).toBe('<span class="ref"><strong>bold</strong> link</span> and <span class="ref">x</span>');
+		expect(inline("`**not bold** <i>`")).toBe("<code>**not bold** &lt;i&gt;</code>");
+		expect(markdown("3. third\n4. fourth\n\nafter\nwrapped\n\n## Heading <x>").toString()).toBe('<ol start="3"><li>third</li><li>fourth</li></ol><p>after wrapped</p><h4>Heading &lt;x&gt;</h4>');
+		expect(markdown("- one\n  continued\n- two\n    - deep\n- three").toString()).toBe("<ul><li>one continued</li><li>two<ul><li>deep</li></ul></li><li>three</li></ul>");
+	});
+
+	test("the traveler shows each criterion's verdict, the verifier's session and runs, the gates and the doer's sessions", async () => {
+		writeVisionCheckout(root);
+		const console = serve(VISION_EVENTS);
+		const { body } = await get(console, "/task/t-v1");
+		for (const fragment of [
+			'<span class="stamp verdict-met">met</span>',
+			'<span class="stamp verdict-not_met">not met</span>',
+			'verification 1 · <a href="/ledger?task=t-v1&amp;at=19">event 19</a> · its comment is on the pull request',
+			"<dt>serves</dt><dd>#5</dd>",
+			'<span class="session-n">session 1</span><span class="chip">work</span>',
+			"5.0 min of 20 allowed",
+			"submitted, 5.0 min used",
+			'<span class="session-n">verification 1</span><span class="mono dim">t-v1--v1</span>',
+			"$0.05 of $1.00",
+			"run 1: exit 1 · 4 s",
+			"verification.run_refused: busy",
+			'<span class="result result-passed">passed</span>',
+			'<a class="chip" href="/ledger?task=t-v1--v1--r1&amp;at=15"><span class="num">15</span> <span class="family-sandbox">sandbox.started</span> <span class="dim">--v1--r1</span></a>',
+		]) {
+			expect([fragment, body.includes(fragment)]).toEqual([fragment, true]);
+		}
+		expect((await get(console, "/task/t-v1--v1")).status).toBe(404);
 	});
 
 	test("with no event log, the rooms say so, the Stop page still offers the halt, and nothing is created", async () => {
 		const console = serve(null);
-		const floor = await get(console, "/");
-		expect([floor.status, floor.body.includes("No event log yet"), floor.body.includes('<span class="pill">no event log</span>')]).toEqual([200, true, true]);
+		const home = await get(console, "/");
+		expect([home.status, home.body.includes("No event log yet"), home.body.includes('<span class="pill">no event log</span>')]).toEqual([200, true, true]);
 		expect((await get(console, "/rules")).status).toBe(200);
 		const stop = await get(console, "/stop");
 		expect(stop.body).toContain('<option value="lane:lane-b">lane:lane-b</option>');
-		expect((await get(console, "/api/floor.json")).status).toBe(404);
+		expect((await get(console, "/api/vision.json")).status).toBe(404);
 		expect(existsSync(stateDir)).toBe(false);
 	});
 
@@ -468,14 +553,14 @@ describe("the console's rooms", () => {
 		mkdirSync(stateDir, { recursive: true });
 		await Bun.write(logPath, "this is not a database");
 		const console = serve(null);
-		const floor = await get(console, "/");
-		expect(floor.status).toBe(500);
-		expect(floor.body).toContain("The factory&#39;s state can&#39;t be read");
-		expect(floor.body).toContain("is not an SQLite database");
-		expect(floor.body).toContain("<title>▲ state not read · The factory&#39;s state can&#39;t be read · straight-facts</title>");
-		expect(floor.body).not.toContain("No event log yet");
+		const home = await get(console, "/");
+		expect(home.status).toBe(500);
+		expect(home.body).toContain("The factory&#39;s state can&#39;t be read");
+		expect(home.body).toContain("is not an SQLite database");
+		expect(home.body).toContain("<title>▲ state not read · The factory&#39;s state can&#39;t be read · straight-facts</title>");
+		expect(home.body).not.toContain("No event log yet");
 		expect((await get(console, "/favicon.svg")).body).toContain('fill="#f2a93b"');
-		expect((await get(console, "/api/floor.json")).status).toBe(500);
+		expect((await get(console, "/api/flow.json")).status).toBe(500);
 		const stop = await get(console, "/stop");
 		expect([stop.status, stop.body.includes("is not an SQLite database"), stop.body.includes('<input name="scope" required')]).toEqual([200, true, true]);
 		expect(stop.body).toContain("The event log can't be read (");
@@ -503,8 +588,8 @@ describe("the console's rooms", () => {
 		const console = serve();
 		chmodSync(logPath, 0o000);
 		try {
-			const floor = await get(console, "/");
-			expect([floor.status, floor.body.includes("The factory&#39;s state can&#39;t be read")]).toEqual([500, true]);
+			const home = await get(console, "/");
+			expect([home.status, home.body.includes("The factory&#39;s state can&#39;t be read")]).toEqual([500, true]);
 		} finally {
 			chmodSync(logPath, 0o600);
 		}
@@ -618,8 +703,8 @@ describe.skipIf(!dockerAvailable)("the console and a running sandbox", () => {
 	test("a charter that doesn't load keeps neither the Stop page nor the halt from working", async () => {
 		const console = serve();
 		await Bun.write(join(root, "lanes/0001-alpha.md"), "---\nid: lane-a\nbudget: [not, a, budget\n---\n");
-		const floorPage = await get(console, "/");
-		expect([floorPage.status, floorPage.body.includes("The factory&#39;s state can&#39;t be read"), floorPage.body.includes("The Stop page says whether a halt can still be raised."), floorPage.body.includes("still raises a halt")]).toEqual([500, true, true, false]);
+		const home = await get(console, "/");
+		expect([home.status, home.body.includes("The factory&#39;s state can&#39;t be read"), home.body.includes("The Stop page says whether a halt can still be raised."), home.body.includes("still raises a halt")]).toEqual([500, true, true, false]);
 		const page = await get(console, "/stop");
 		expect(page.status).toBe(200);
 		expect(page.body).toContain("The checkout can't be read (");

@@ -33,6 +33,27 @@ export const FACTORY_REMOTE = `https://github.com/${SOURCE_REPO}.git`;
  */
 const PUBLISH_SCOPE: TokenScope = { repo: SOURCE_REPO, permissions: { contents: "write", pull_requests: "write", metadata: "read" } };
 
+/**
+ * A task's pull request body as the factory publishes it: the agent's body, less any line
+ * of its own that starts `Serves:` or `Builds:`, then a `Serves: <lane> #<n>` line for each
+ * criterion the task's record names (decision 0005 §4). Squash merges use the body as the
+ * commit message, so the lines reach `main`, where the read model finds them. Only the
+ * approver's record says what a task serves: an agent can't link its work to a criterion.
+ */
+export function withServes(body: string, lane: string, serves: readonly number[]): string {
+	const own = body
+		.split("\n")
+		.filter(line => !LINK_LINE.test(line))
+		.join("\n")
+		.trimEnd();
+	const links = serves.map(criterion => `Serves: ${lane} #${criterion}`);
+	if (links.length === 0) return own;
+	return `${own === "" ? "" : `${own}\n\n`}${links.join("\n")}\n`;
+}
+
+/** A line that links a pull request to a lane criterion or a decision step, as the read model reads one. */
+const LINK_LINE = /^\s*(?:Serves|Builds):/i;
+
 /** The factory App's publisher. */
 export function factoryPublisher(): Publisher {
 	return {

@@ -519,7 +519,7 @@ export class Orchestrator {
 			const workspace = await mkdtemp(join(this.#options.workspaces, `${task.id}-`));
 			let queue = this.#queues.get(task.id);
 			if (queue === undefined) this.#queues.set(task.id, (queue = taskQueue()));
-			const spec: TaskSpec = { taskId: task.id, laneId: task.lane, repo: task.repo, kind, base: task.base, workspace, model: task.model, budget, purpose, minutes, queue };
+			const spec: TaskSpec = { taskId: task.id, laneId: task.lane, repo: task.repo, kind, base: task.base, workspace, model: task.model, budget, purpose, minutes, queue, serves: task.serves };
 			return (this.#options.launch ?? (launched => launchTask(plane, launched)))(spec);
 		};
 		const options = { signal: stop.signal, ...(this.#options.sessionPollMs === undefined ? {} : { pollMs: this.#options.sessionPollMs }), ...(this.#options.say ? { say: this.#options.say } : {}) };

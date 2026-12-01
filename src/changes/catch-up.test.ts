@@ -329,7 +329,7 @@ test("a catch-up waits for a submission in progress, then merges main into what 
 		},
 	};
 	const exportBundle = async (file: string): Promise<ExportResult> => (succeeds(work, ["bundle", "create", "--quiet", file, `${base}..HEAD`]) ? "ok" : "failed");
-	const task = { taskId: "t-1", laneId: "lane-0001", repo: "o/r", base, kind: kindOf(KINDS, "feature") };
+	const task = { taskId: "t-1", laneId: "lane-0001", repo: "o/r", base, kind: kindOf(KINDS, "feature"), serves: [] };
 	const queue = taskQueue();
 	const submission = queue(() => submitWork({ log, approvers: new Set(["@approver"]), task, clone, publisher, scanner, exportBundle, handBack }, { title: "Do the thing", body: "What and why." }));
 	// A submission refused before its scan settles instead, and fails the test below.
