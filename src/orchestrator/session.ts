@@ -26,9 +26,21 @@ import { isRecord } from "../util/guards";
  * without a submission; its minutes ran out; the model proxy refused its last call over
  * budget; a halt ended it; the launch failed or the runtime exited by itself; the
  * orchestrator crashed under it (`lost`); a second signal stopped it; or its lane's or
- * the factory's window closed.
+ * the factory's window closed; or the launcher refused it because the latest rescan report
+ * doesn't clear its images (`image_flagged`), which is the infrastructure's state, not the task's.
  */
-export type SessionEnd = "submitted" | "no_submission" | "deadline" | "budget" | "halted" | "failed" | "lost" | "interrupted" | "lane_window" | "factory_window";
+export type SessionEnd =
+	| "submitted"
+	| "no_submission"
+	| "deadline"
+	| "budget"
+	| "halted"
+	| "failed"
+	| "lost"
+	| "interrupted"
+	| "lane_window"
+	| "factory_window"
+	| "image_flagged";
 
 /** What stopping a running session from outside says about why it ended. */
 export type StopCause = Extract<SessionEnd, "interrupted" | "lane_window" | "factory_window">;
@@ -83,7 +95,7 @@ export async function driveSession(
 		launched = await launch();
 	} catch (error) {
 		const code = error instanceof LaunchRefused ? error.code : undefined;
-		const reason: SessionEnd = options.signal?.aborted ? cause() : code === "halted" || code === "deadline" ? code : "failed";
+		const reason: SessionEnd = options.signal?.aborted ? cause() : code === undefined ? "failed" : code;
 		return { reason, followUps: 0, error: error instanceof Error ? error.message : String(error) };
 	}
 	const session = launched;

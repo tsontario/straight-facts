@@ -36,7 +36,8 @@ test("lets one orchestrator hold the lock at a time, and frees it on release", (
 		}
 	})();
 	expect(second).toBeInstanceOf(OrchestratorLocked);
-	expect((second as Error).message).toBe(`an orchestrator, process ${process.pid}, holds ${path}`);
+	const refusal = `an orchestrator, process ${process.pid}, holds ${path}; if no orchestrator is running, another process has taken its process id: remove that file`;
+	expect((second as Error).message).toBe(refusal);
 	expect(readFileSync(path, "utf8")).toBe(`${process.pid}\n`);
 	release();
 	expect(readdirSync(dir)).toEqual([]);
@@ -58,7 +59,10 @@ test("a second orchestrator and approvals watch each refuse to start while an or
 	try {
 		const path = join(dir, ORCHESTRATOR_LOCK);
 		// The second refuses before it reads anything else, the keychain included.
-		expect(run("src/orchestrator/cli.ts", "start")).toEqual({ code: 1, stderr: `start: an orchestrator, process ${process.pid}, holds ${path}\n` });
+		expect(run("src/orchestrator/cli.ts", "start")).toEqual({
+			code: 1,
+			stderr: `start: an orchestrator, process ${process.pid}, holds ${path}; if no orchestrator is running, another process has taken its process id: remove that file\n`,
+		});
 		expect(run("src/approvals/cli.ts", "watch")).toEqual({
 			code: 1,
 			stderr: `approvals: an orchestrator, process ${process.pid}, holds ${path} and runs the approvals pass itself; don't run watch beside it\n`,
@@ -73,3 +77,38 @@ test("a second orchestrator and approvals watch each refuse to start while an or
 		release();
 	}
 });
+
+test("approvals watch stops before its next pass once an orchestrator has started", async () => {
+	// No App configuration: each pass fails at once, which the watcher reports and goes on from.
+	const config = join(dir, "config");
+	const watch = Bun.spawn(["bun", "src/approvals/cli.ts", "watch", "--every", "5"], {
+		cwd: ROOT,
+		env: { ...process.env, STRAIGHT_FACTS_STATE: dir, STRAIGHT_FACTS_CONFIG: config },
+		stdout: "pipe",
+		stderr: "pipe",
+	});
+	const reader = watch.stderr.getReader();
+	let said = "";
+	try {
+		// Its first pass is over once it has reported it.
+		while (!said.includes("approvals: ")) {
+			const { value, done } = await reader.read();
+			if (done) break;
+			said += new TextDecoder().decode(value);
+		}
+		const release = lockOrchestrator(dir);
+		try {
+			for (;;) {
+				const { value, done } = await reader.read();
+				if (done) break;
+				said += new TextDecoder().decode(value);
+			}
+			expect(await watch.exited).toBe(1);
+			expect(said).toEndWith(`approvals: an orchestrator, process ${process.pid}, holds ${join(dir, ORCHESTRATOR_LOCK)} and runs the approvals pass itself; don't run watch beside it\n`);
+		} finally {
+			release();
+		}
+	} finally {
+		watch.kill();
+	}
+}, 30_000);

@@ -72,8 +72,11 @@ export interface SessionRecord {
 	readonly purpose: SessionPurpose;
 	/** The sequence number of its `task.session_started`. */
 	readonly seq: number;
-	/** How it ended: its reason and the minutes it used; undefined while it runs, or if it was lost and not yet recorded so. */
-	readonly ended?: { readonly reason: string; readonly minutes: number };
+	/**
+	 * How it ended: its reason, the minutes it used, and when its end was recorded, epoch
+	 * milliseconds; undefined while it runs, or if it was lost and not yet recorded so.
+	 */
+	readonly ended?: { readonly reason: string; readonly minutes: number; readonly at: number };
 }
 
 /** What the orchestrator decides a task's next step from, besides its state. */
@@ -81,8 +84,8 @@ export interface TaskHistory {
 	readonly sessions: readonly SessionRecord[];
 	/** The minutes its ended sessions used. */
 	readonly minutesUsed: number;
-	/** Its `retry` sessions. */
-	readonly retries: number;
+	/** Its sessions that ended `failed` or `lost`, each of which is retried, at most twice. */
+	readonly failures: number;
 	/** The budget raises approvers approved for it, carried out (`reserved.taken`). */
 	readonly raises: Amount;
 	/** The codes it has been held with: each is recorded once per task. */
@@ -102,7 +105,7 @@ export function taskHistory(log: EventLog, taskId: string): TaskHistory {
 		} else if (event.type === "task.session_ended" && payload.role === "doer" && typeof payload.reason === "string" && typeof payload.minutes === "number") {
 			const index = sessions.findIndex(session => session.number === payload.session && session.ended === undefined);
 			const session = sessions[index];
-			if (session) sessions[index] = { ...session, ended: { reason: payload.reason, minutes: payload.minutes } };
+			if (session) sessions[index] = { ...session, ended: { reason: payload.reason, minutes: payload.minutes, at: Date.parse(event.ts) } };
 		} else if (event.type === "task.held" && typeof payload.code === "string") {
 			holds.add(payload.code);
 		} else if (event.type === "reserved.taken" && isRecord(payload.action) && payload.action.kind === "budget_raise") {
@@ -116,7 +119,7 @@ export function taskHistory(log: EventLog, taskId: string): TaskHistory {
 	return {
 		sessions,
 		minutesUsed: sessions.reduce((sum, session) => sum + (session.ended?.minutes ?? 0), 0),
-		retries: sessions.filter(session => session.purpose === "retry").length,
+		failures: sessions.filter(session => session.ended?.reason === "failed" || session.ended?.reason === "lost").length,
 		raises,
 		holds,
 	};

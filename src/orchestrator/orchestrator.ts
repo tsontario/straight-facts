@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { taskQueue, type TaskQueue } from "../changes/tool";
 import type { JsonValue } from "../event-log/canonical-json";
 import { HaltState } from "../halt/halt";
-import { interruptOnce, launchTask, type ControlPlane, type Session, type SessionPurpose, type TaskSpec } from "../launcher/launcher";
+import { imagesFlagged, interruptOnce, launchTask, type ControlPlane, type Session, type SessionPurpose, type TaskSpec } from "../launcher/launcher";
 import type { LaneCharter, Window } from "../model-proxy/budgets";
 import { Ledger } from "../model-proxy/ledger";
 import type { Amount } from "../model-proxy/policy";
@@ -35,7 +35,14 @@ import { recordedTasks, sessionMinutes, taskHistory, type RecordedTask, type Tas
  *      kind is no longer declared (`undeclared_kind`, L-0009 §1), its lane's or the
  *      factory's window has closed (`lane_window`, `factory_window`), or its sessions have
  *      used its deadline minutes (`deadline`, L-0027 §1);
- *    - while the orchestrator is stopping, starts nothing;
+ *    - while the orchestrator is stopping, or the latest rescan report read doesn't clear
+ *      the images every session runs, starts nothing, and records nothing of the task's:
+ *      it stays queued. The launcher's check, `imagesFlagged`, records a flagged image as
+ *      an interruption, once per digest and condition. The report is read again at most
+ *      every `imagesMs`, before a pass;
+ *    - leaves it queued, after a session that failed or was lost, until a minute has
+ *      passed since that session's end, or five after its second such session
+ *      (`RETRY_DELAYS_MS`), so a passing outage doesn't spend its retries at once;
  *    - holds it, `halted`, while a halt covers its lane or repository, or the factory
  *      (L-0005); it starts once the halt is lifted;
  *    - leaves it queued while `policy/orchestrator.toml`'s limits leave no room: sessions
@@ -50,18 +57,22 @@ import { recordedTasks, sessionMinutes, taskHistory, type RecordedTask, type Tas
  * `task.held` is recorded once per task and code. A task's unspent budget is its recorded
  * budget, plus every raise an approver approved and its session carried out
  * (`reserved.taken`), less its spend; that sum is also what its session registers with
- * the model proxy, whose ledger counts the task's spend across sessions.
+ * the model proxy, whose ledger counts the task's spend across sessions. A running
+ * session's unspent budget is read the same way at each pass, so a raise approved while it
+ * runs counts against its lane's and the factory's budget.
  *
  * A session records `task.session_started`, with its number, purpose and minutes, before
  * its launch, and `task.session_ended`, with its reason, pull request, minutes used and
  * follow-ups, once it has stopped. Its minutes are the task's deadline minutes less what
  * its earlier sessions used; the launcher kills it when they run out. The first session
- * is `work`; a session after one that failed or was lost is a `retry`, at most two per
- * task. Then:
+ * is `work`; a session after one that failed or was lost is a `retry`. Then:
  *
  * - `submitted`: the task awaits its gates and verification (decision 0007 §4, a later step);
- * - `failed` or `lost`: the task is queued again, unless it has had two retries, when it
- *   closes `not_done`, reason `failed`;
+ * - `failed` or `lost`: the task is queued again, to be retried after the delay above,
+ *   unless it was its third such session, when it closes `not_done`, reason `failed`;
+ * - `image_flagged`, the launcher having refused the launch because the latest rescan
+ *   report doesn't clear the images: the task is queued again, with no retry spent, and no
+ *   session starts until a report read later clears them;
  * - any other reason closes it `not_done` with that reason: `no_submission`, `deadline`,
  *   `budget`, `halted` (L-0005 §4: the control plane doesn't resume an agent's work a
  *   halt stopped), `interrupted`, `lane_window` or `factory_window`.
@@ -86,6 +97,8 @@ export interface OrchestratorOptions {
 	readonly approvals?: () => Promise<void>;
 	/** 30 seconds by default, as `approvals watch` makes them. */
 	readonly approvalsMs?: number;
+	/** How often the latest rescan report is read before a pass over the queue; a minute by default. */
+	readonly imagesMs?: number;
 	/** How often the queue is looked at besides when a session ends; 10 seconds by default. */
 	readonly pollMs?: number;
 	/** How often a session's driver looks again while an approval request is open; 15 seconds by default. */
@@ -103,15 +116,21 @@ type Closure = "no_lane" | "undeclared_kind" | "lane_window" | "factory_window" 
 
 interface Running {
 	readonly task: RecordedTask;
-	/** The task's budget as its session registered it: recorded plus approved raises. */
-	readonly budget: Amount;
 	readonly stop: AbortController;
 }
 
-/** At most this many `retry` sessions per task (decision 0007 §3). */
+/** At most this many `retry` sessions per task (decision 0007 §3): the task closes at its third failure. */
 export const MAX_RETRIES = 2;
+/** How long a task waits after its first, then its second, failed or lost session before it is retried. */
+export const RETRY_DELAYS_MS: readonly number[] = [60_000, 5 * 60_000];
 const POLL_MS = 10_000;
 const APPROVALS_MS = 30_000;
+const IMAGES_MS = 60_000;
+
+/** How long a task waits before its next session, after `failures` sessions that failed or were lost. */
+function retryDelay(failures: number): number {
+	return RETRY_DELAYS_MS[Math.min(failures, RETRY_DELAYS_MS.length) - 1] ?? 0;
+}
 
 export class Orchestrator {
 	readonly #options: OrchestratorOptions;
@@ -121,6 +140,8 @@ export class Orchestrator {
 	readonly #queues = new Map<string, TaskQueue>();
 	readonly #drained = Promise.withResolvers<void>();
 	#stopping = false;
+	/** Whether the latest rescan report read fails to clear the images; until one is read, not. */
+	#imagesFlagged = false;
 
 	constructor(options: OrchestratorOptions) {
 		this.#options = options;
@@ -178,7 +199,10 @@ export class Orchestrator {
 				this.#close(task, closure);
 				continue;
 			}
-			if (this.#stopping) continue;
+			if (this.#stopping || this.#imagesFlagged) continue;
+			// A session that failed or was lost is retried only once time has passed since it ended.
+			const last = history.sessions.at(-1)?.ended;
+			if (last !== undefined && (last.reason === "failed" || last.reason === "lost") && now.getTime() - last.at < retryDelay(history.failures)) continue;
 			if (halts.covers({ lane: task.lane, repo: task.repo })) {
 				this.#hold(task, history, "halted");
 				continue;
@@ -187,7 +211,9 @@ export class Orchestrator {
 			if (this.#running.size >= limits.sessions || inLane.length >= limits.sessionsPerLane) continue;
 			const budget = add(task.budget, history.raises);
 			const wanted = unspent(budget, ledger.spent({ task: task.id }));
-			const committed = (runs: Iterable<Running>): Amount => [...runs].reduce((sum, run) => add(sum, unspent(run.budget, ledger.spent({ task: run.task.id }))), { nanoUsd: 0, tokens: 0 });
+			// A running session's budget is read again each time: an approver may raise it while it runs.
+			const committed = (runs: Iterable<Running>): Amount =>
+				[...runs].reduce((sum, run) => add(sum, unspent(add(run.task.budget, taskHistory(plane.log, run.task.id).raises), ledger.spent({ task: run.task.id }))), { nanoUsd: 0, tokens: 0 });
 			const lane = lanes.get(task.lane)?.budget ?? { nanoUsd: 0, tokens: 0 };
 			const laneLeft = remaining(lane, ledger.spent({ lane: task.lane }), committed(inLane));
 			if (!fits(wanted, laneLeft)) {
@@ -205,19 +231,46 @@ export class Orchestrator {
 	}
 
 	/**
+	 * Asks whether the latest rescan report clears the images every session runs
+	 * (`imagesFlagged` in the launcher, which records a flagged image as an interruption).
+	 * While it doesn't, no session starts: tasks stay queued rather than have each launch
+	 * refused.
+	 */
+	async refreshImages(): Promise<void> {
+		const flagged = await imagesFlagged(this.#options.plane);
+		if (flagged !== this.#imagesFlagged) this.#options.say?.(flagged ? "orchestrator: the latest rescan report doesn't clear the images; no session starts until it does" : "orchestrator: the images are cleared; sessions start again");
+		this.#imagesFlagged = flagged;
+	}
+
+	/**
 	 * Recovers, then runs until stopped: a pass over the queue every `pollMs` and whenever a
-	 * session ends, and a pass over the approvals channel every `approvalsMs`. Resolves once
-	 * `interrupt()` was called and every session has ended.
+	 * session ends, after asking about the images at most every `imagesMs`, and a pass over
+	 * the approvals channel every `approvalsMs`. Resolves once `interrupt()` was called and
+	 * every session has ended.
 	 */
 	async run(): Promise<void> {
 		await this.recover();
 		const say = (error: unknown): void => this.#options.say?.(`orchestrator: ${error instanceof Error ? error.message : String(error)}`);
-		const passing = (): void => {
+		const passNow = (): void => {
 			try {
 				this.pass();
 			} catch (error) {
 				say(error);
 			}
+		};
+		let checking: Promise<void> | undefined;
+		let checkedAt = Number.NEGATIVE_INFINITY;
+		const passing = (): void => {
+			// A check under way makes its own pass when it is done.
+			if (checking !== undefined) return;
+			if (Date.now() - checkedAt < (this.#options.imagesMs ?? IMAGES_MS)) return passNow();
+			checkedAt = Date.now();
+			checking = this.refreshImages()
+				.catch(say)
+				.finally(() => {
+					checking = undefined;
+					passNow();
+				});
 		};
 		let approving: Promise<void> | undefined;
 		const approve = (): void => {
@@ -234,7 +287,7 @@ export class Orchestrator {
 		} finally {
 			clearInterval(queue);
 			clearInterval(approvals);
-			await approving;
+			await Promise.all([approving, checking]);
 		}
 	}
 
@@ -325,7 +378,7 @@ export class Orchestrator {
 		const since = this.#record(task, "task.session_started", { role: "doer", session: number, purpose, minutes });
 		this.#options.say?.(`task ${task.id}: session ${number} (${purpose}) started, ${minutes.toFixed(2)} minutes`);
 		const stop = new AbortController();
-		this.#running.set(task.id, { task, budget, stop });
+		this.#running.set(task.id, { task, stop });
 		const kind = taxonomy.kinds.get(task.kind);
 		const launch = async (): Promise<Session> => {
 			if (kind === undefined) throw new Error(`${task.kind} is not a declared kind`);
@@ -359,7 +412,12 @@ export class Orchestrator {
 		// A submission stands: a lost session that submitted leaves its task submitted.
 		if (taskState(log, approvers, task.id)?.state !== "queued") return;
 		if (reason === "failed" || reason === "lost") {
-			if (taskHistory(log, task.id).retries >= MAX_RETRIES) this.#close(task, "failed");
+			if (taskHistory(log, task.id).failures > MAX_RETRIES) this.#close(task, "failed");
+			return;
+		}
+		// The images, not the task, kept it from starting: it waits, with no retry spent, until a report clears them.
+		if (reason === "image_flagged") {
+			this.#imagesFlagged = true;
 			return;
 		}
 		this.#close(task, reason);

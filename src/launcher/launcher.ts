@@ -500,6 +500,19 @@ export function interruptOnce(log: EventLog, interruption: Interruption): void {
 	log.append({ type: "interruption.pending", actor: "control-plane", payload });
 }
 
+/**
+ * Whether the latest rescan report fails to clear either image a session would run, as
+ * a launch judges them (decision 0002 §6). A flagged image is recorded as a pending
+ * interruption, once per digest and condition, as a launch records it. The orchestrator
+ * asks before it starts sessions, so tasks wait while the images are flagged instead of
+ * each launch being refused.
+ */
+export async function imagesFlagged(plane: Pick<ControlPlane, "log" | "images" | "rescanReport">): Promise<boolean> {
+	const assessment = assessImages(await plane.rescanReport(), plane.images, new Date());
+	for (const image of assessment.flagged) interruptOnce(plane.log, flaggedInterruption(image));
+	return assessment.flagged.length > 0;
+}
+
 type Flagged = ImageAssessment["flagged"][number];
 type Stale = ImageAssessment["stale"][number];
 

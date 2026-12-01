@@ -47,7 +47,9 @@ export function lockOrchestrator(stateDir: string): () => void {
 			if (!(error instanceof Error && "code" in error && error.code === "EEXIST")) throw error;
 		}
 		const holder = orchestratorHolder(stateDir);
-		if (holder !== undefined) throw new OrchestratorLocked(`an orchestrator, process ${holder}, holds ${path}`);
+		if (holder !== undefined) {
+			throw new OrchestratorLocked(`an orchestrator, process ${holder}, holds ${path}; if no orchestrator is running, another process has taken its process id: remove that file`);
+		}
 		rmSync(path, { force: true });
 	}
 }

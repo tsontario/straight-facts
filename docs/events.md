@@ -78,7 +78,7 @@ Actor: `control-plane`. Lane and task: both set, from `task.recorded`.
 | --- | --- | --- |
 | `role` | always | `doer`. |
 | `session` | always | The session's number: 1 for the task's first, then one more than the task's sessions before it. |
-| `purpose` | always | `work` for the first session; `retry` for one after a session that failed or was lost. |
+| `purpose` | always | `work` for the first session; `retry` for any later one, after a session that failed, was lost, or was refused for flagged images. |
 | `minutes` | always | The minutes the session may use: the task's `deadline_minutes` less the `minutes` of its ended sessions. The launcher kills the session this long after its launch starts. |
 
 ### `task.session_ended`
@@ -106,8 +106,9 @@ Actor: `control-plane`. Lane and task: both set.
 - `deadline`: the launcher refused the launch with code `deadline`, or killed the sandbox at its deadline;
 - `halted`: the launcher refused the launch with code `halted`, stopped the sandbox for a halt, or the session ended while a halt covered the task's lane or repository;
 - `budget`: the session would have ended `no_submission` or `failed`, and the task's last `model.call` or `model.refused` after the session started was a `model.refused` with code `over_budget`;
-- `failed`: any other end: the launch failed, or the runtime exited by itself;
-- `lost`: the orchestrator recorded it at its start, the session having been started by an orchestrator that crashed.
+- `image_flagged`: the launcher refused the launch because the latest rescan report doesn't clear the images. The task is queued again, with no retry spent, and the orchestrator starts no session until a report it reads later clears them;
+- `failed`: any other end: the launch failed, or the runtime exited by itself. The task is queued again and retried a minute after this end, or five minutes after its second such end;
+- `lost`: the orchestrator recorded it at its start, the session having been started by an orchestrator that crashed. The task is retried as after `failed`.
 
 ### `task.held`
 
@@ -132,7 +133,7 @@ Actor: `control-plane`. Lane and task: both set.
 | Field | Present | Holds |
 | --- | --- | --- |
 | `outcome` | always | `not_done`. (`merged` is for a later step of decision 0007.) |
-| `reason` | always | For a queued or held task: `no_lane` (its lane has no open charter), `undeclared_kind` (its kind isn't in the taxonomy), `lane_window` or `factory_window` (the window has closed), or `deadline` (its sessions used its `deadline_minutes`). After a session: its `task.session_ended` reason, unless that was `submitted`, `failed` or `lost`; and `failed`, after a `failed` or `lost` session once the task has had two `retry` sessions. |
+| `reason` | always | For a queued or held task: `no_lane` (its lane has no open charter), `undeclared_kind` (its kind isn't in the taxonomy), `lane_window` or `factory_window` (the window has closed), or `deadline` (its sessions used its `deadline_minutes`). After a session: its `task.session_ended` reason, unless that was `submitted`, `image_flagged`, `failed` or `lost`; and `failed`, after the task's third `failed` or `lost` session. |
 
 ### `task.run_ended`
 
@@ -181,9 +182,9 @@ Actor: `control-plane`. Lane and task: both set.
 
 ### `interruption.pending`
 
-Source: [`src/launcher/launcher.ts`](../src/launcher/launcher.ts) (`interruptOnce`, called by `launchTask`, and by the orchestrator's `#hold` in [`src/orchestrator/orchestrator.ts`](../src/orchestrator/orchestrator.ts)).
+Source: [`src/launcher/launcher.ts`](../src/launcher/launcher.ts) (`interruptOnce`, called by `launchTask` and `imagesFlagged`, and by the orchestrator's `#hold` in [`src/orchestrator/orchestrator.ts`](../src/orchestrator/orchestrator.ts)).
 
-Appended, unless the log already holds an `interruption.pending` event whose payload has the same `category`, `reference` and `flag` (absent on both but for a flagged image), for an image the rescan assessment flags or finds stale, and for the first `task.held` with code `lane_budget` of a lane's tasks, or with code `factory_budget` of any task. The launcher calls it for each stale image, and for each flagged image before the launch is refused. The approvals channel later delivers it as an issue.
+Appended, unless the log already holds an `interruption.pending` event whose payload has the same `category`, `reference` and `flag` (absent on both but for a flagged image), for an image the rescan assessment flags or finds stale, and for the first `task.held` with code `lane_budget` of a lane's tasks, or with code `factory_budget` of any task. The launcher calls it for each stale image, and for each flagged image before the launch is refused; `imagesFlagged`, which the orchestrator calls before it starts sessions, at most once a minute, for each flagged image. The approvals channel later delivers it as an issue.
 
 Actor: `control-plane`. Lane and task: neither is set.
 
