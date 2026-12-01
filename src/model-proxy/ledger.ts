@@ -1,4 +1,4 @@
-import type { EventLog } from "../event-log/event-log";
+import type { EventSource } from "../event-log/event-log";
 import { isRecord } from "../util/guards";
 import type { Amount } from "./policy";
 
@@ -22,7 +22,7 @@ export class Ledger {
 	readonly #entries = new Map<string, Entry>();
 
 	/** Replays every `model.reserved` and `model.call` event in the log. */
-	static fromLog(log: EventLog): Ledger {
+	static fromLog(log: EventSource): Ledger {
 		const ledger = new Ledger();
 		for (const event of log.read()) {
 			const payload = event.payload;

@@ -1,6 +1,6 @@
 import { loadApprovers } from "../control-plane/roster";
 import { HALT_DIR, openEventLog } from "../control-plane/state";
-import { HaltError, HaltState, liftHalt, parseScope, raiseHalt } from "./halt";
+import { HaltError, HaltState, liftHalt, parseScope, raiseHaltAsApprover } from "./halt";
 
 /**
  * `straight-facts halt` (decision 0002 §4):
@@ -30,11 +30,8 @@ try {
 		await liftHalt({ log, approvers, haltDir: HALT_DIR }, scope, option("--by") ?? "");
 		console.log(`lifted ${scope}`);
 	} else if (args[0] !== undefined && option("--by") !== undefined) {
-		const by = option("--by") ?? "";
-		// The control plane's own name, reserved for halts the control plane raises itself.
-		if (by === "control-plane") throw new HaltError("control-plane is reserved for the control plane: raise a halt as yourself");
 		const scope = parseScope(args[0]);
-		const { killed } = await raiseHalt({ log, approvers, haltDir: HALT_DIR }, scope, by, option("--reason") ?? "");
+		const { killed } = await raiseHaltAsApprover({ log, approvers, haltDir: HALT_DIR }, scope, option("--by") ?? "", option("--reason") ?? "");
 		console.log(`halted ${scope}; stopped ${killed.length} container(s)`);
 	} else {
 		console.error("usage: bun src/halt/cli.ts <factory|lane:<id>|repo:<owner>/<name>> --by @handle [--reason text] | lift <scope> --by @handle | status");

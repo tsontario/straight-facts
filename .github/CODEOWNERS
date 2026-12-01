@@ -34,3 +34,5 @@
 /src/changes/                     @tsontario
 /src/approvals/                   @tsontario
 /src/orchestrator/                @tsontario
+/src/read-model/                  @tsontario
+/src/factctl/                     @tsontario

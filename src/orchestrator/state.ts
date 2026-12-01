@@ -1,4 +1,4 @@
-import type { EventLog } from "../event-log/event-log";
+import type { EventSource } from "../event-log/event-log";
 import { isRecord } from "../util/guards";
 
 /**
@@ -50,7 +50,7 @@ const HEAD_MOVES: readonly string[] = ["change.pushed", "change.submitted", "cha
  * The task's state, or undefined if the log has no `task.recorded` of the task's by one
  * of `approvers`, the roster's handles.
  */
-export function taskState(log: EventLog, approvers: ReadonlySet<string>, task: string): TaskState | undefined {
+export function taskState(log: EventSource, approvers: ReadonlySet<string>, task: string): TaskState | undefined {
 	let state: TaskState | undefined;
 	/** Whether the doer session under way has submitted. */
 	let submittedInSession = false;

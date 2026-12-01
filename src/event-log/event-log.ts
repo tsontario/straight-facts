@@ -1,4 +1,5 @@
 import { Database } from "bun:sqlite";
+import { existsSync, writeFileSync } from "node:fs";
 import { canonicalJson, type JsonValue } from "./canonical-json";
 
 /**
@@ -98,63 +99,63 @@ interface EventRow {
 
 type UnhashedEvent = Omit<LoggedEvent, "hash">;
 
-export class EventLog {
-	readonly #db: Database;
-	readonly #now: () => Date;
-	readonly #newId: () => string;
+/** What replaying state from the log needs: its events, in order, from a sequence number. */
+export interface EventSource {
+	read(fromSeq?: number): Iterable<LoggedEvent>;
+}
 
-	private constructor(db: Database, options: EventLogOptions) {
-		this.#db = db;
-		this.#now = options.now ?? (() => new Date());
-		this.#newId = options.newId ?? (() => crypto.randomUUID());
-	}
+/** How many times a read-only open is tried while a writer's close removes the WAL file under it. */
+const READ_ONLY_OPEN_ATTEMPTS = 5;
 
-	/** Opens the log at `path`, creating it if needed. */
-	static open(path: string, options: EventLogOptions = {}): EventLog {
-		const db = new Database(path, { create: true, strict: true });
-		db.exec("PRAGMA busy_timeout = 5000");
-		db.exec("PRAGMA journal_mode = WAL");
-		db.exec("PRAGMA synchronous = FULL");
-		db.exec(SCHEMA);
-		return new EventLog(db, options);
-	}
+/**
+ * A connection that can only read the log (decision 0005 §1). `EventLog` adds appending.
+ */
+export class EventLogReader implements EventSource {
+	protected readonly db: Database;
 
-	/** Validates and appends one event, chaining it to the newest event. */
-	append(input: EventInput): LoggedEvent {
-		const prepared = prepare(input);
-		return this.#db.transaction((): LoggedEvent => this.#insertNext(input, prepared)).immediate();
+	protected constructor(db: Database) {
+		this.db = db;
 	}
 
 	/**
-	 * Appends one event, as `append` does, only if `holds` returns true. `holds` runs inside
-	 * the append's IMMEDIATE transaction, so no other connection appends between the check
-	 * and the append. Returns the event, or undefined, appending nothing, if `holds`
-	 * returned false. `holds` reads the log it is given; it must not append to it.
+	 * Opens the log at `path` read-only. It refuses a path where no log exists rather than
+	 * create one, and SQLite refuses every write on the connection (SQLITE_OPEN_READONLY).
+	 * It reads what other connections append, as they commit it (WAL).
+	 *
+	 * SQLite opens a WAL database read-only only if its `-wal` file exists, and removes that
+	 * file when the last writer closes. So an empty `-wal` file is created if there is none,
+	 * which SQLite reads as a WAL holding nothing; an existing one is never touched. The log
+	 * file itself is not written.
 	 */
-	appendIf(input: EventInput, holds: (log: EventLog) => boolean): LoggedEvent | undefined {
-		const prepared = prepare(input);
-		return this.#db.transaction((): LoggedEvent | undefined => (holds(this) ? this.#insertNext(input, prepared) : undefined)).immediate();
+	static openReadOnly(path: string): EventLogReader {
+		for (let attempt = 1; ; attempt += 1) {
+			if (!existsSync(path)) throw new EventLogError(`no event log at ${path}`);
+			try {
+				writeFileSync(`${path}-wal`, "", { flag: "wx", mode: 0o600 });
+			} catch (error) {
+				if (errorCode(error) !== "EEXIST") throw error;
+			}
+			const db = new Database(path, { readonly: true, strict: true });
+			try {
+				db.exec("PRAGMA busy_timeout = 5000");
+				// Opening is lazy: the first read opens the file and checks it holds the log.
+				db.query("SELECT seq FROM events LIMIT 1").get();
+				return new EventLogReader(db);
+			} catch (error) {
+				db.close();
+				// A writer's close can remove the WAL file between its creation and the open.
+				if (errorCode(error) === "SQLITE_CANTOPEN" && attempt < READ_ONLY_OPEN_ATTEMPTS) continue;
+				throw new EventLogError(`cannot read the event log at ${path}: ${error instanceof Error ? error.message : String(error)}`);
+			}
+		}
 	}
 
-	/** Inserts the next event, chained to the newest; the caller holds the write transaction. */
-	#insertNext(input: EventInput, { payload, payloadJson }: Prepared): LoggedEvent {
-		const last = this.#db.query<{ seq: number; hash: string }, []>("SELECT seq, hash FROM events ORDER BY seq DESC LIMIT 1").get();
-		const event: UnhashedEvent = {
-			seq: (last?.seq ?? 0) + 1,
-			id: this.#newId(),
-			ts: this.#now().toISOString(),
-			type: input.type,
-			actor: input.actor,
-			lane: input.lane ?? null,
-			task: input.task ?? null,
-			payload,
-			prevHash: last?.hash ?? GENESIS_HASH,
-		};
-		const hash = hashEvent(event);
-		this.#db
-			.query("INSERT INTO events (seq, id, ts, type, actor, lane, task, payload, prev_hash, hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
-			.run(event.seq, event.id, event.ts, event.type, event.actor, event.lane, event.task, payloadJson, event.prevHash, hash);
-		return { ...event, hash };
+	/**
+	 * Runs `read` in one read transaction, so everything it reads is the log as it stood
+	 * at one moment, whatever other connections append meanwhile.
+	 */
+	snapshot<T>(read: (log: this) => T): T {
+		return this.db.transaction(() => read(this))();
 	}
 
 	/** Yields events in order, starting at `fromSeq`. */
@@ -169,7 +170,7 @@ export class EventLog {
 	 * that task's rows, however long the log is.
 	 */
 	*readTask(task: string): Generator<LoggedEvent> {
-		const rows = this.#db
+		const rows = this.db
 			.query<EventRow, [string]>("SELECT seq, id, ts, type, actor, lane, task, payload, prev_hash, hash FROM events WHERE task = ? ORDER BY seq")
 			.iterate(task);
 		for (const row of rows) {
@@ -213,15 +214,74 @@ export class EventLog {
 	}
 
 	close(): void {
-		this.#db.close();
+		this.db.close();
 	}
 
 	#rows(fromSeq: number): IterableIterator<EventRow> {
-		return this.#db
+		return this.db
 			.query<EventRow, [number]>(
 				"SELECT seq, id, ts, type, actor, lane, task, payload, prev_hash, hash FROM events WHERE seq >= ? ORDER BY seq",
 			)
 			.iterate(fromSeq);
+	}
+}
+
+export class EventLog extends EventLogReader {
+	readonly #now: () => Date;
+	readonly #newId: () => string;
+
+	private constructor(db: Database, options: EventLogOptions) {
+		super(db);
+		this.#now = options.now ?? (() => new Date());
+		this.#newId = options.newId ?? (() => crypto.randomUUID());
+	}
+
+	/** Opens the log at `path`, creating it if needed. */
+	static open(path: string, options: EventLogOptions = {}): EventLog {
+		const db = new Database(path, { create: true, strict: true });
+		db.exec("PRAGMA busy_timeout = 5000");
+		db.exec("PRAGMA journal_mode = WAL");
+		db.exec("PRAGMA synchronous = FULL");
+		db.exec(SCHEMA);
+		return new EventLog(db, options);
+	}
+
+	/** Validates and appends one event, chaining it to the newest event. */
+	append(input: EventInput): LoggedEvent {
+		const prepared = prepare(input);
+		return this.db.transaction((): LoggedEvent => this.#insertNext(input, prepared)).immediate();
+	}
+
+	/**
+	 * Appends one event, as `append` does, only if `holds` returns true. `holds` runs inside
+	 * the append's IMMEDIATE transaction, so no other connection appends between the check
+	 * and the append. Returns the event, or undefined, appending nothing, if `holds`
+	 * returned false. `holds` reads the log it is given; it must not append to it.
+	 */
+	appendIf(input: EventInput, holds: (log: EventLog) => boolean): LoggedEvent | undefined {
+		const prepared = prepare(input);
+		return this.db.transaction((): LoggedEvent | undefined => (holds(this) ? this.#insertNext(input, prepared) : undefined)).immediate();
+	}
+
+	/** Inserts the next event, chained to the newest; the caller holds the write transaction. */
+	#insertNext(input: EventInput, { payload, payloadJson }: Prepared): LoggedEvent {
+		const last = this.db.query<{ seq: number; hash: string }, []>("SELECT seq, hash FROM events ORDER BY seq DESC LIMIT 1").get();
+		const event: UnhashedEvent = {
+			seq: (last?.seq ?? 0) + 1,
+			id: this.#newId(),
+			ts: this.#now().toISOString(),
+			type: input.type,
+			actor: input.actor,
+			lane: input.lane ?? null,
+			task: input.task ?? null,
+			payload,
+			prevHash: last?.hash ?? GENESIS_HASH,
+		};
+		const hash = hashEvent(event);
+		this.db
+			.query("INSERT INTO events (seq, id, ts, type, actor, lane, task, payload, prev_hash, hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+			.run(event.seq, event.id, event.ts, event.type, event.actor, event.lane, event.task, payloadJson, event.prevHash, hash);
+		return { ...event, hash };
 	}
 }
 
@@ -271,4 +331,9 @@ function fromRow(row: EventRow): Omit<LoggedEvent, "payload"> {
 		prevHash: row.prev_hash,
 		hash: row.hash,
 	};
+}
+
+/** The `code` a Node or SQLite error carries, if any. */
+function errorCode(error: unknown): unknown {
+	return typeof error === "object" && error !== null && "code" in error ? error.code : undefined;
 }

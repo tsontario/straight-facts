@@ -1,0 +1,236 @@
+import { Database } from "bun:sqlite";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { CHECKOUT_ROOT, loadCheckout, type Checkout } from "../read-model/checkout";
+import { EventLog, type LoggedEvent } from "../event-log/event-log";
+import { HALT_FILE_NAME } from "../gateway/halt";
+import { readLog } from "../read-model/log";
+import { desk, floor, halt, lane, ledger, rules, task, type ReadModelInput } from "../read-model/projections";
+import { APPROVER, AS_OF, EVENTS, eventTime, recordLog, writeCheckout } from "../read-model/test-support";
+import { factctl, USAGE } from "./factctl";
+
+const dockerAvailable = Bun.spawnSync(["docker", "info"], { stdout: "ignore", stderr: "ignore" }).exitCode === 0;
+if (process.env.CI && !dockerAvailable) throw new Error("Docker is required for the factctl halt tests in CI");
+
+let dir: string;
+let root: string;
+let logPath: string;
+let haltDir: string;
+let checkout: Checkout;
+
+beforeEach(async () => {
+	dir = mkdtempSync(join(tmpdir(), "sf-factctl-"));
+	root = join(dir, "checkout");
+	logPath = join(dir, "state", "events.sqlite");
+	haltDir = join(dir, "state", "halt");
+	writeCheckout(root);
+	checkout = await loadCheckout(root);
+});
+
+afterEach(() => {
+	rmSync(dir, { recursive: true, force: true });
+});
+
+interface Run {
+	readonly code: number;
+	readonly out: string;
+	readonly err: string;
+}
+
+async function run(...args: string[]): Promise<Run> {
+	const out: string[] = [];
+	const err: string[] = [];
+	const code = await factctl(args, {
+		logPath,
+		haltDir,
+		openLog: () => EventLog.open(logPath),
+		checkoutRoot: root,
+		now: () => AS_OF,
+		out: text => out.push(text),
+		err: text => err.push(text),
+	});
+	return { code, out: out.join("\n"), err: err.join("\n") };
+}
+
+function recorded(): void {
+	mkdirSync(join(dir, "state"));
+	recordLog(logPath);
+}
+
+function readModel(at?: number): ReadModelInput {
+	return { log: readLog(logPath, at), checkout, asOf: at === undefined ? AS_OF : new Date(eventTime(at)) };
+}
+
+/** Runs SQL on the log file from a second connection, as an out-of-band writer would. */
+function raw(...statements: string[]): void {
+	const db = new Database(logPath);
+	try {
+		for (const statement of statements) db.run(statement);
+	} finally {
+		db.close();
+	}
+}
+
+/** The log's events, as a second connection reads them. */
+function logged(): readonly LoggedEvent[] {
+	return readLog(logPath).events;
+}
+
+describe("factctl's rooms", () => {
+	beforeEach(recorded);
+
+	test("--json prints each room's projection itself, as the read model computes it", async () => {
+		const read = readModel();
+		const cases: [string[], unknown][] = [
+			[["floor"], floor(read)],
+			[["lane", "lane-a"], lane(read, "lane-a")],
+			[["task", "t-1"], task(read, "t-1")],
+			[["desk"], desk(read)],
+			[["ledger", "--type", "halt.raised"], ledger(read.log, { type: "halt.raised" })],
+			[["ledger", "--task", "t-1", "--lane", "lane-a", "--limit", "2"], ledger(read.log, { task: "t-1", lane: "lane-a", limit: 2 })],
+			[["halt", "status"], halt(read)],
+			[["rules"], rules(checkout)],
+		];
+		for (const [args, projection] of cases) {
+			const result = await run(...args, "--json");
+			expect([args, result.code, result.err]).toEqual([args, 0, ""]);
+			expect(JSON.parse(result.out)).toEqual(projection);
+		}
+	});
+
+	test("--at replays to an event: the figures are as of that event, and its time", async () => {
+		const result = await run("floor", "--at", "8", "--json");
+		expect(JSON.parse(result.out)).toEqual(floor(readModel(8)));
+		const text = await run("ledger", "--at", "4");
+		expect(text.out.split("\n").slice(0, 2)).toEqual(["replay: event 4 of 21; charters and laws as in the checkout; chain verified (21 events)", "4 of 4 matching events"]);
+		expect(text.out.split("\n").slice(2).map(line => Number(line.split("  ")[0]))).toEqual([1, 2, 3, 4]);
+		expect(await run("floor", "--at", "22")).toEqual({ code: 1, out: "", err: "factctl: the log holds 21 events, so there is no event 22" });
+	});
+
+	test("the text form prints what the log lacks as not recorded, never as 0", async () => {
+		const floorLines = (await run("floor")).out.split("\n");
+		expect(floorLines).toContain("  window: not recorded");
+		expect(floorLines).toContain("    1. Alpha works.: not recorded");
+		expect(floorLines).toContain("  breaker: not recorded; recent defects: not recorded; open decisions: 1");
+		expect(floorLines).toContain("waiting on you: 2; interruptions recorded: 3; time: not recorded");
+		expect(floorLines).toContain("supervision (L-0037): in force; L-0001 [review], L-0005 [ci], L-0006 [advisory], L-0024 [review, ci], L-0027 not recorded");
+		expect(floorLines).toContain("    t-3  not recorded  not recorded  amber (off normal)  not recorded");
+		const taskLines = (await run("task", "t-2")).out.split("\n");
+		expect(taskLines).toContain("pull request: not recorded");
+		expect(taskLines).toContain("run ended: not recorded");
+		expect(taskLines.find(line => line.startsWith("  started at event 13"))?.endsWith("stop: not recorded")).toBe(true);
+		const deskLines = (await run("desk")).out.split("\n");
+		expect(deskLines).toContain("    decision: not recorded; options: not recorded; recommendation: not recorded; evidence: not recorded");
+	});
+
+	test("the ledger prints every event with the chain verified", async () => {
+		const result = await run("ledger");
+		const lines = result.out.split("\n");
+		expect(lines.slice(0, 2)).toEqual(["event 21 of 21; chain verified (21 events)", "21 of 21 matching events"]);
+		expect(lines[2]).toBe(`1  ${eventTime(1)}  task.recorded  ${APPROVER}  lane-a  t-1  ${JSON.stringify(logged()[0]?.payload)}`);
+		expect(lines[16]).toBe(`15  ${eventTime(15)}  interruption.pending  control-plane  -  -  ${JSON.stringify(logged()[14]?.payload)}`);
+	});
+
+	test("the ledger reports a broken chain, and exits 1", async () => {
+		raw("DROP TRIGGER events_no_update", `UPDATE events SET payload = '{"code":"secret"}' WHERE seq = 6`);
+		const result = await run("ledger");
+		expect(result.code).toBe(1);
+		expect(result.out.split("\n")[0]).toBe("event 21 of 21; chain broken at event 6: hash does not match the event's contents");
+		const json = await run("ledger", "--json");
+		expect([json.code, JSON.parse(json.out).log.chain]).toEqual([1, { ok: false, seq: 6, reason: "hash does not match the event's contents" }]);
+		// Every room that reads the log says so.
+		const floorRun = await run("floor");
+		expect([floorRun.code, floorRun.out.split("\n").find(line => line.includes("chain"))]).toEqual([1, `event 21 of 21; chain broken at event 6: hash does not match the event's contents; as of ${AS_OF.toISOString()}`]);
+	});
+
+	test("the ledger reports a payload that isn't JSON as the break, and lists the events before it", async () => {
+		raw("DROP TRIGGER events_no_update", "UPDATE events SET payload = 'not json' WHERE seq = 6");
+		const result = await run("ledger");
+		const lines = result.out.split("\n");
+		expect([result.code, lines[0], lines[1]]).toEqual([1, "event 5 of 5; chain broken at event 6: payload is not JSON the log accepts", "5 of 5 matching events"]);
+	});
+
+	test("no read leaves the log any different", async () => {
+		const files = (): Record<string, Buffer> => Object.fromEntries(readdirSync(join(dir, "state")).map(name => [name, readFileSync(join(dir, "state", name))]));
+		// The reader may create an empty WAL file where the last writer's close removed it.
+		await run("ledger");
+		const before = files();
+		for (const args of [["floor"], ["lane", "lane-b"], ["task", "t-1"], ["desk"], ["ledger", "--json"], ["halt", "status"], ["rules"], ["floor", "--at", "3"]]) {
+			expect((await run(...args)).code).toBe(0);
+		}
+		expect(files()).toEqual(before);
+		expect(existsSync(haltDir)).toBe(false);
+	});
+});
+
+describe("factctl halt", () => {
+	beforeEach(recorded);
+
+	test.skipIf(!dockerAvailable)("raises a halt through the halt's own code: recorded as halt.raised and written to the halt file", async () => {
+		// A repository no container is labelled with, so the kill stops nothing.
+		const scope = `repo:sf-factctl-test/run-${process.pid}`;
+		const result = await run("halt", `repo:SF-Factctl-Test/run-${process.pid}`, "--by", APPROVER, "--reason", "checking the halt");
+		expect(result).toEqual({ code: 0, out: `halted ${scope}; stopped 0 container(s)`, err: "" });
+		const last = logged().at(-1);
+		expect([last?.seq, last?.type, last?.actor, last?.payload]).toEqual([22, "halt.raised", APPROVER, { scope, reason: "checking the halt" }]);
+		expect(JSON.parse(readFileSync(join(haltDir, HALT_FILE_NAME), "utf8"))).toEqual({ scopes: ["lane:lane-b", scope] });
+		expect(JSON.parse((await run("halt", "status", "--json")).out).inForce.map((entry: { scope: string }) => entry.scope)).toEqual(["lane:lane-b", scope]);
+	}, 60_000);
+
+	test("refuses what the halt refuses, and records nothing", async () => {
+		const cases: [string[], string][] = [
+			[["halt", "lane:Not_A_Lane", "--by", APPROVER], 'factctl: not a halt scope: "lane:Not_A_Lane" (use factory, lane:<id> or repo:<owner>/<name>)'],
+			[["halt", "factory", "--by", "@nobody"], "factctl: @nobody is not an approver"],
+			[["halt", "factory", "--by", "control-plane"], "factctl: control-plane is reserved for the control plane: raise a halt as yourself"],
+		];
+		for (const [args, message] of cases) {
+			expect(await run(...args)).toEqual({ code: 1, out: "", err: message });
+		}
+		expect(logged().length).toBe(EVENTS.length);
+		expect(existsSync(haltDir)).toBe(false);
+	});
+
+	test("never lifts a halt, and writes nothing when asked to", async () => {
+		const result = await run("halt", "lift", "lane:lane-b", "--by", APPROVER);
+		expect(result).toEqual({ code: 1, out: "", err: "factctl: factctl does not lift a halt (decision 0005 §3). An approver lifts one by replying /lift on its approvals issue." });
+		expect(logged().length).toBe(EVENTS.length);
+		expect((await run("halt", "status")).out.split("\n")[0]).toBe("halted: lane:lane-b");
+	});
+
+	test("takes the halt command's arguments and no others", async () => {
+		for (const args of [["halt", "factory"], ["halt", "factory", "--by", APPROVER, "--at", "3"], ["halt", "factory", "--by", APPROVER, "--json"], ["halt", "status", "--by", APPROVER], ["halt"]]) {
+			const result = await run(...args);
+			expect([args, result.code, result.err.endsWith(USAGE)]).toEqual([args, 2, true]);
+		}
+		expect(logged().length).toBe(EVENTS.length);
+	});
+});
+
+describe("factctl's usage", () => {
+	test("a command it doesn't know, or an option a command doesn't take, prints the usage and exits 2", async () => {
+		recorded();
+		for (const args of [[], ["status"], ["rules", "--at", "3"], ["floor", "extra"], ["lane"], ["ledger", "--limit", "x"], ["floor", "--verbose"]]) {
+			const result = await run(...args);
+			expect([args, result.code, result.out, result.err.endsWith(USAGE)]).toEqual([args, 2, "", true]);
+		}
+	});
+
+	test("a room that reads the log says when there is none, and creates nothing", async () => {
+		expect(await run("floor")).toEqual({ code: 1, out: "", err: `factctl: no event log at ${logPath}` });
+		expect(existsSync(join(dir, "state"))).toBe(false);
+		expect((await run("rules")).code).toBe(0);
+	});
+
+	test("docs/operations.md gives the usage exactly as factctl prints it", () => {
+		expect(readFileSync(join(CHECKOUT_ROOT, "docs/operations.md"), "utf8")).toContain(`\`\`\`\n${USAGE}\n\`\`\``);
+	});
+
+	test("runs as a command, reading the log in the state directory and the checkout it is in", () => {
+		recorded();
+		const result = Bun.spawnSync(["bun", join(CHECKOUT_ROOT, "src/factctl/factctl.ts"), "halt", "status"], { env: { ...process.env, STRAIGHT_FACTS_STATE: join(dir, "state") } });
+		// The real roster doesn't hold the fixture's approver, so that approver's lift of the factory halt counts for nothing.
+		expect([result.exitCode, result.stdout.toString().split("\n")[0]]).toEqual([0, "halted: factory, lane:lane-b"]);
+	});
+});

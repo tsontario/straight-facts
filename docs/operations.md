@@ -20,6 +20,32 @@ Raises a halt on a scope, lifts one, or shows the halts in force. A scope is `fa
 
 An approver lifts a halt by replying `/lift` on its approvals issue, where GitHub says who replied. `lift` here is the fallback for when GitHub can't be reached: it trusts the handle it is given, so anything that can run it on this machine can lift a halt ([decision 0002](decisions/0002-containment-runtime.md) §7).
 
+`factctl halt` (below) raises a halt and shows the halts in force with the same arguments, through the same code. It does not lift one, so `lift` is only here.
+
+## factctl
+
+Source: `src/factctl/factctl.ts`; the read model it prints is in `src/read-model/`. Serves [decision 0005](decisions/0005-console.md), [L-0032](../laws/L-0032-reporting.md) §1 and [lane-0003](../lanes/0003-console.md).
+
+```
+usage: bun src/factctl/factctl.ts <command> [--json]
+  floor [--at <event>]
+  lane <lane id> [--at <event>]
+  task <task id> [--at <event>]
+  desk [--at <event>]
+  ledger [--type <type>] [--task <task id>] [--lane <lane id>] [--limit <n>] [--at <event>]
+  rules
+  halt status [--at <event>]
+  halt <factory|lane:<id>|repo:<owner>/<name>> --by @handle [--reason text]
+```
+
+Prints one room of the status surface. `floor` shows every lane with its lamp, budget, wall-clock window, tasks and their stations, and the factory's halts, budget and supervision under [L-0037](../laws/L-0037-bootstrap-supervision.md); `lane` and `task` show one lane or one task; `desk` what waits on the approver; `ledger` the event log, filtered, with the result of verifying its hash chain; `rules` every law with its enforcement state, the amendments and the decisions; `halt status` the halts in force and the sessions a halt would stop. A fact the event log or the checkout doesn't hold is printed as `not recorded`.
+
+`--json` prints the projection itself, the same JSON the console will show. `--at <event>` shows the factory as of that event, with times such as days left computed for that event's time; charters and laws are always read as they are in the checkout. `rules` reads only the checkout.
+
+It reads the event log in the state directory through a read-only connection, and never creates it: with no log there, a room that reads it says so and exits 1. A room whose log fails verification prints the break and exits 1. A usage error exits 2.
+
+`factctl halt <scope>` raises a halt as the halt command does: the halt is recorded as `halt.raised`, the halt file is rewritten and the scope's containers are killed, and it prints how many it stopped. It takes only an approver's roster handle, and refuses `control-plane`. It never lifts a halt: `factctl halt lift` is refused and writes nothing ([decision 0005](decisions/0005-console.md) §3). Nothing else it does writes.
+
 ## Approvals channel
 
 Source: `src/approvals/cli.ts`. Serves [decision 0002](decisions/0002-containment-runtime.md) §5 and [L-0006](../laws/L-0006-reserved-actions.md).

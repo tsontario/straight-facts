@@ -1,6 +1,6 @@
 import { chmod, mkdir, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import type { EventLog } from "../event-log/event-log";
+import type { EventLog, EventSource } from "../event-log/event-log";
 import { HALT_FILE_NAME, scopeCovers, type HaltTarget } from "../gateway/halt";
 import { LABELS, dockerClientEnv } from "../sandbox/sandbox";
 import { isRecord } from "../util/guards";
@@ -36,12 +36,12 @@ export function parseScope(text: string): string {
 
 /** The halts raised and not yet lifted by an approver, replayed from the event log. */
 export class HaltState {
-	readonly #log: EventLog;
+	readonly #log: EventSource;
 	readonly #approvers: ReadonlySet<string>;
 	readonly #active = new Set<string>();
 	#next = 1;
 
-	constructor(log: EventLog, approvers: ReadonlySet<string>) {
+	constructor(log: EventSource, approvers: ReadonlySet<string>) {
 		this.#log = log;
 		this.#approvers = approvers;
 	}
@@ -116,6 +116,16 @@ export async function raiseHalt(options: HaltOptions, scope: string, by: string,
 	if (outcome.error !== undefined) throw new HaltError(unwritten === undefined ? outcome.error : `${outcome.error}; and the halt file was not written: ${unwritten}`);
 	if (unwritten !== undefined) throw new HaltError(`halt recorded and ${outcome.killed.length} container(s) killed, but the halt file was not written: ${unwritten}`);
 	return { killed: outcome.killed };
+}
+
+/**
+ * Raises a halt as a person at a command line does, through the halt command or
+ * `factctl halt` (decision 0005 §3): as `raiseHalt`, but only under a roster handle. The
+ * control plane's own name is refused, being reserved for halts it raises itself.
+ */
+export async function raiseHaltAsApprover(options: HaltOptions, scope: string, by: string, reason: string): Promise<{ readonly killed: readonly string[] }> {
+	if (by === "control-plane") throw new HaltError("control-plane is reserved for the control plane: raise a halt as yourself");
+	return raiseHalt(options, scope, by, reason);
 }
 
 /**

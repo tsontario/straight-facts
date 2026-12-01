@@ -493,12 +493,12 @@ Both are appended in [`src/halt/halt.ts`](../src/halt/halt.ts). The halt in forc
 
 Source: [`src/halt/halt.ts`](../src/halt/halt.ts) (`raiseHalt`).
 
-Appended when a halt is raised, after the scope is validated and the actor is checked to be `control-plane` or an approver, before the halt file is rewritten and the containers are killed. In `src/`, the only caller is the halt command, [`src/halt/cli.ts`](../src/halt/cli.ts), which refuses `control-plane` as the actor. Actor: the `by` handle. Lane and task: neither is set.
+Appended when a halt is raised, after the scope is validated and the actor is checked to be `control-plane` or an approver, before the halt file is rewritten and the containers are killed. In `src/`, it is called only through `raiseHaltAsApprover`, which refuses `control-plane` as the actor, by the halt command, [`src/halt/cli.ts`](../src/halt/cli.ts), and by `factctl halt`, [`src/factctl/factctl.ts`](../src/factctl/factctl.ts). Actor: the `by` handle. Lane and task: neither is set.
 
 | Field | Present | Holds |
 | --- | --- | --- |
 | `scope` | always | The validated scope: `factory`, `lane:<id>` or `repo:<owner>/<name>` (the `repo:` form in lowercase). |
-| `reason` | always | The reason given, cut to its first 500 UTF-16 code units; the halt command passes the empty string when no `--reason` is given. |
+| `reason` | always | The reason given, cut to its first 500 UTF-16 code units; both commands pass the empty string when no `--reason` is given. |
 
 ### `halt.lifted`
 

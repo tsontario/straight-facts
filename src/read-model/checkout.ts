@@ -1,0 +1,83 @@
+import { readdir } from "node:fs/promises";
+import { join } from "node:path";
+import { parseApprovers } from "../control-plane/roster";
+import { loadFactoryBudget, loadFactoryWindow, loadLaneCharters, type LaneCharter, type Window } from "../model-proxy/budgets";
+import type { Amount } from "../model-proxy/policy";
+import { isRecord } from "../util/guards";
+
+/**
+ * The declarative files in git that the read model reads (decision 0005 §1): the roster,
+ * the lane charters and the factory budget, the laws, the amendments and the decisions.
+ * Loading only reads files; what they mean is worked out in `projections.ts`. Replay moves
+ * only the log's position: these are always as they are in the checkout.
+ */
+
+/** A Markdown file: its path in the checkout, its YAML front matter if it has one, and its text. */
+export interface MarkdownFile {
+	readonly file: string;
+	readonly front: Readonly<Record<string, unknown>> | undefined;
+	readonly text: string;
+}
+
+/** A lane charter: its file, and what the model proxy reads from it. */
+export interface CharterFile extends MarkdownFile {
+	readonly id: string;
+	readonly charter: LaneCharter;
+}
+
+export interface Checkout {
+	readonly approvers: ReadonlySet<string>;
+	readonly factoryBudget: Amount;
+	readonly factoryWindow: Window | undefined;
+	/** Sorted by file name. */
+	readonly lanes: readonly CharterFile[];
+	readonly laws: readonly MarkdownFile[];
+	readonly amendments: readonly MarkdownFile[];
+	readonly decisions: readonly MarkdownFile[];
+}
+
+/** The checkout this file is in. */
+export const CHECKOUT_ROOT = join(import.meta.dir, "../..");
+
+/** Reads the checkout at `root`. Charters and the factory budget are read as the model proxy reads them, and fail as it fails. */
+export async function loadCheckout(root: string = CHECKOUT_ROOT): Promise<Checkout> {
+	const lanesDir = join(root, "lanes");
+	const charters = await loadLaneCharters(lanesDir);
+	const lanes: CharterFile[] = [];
+	for (const file of await markdownFiles(root, "lanes", name => name !== "README.md")) {
+		const id = file.front?.id;
+		const charter = typeof id === "string" ? charters.get(id) : undefined;
+		if (typeof id === "string" && charter) lanes.push({ ...file, id, charter });
+	}
+	return {
+		approvers: parseApprovers(await Bun.file(join(root, "APPROVERS.md")).text()),
+		factoryBudget: await loadFactoryBudget(lanesDir),
+		factoryWindow: await loadFactoryWindow(lanesDir),
+		lanes,
+		laws: await markdownFiles(root, "laws", name => /^L-\d{4}-/.test(name)),
+		amendments: await markdownFiles(root, "amendments", name => /^\d{4}-/.test(name)),
+		decisions: await markdownFiles(root, "docs/decisions", name => /^\d{4}-/.test(name)),
+	};
+}
+
+async function markdownFiles(root: string, dir: string, include: (name: string) => boolean): Promise<MarkdownFile[]> {
+	const names = (await readdir(join(root, dir))).filter(name => name.endsWith(".md") && include(name)).sort();
+	return Promise.all(
+		names.map(async name => {
+			const text = await Bun.file(join(root, dir, name)).text();
+			return { file: `${dir}/${name}`, front: frontMatter(text), text };
+		}),
+	);
+}
+
+/** The YAML front matter between the first two `---` lines, if the file starts with one that parses to a mapping. */
+export function frontMatter(text: string): Readonly<Record<string, unknown>> | undefined {
+	const match = /^---\n([\s\S]*?)\n---\n/.exec(text);
+	if (!match?.[1]) return undefined;
+	try {
+		const parsed: unknown = Bun.YAML.parse(match[1]);
+		return isRecord(parsed) ? parsed : undefined;
+	} catch {
+		return undefined;
+	}
+}
