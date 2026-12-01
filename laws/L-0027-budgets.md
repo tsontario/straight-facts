@@ -37,7 +37,9 @@ Budgets are enforced in code (clause 4) for the same reason as the halt: an agen
 - **Built, not yet in force at runtime:**
   - The model proxy is not live until the factory's Anthropic key is in the keychain.
   - No orchestrator starts sessions through the launcher yet.
+  - `record` (`bun src/orchestrator/cli.ts record`), with which an approver records a task, and the command an approver runs a task with by hand (`src/launcher/run.ts`), refuse a task when its lane's or the factory's wall-clock window has closed (`lane_window`, `factory_window`; clause 1), or when its money or token budget doesn't fit what remains of its lane's or the factory's budget, computed from the event log (`lane_budget`, `factory_budget`; clauses 3 and 6). Nothing yet requires that tasks be recorded through either.
+    - Limit: what remains counts spend only, not the unspent budgets of tasks recorded and not yet run, so tasks recorded together can promise more than remains. The model proxy still refuses each call over a budget.
 - **Planned:**
   - Every session's model calls and sandbox time are metered against the budget tree, and work stops at the limit (`runtime`).
-  - When a lane's or the factory's wall-clock window closes, the control plane refuses new tasks in that scope and kills the running ones.
+  - When a lane's or the factory's wall-clock window closes, the control plane closes the queued tasks in that scope and kills the running ones.
   - A reminder each month to set the Anthropic workspace's spend limit to the factory budget remaining.

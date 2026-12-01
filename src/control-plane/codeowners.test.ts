@@ -4,7 +4,7 @@ import { CodeownersError, protectedCore } from "./codeowners";
 
 test("the factory's own CODEOWNERS protects what it lists, and nothing else", async () => {
 	const isProtected = protectedCore(await Bun.file(join(import.meta.dir, "../../.github/CODEOWNERS")).text());
-	const covered = ["CONSTITUTION.md", "laws/L-0001-protected-core.md", ".github/workflows/checks.yml", "src/launcher/launcher.ts", "images/sandbox/omp/overlay.yml"];
+	const covered = ["CONSTITUTION.md", "laws/L-0001-protected-core.md", ".github/workflows/checks.yml", "src/launcher/launcher.ts", "src/orchestrator/record.ts", "images/sandbox/omp/overlay.yml"];
 	const open = ["README.md", "docs/decisions/0002-containment-runtime.md", "src/tasks2/x.ts", "lawsuit.md", "CONSTITUTION.md.bak"];
 	expect(covered.filter(path => !isProtected(path))).toEqual([]);
 	expect(open.filter(isProtected)).toEqual([]);

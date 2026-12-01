@@ -36,21 +36,21 @@ The types are grouped by the part of the factory that appends them:
 
 ### `task.refused`
 
-Source: [`src/launcher/run.ts`](../src/launcher/run.ts) (`refuseTask`, called by `checkTask` and `refuseIfUsed`).
+Source: [`src/orchestrator/record.ts`](../src/orchestrator/record.ts) (`refuseTask`, called by `checkTask` and `refuseIfUsed`). `checkTask` is run by `record` ([`src/orchestrator/cli.ts`](../src/orchestrator/cli.ts)) and by the hand-run command ([`src/launcher/run.ts`](../src/launcher/run.ts)).
 
-Appended when a task is refused before it is recorded; the refusal is thrown after the append. `checkTask` checks, in this order: no acceptance criteria, a kind not in the taxonomy, a lane with no open charter, an id already used, a model not in the price policy, a halt covering the task's lane or repository, a secret or personal data found in the task file by the scanner, and a base commit that is not on `main`. `runTask` repeats the id check before it records the task. Nothing else is written to the payload.
+Appended when a task is refused before it is recorded; the refusal is thrown after the append. `checkTask` checks, in this order: no acceptance criteria, a kind not in the taxonomy, a lane with no open charter, an id already used, a model not in the price policy, a halt covering the task's lane or repository, a lane wall-clock window that has closed or that its charter doesn't give, the same of the factory's, a money or token budget that doesn't fit what remains of the lane's budget, the same of the factory's, a secret or personal data found in the task file by the scanner, and a base commit that is not on `main`. `recordTask` repeats the id check before it records the task. Nothing else is written to the payload.
 
 Actor: `control-plane`. Lane and task: both set, from the task file.
 
 | Field | Present | Holds |
 | --- | --- | --- |
-| `code` | always | One of `no_criteria`, `undeclared_kind`, `no_lane`, `reused_id`, `unknown_model`, `halted`, `secret`, `base_not_on_main`. `reused_id` is given when the log already holds any event with this task id other than a `task.refused`. |
+| `code` | always | One of `no_criteria`, `undeclared_kind`, `no_lane`, `reused_id`, `unknown_model`, `halted`, `lane_window`, `factory_window`, `lane_budget`, `factory_budget`, `secret`, `base_not_on_main`. `reused_id` is given when the log already holds any event with this task id other than a `task.refused`. A window closes at the start of its start date (UTC) plus its weeks. What remains of a budget is the budget less the spend the log records: each settled `model.call`'s cost, and each `model.reserved` without a settlement in full. |
 
 ### `task.recorded`
 
-Source: [`src/launcher/run.ts`](../src/launcher/run.ts) (`runTask`).
+Source: [`src/orchestrator/record.ts`](../src/orchestrator/record.ts) (`recordTask`, called by `record` and by `runTask` in [`src/launcher/run.ts`](../src/launcher/run.ts)).
 
-Appended once `runTask` has checked the task id again and found that the run was not aborted, before the workspace is created and before the task is launched.
+Appended once `recordTask` has checked the task id again. `record` appends it right after `checkTask`, and exits. `runTask` appends it once it has found that the run was not aborted, before the workspace is created and before the task is launched.
 
 Actor: the operator's approver roster handle (`checked.by`). Lane and task: both set, from the task file.
 

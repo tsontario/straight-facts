@@ -32,6 +32,18 @@ A pass delivers pending interruptions and in-force halts as issues, then records
 
 Run one watcher: two would each deliver a pending interruption before either recorded it, and post it twice. Where the last pass read comments up to is kept in `approvals-cursor.json` in the state directory. If a pass fails with one issue it goes on with the others, and `sync` then exits 1. The roster is read on each pass.
 
+## Recording a task
+
+Source: `src/orchestrator/cli.ts`. Serves [decision 0007](decisions/0007-orchestrator.md) §2, [L-0008](../laws/L-0008-lane-charter.md), [L-0009](../laws/L-0009-task-kinds.md), [L-0019](../laws/L-0019-acceptance-criteria.md) and [L-0027](../laws/L-0027-budgets.md).
+
+```
+usage: bun src/orchestrator/cli.ts record <task file> --by @handle
+```
+
+An approver records a task: the command checks the task file and, if the task passes, appends `task.recorded` to the event log under the approver's handle, prints the task's lane, kind and resolved base, and exits. `src/orchestrator/task-file.ts` describes the task file's TOML format and how large a budget one model call needs; `src/orchestrator/record.ts` lists the codes with which a task is refused, in the order they are checked. A refused task is recorded only as `task.refused`, with its code, and the command exits 1; a malformed file, or a handle not on the roster, records nothing. It starts no model proxy and reads no keychain.
+
+Nothing runs a recorded task yet: the orchestrator that starts its sessions is decision 0007's step 2. A task recorded with this command can't then be run with the hand-run command below, which records the task itself and refuses an id already recorded.
+
 ## Running a task by hand
 
 Source: `src/launcher/run.ts`. Serves [lane-0002](../lanes/0002-orchestration.md)'s first success criterion and [L-0019](../laws/L-0019-acceptance-criteria.md).
@@ -40,7 +52,7 @@ Source: `src/launcher/run.ts`. Serves [lane-0002](../lanes/0002-orchestration.md
 usage: bun src/launcher/run.ts <task file> --by @handle
 ```
 
-A person runs one recorded task, with a real model, through the containment. The source file describes the task file's TOML format, how large a budget one model call needs, and the codes with which a task is refused.
+A person runs one recorded task, with a real model, through the containment. The task file is the one `record` takes, described in `src/orchestrator/task-file.ts`; the command refuses a task with the same checks and codes as `record`.
 
 The command checks the task before it starts the model proxy, so a refused task never asks for the keychain's password. It prints the outcome, the pull request, the task's spend and its refusals. Run `bun src/approvals/cli.ts watch` alongside; this command doesn't run it.
 

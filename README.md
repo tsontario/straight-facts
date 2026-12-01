@@ -31,6 +31,6 @@ bun src/approvals/cli.ts watch                       # in another terminal: the 
 bun src/launcher/run.ts task.toml --by @your-handle  # records the task, runs it, prints the outcome
 ```
 
-The task file states the task's id, lane, kind, base, model, deadline, budget, acceptance criteria and instructions; [`src/launcher/run.ts`](src/launcher/run.ts) describes its format, what the command refuses, and how large a budget one model call needs. The command checks the task first; only then does the model proxy start and ask for the keychain's password. It prints the outcome, the pull request, the task's spend and its refusals; the event log records the run. Ctrl-C stops the task's session and records the run as interrupted; a second Ctrl-C exits at once.
+The task file states the task's id, lane, kind, base, model, deadline, budget, acceptance criteria and instructions; [`src/orchestrator/task-file.ts`](src/orchestrator/task-file.ts) describes its format and how large a budget one model call needs, and [`src/orchestrator/record.ts`](src/orchestrator/record.ts) what the command refuses. The command checks the task first; only then does the model proxy start and ask for the keychain's password. It prints the outcome, the pull request, the task's spend and its refusals; the event log records the run. Ctrl-C stops the task's session and records the run as interrupted; a second Ctrl-C exits at once.
 
 The commands an operator runs, and where the factory keeps its state, are in [docs/operations.md](docs/operations.md).
