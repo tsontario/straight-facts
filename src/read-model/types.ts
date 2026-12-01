@@ -59,7 +59,11 @@ export interface LogPosition {
 	readonly chain: VerifyResult;
 }
 
-/** Money and tokens: what the budget allows, what the log records as spent, and the difference, which is negative when spend exceeds the budget. */
+/**
+ * Money and tokens: what the budget allows, the spend the model proxy recorded in the log, and the
+ * difference, which is negative when the recorded spend exceeds the budget. Spend made outside the
+ * proxy, as a lane's before the proxy metered it, is not in `spent`: it is recorded spend, not all spend.
+ */
 export interface BudgetGauge {
 	readonly total: Amount;
 	readonly spent: Amount;
@@ -75,6 +79,7 @@ export interface WindowGauge {
 	readonly closes: string;
 	/** Whole days from `asOf` until it closes, rounded up; 0 once it has closed. */
 	readonly daysLeft: number;
+	/** Whether a task may be recorded under it now: until it closes, as `record` decides. */
 	readonly open: boolean;
 }
 
@@ -150,9 +155,13 @@ interface LogRoom {
 	readonly log: LogPosition;
 }
 
-/** L-0037: supervision holds while any of the five laws it names is `advisory`. */
+/** L-0037: supervision holds until each of the five laws it names is in force. */
 export interface Supervision {
-	/** True while any of `laws` is advisory, or its enforcement isn't recorded in the checkout. */
+	/**
+	 * False only when each of the five lists its enforcement in the checkout, and every entry is
+	 * `runtime`, `ci` or `review` (laws/README.md). An empty list, `advisory`, a misspelling, or a
+	 * law that isn't found keeps it in force.
+	 */
 	readonly inForce: boolean;
 	/** The five laws of L-0037 §1, as their files in the checkout state them. */
 	readonly laws: readonly { readonly id: string; readonly enforcement: Recorded<readonly string[]> }[];

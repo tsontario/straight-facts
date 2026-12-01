@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -400,11 +401,14 @@ describe("the read model, rebuilt from a recorded log", () => {
 		]);
 	});
 
-	test("supervision lifts only when none of the five is advisory or unrecorded", () => {
-		const law = (id: string, enforcement: string): Checkout["laws"][number] => ({ file: `laws/${id}.md`, front: { id, enforcement: [enforcement] }, text: "" });
-		const enforced = SUPERVISING_LAWS.map(id => law(id, "ci"));
+	test("supervision lifts only when each of the five lists its enforcement, all of it in force", () => {
+		const law = (id: string, enforcement: unknown): Checkout["laws"][number] => ({ file: `laws/${id}.md`, front: { id, enforcement }, text: "" });
+		const enforced = SUPERVISING_LAWS.map(id => law(id, ["ci"]));
 		expect(rules({ ...checkout, laws: enforced }).supervision.inForce).toBe(false);
-		expect(rules({ ...checkout, laws: [...enforced.slice(0, 4), law("L-0027", "advisory")] }).supervision.inForce).toBe(true);
+		expect(rules({ ...checkout, laws: [...enforced.slice(0, 4), law("L-0027", ["runtime", "review"])] }).supervision.inForce).toBe(false);
+		for (const enforcement of [["advisory"], [], ["planned"], ["adivsory"], ["ci", "advisory"], "ci", undefined]) {
+			expect([enforcement, rules({ ...checkout, laws: [...enforced.slice(0, 4), law("L-0027", enforcement)] }).supervision.inForce]).toEqual([enforcement, true]);
+		}
 		expect(rules({ ...checkout, laws: enforced.slice(0, 4) }).supervision.inForce).toBe(true);
 	});
 
@@ -466,13 +470,49 @@ describe("lamps and stations", () => {
 		expect(projection.factory.budget.remaining).toEqual({ nanoUsd: 0, tokens: 10_000_000 - 1000 });
 	});
 
-	test("a window that has closed stops an open lane; the days left count up to its close", () => {
+	test("a window is open until it closes, as record decides, and a closed one stops an open lane", () => {
 		const read = input(0);
+		const early = floor({ ...read, asOf: new Date("2026-10-15T00:00:00Z") }).lanes[0];
+		expect(early?.window).toEqual({ start: "2026-11-01", weeks: 6, closes: "2026-12-13", daysLeft: 59, open: true });
+		expect(early?.lamp).toEqual({ color: "white", reasons: [] });
 		const later = floor({ ...read, asOf: new Date("2026-12-12T00:00:01Z") }).lanes[0];
 		expect(later?.window).toEqual({ start: "2026-11-01", weeks: 6, closes: "2026-12-13", daysLeft: 1, open: true });
 		const closed = floor({ ...read, asOf: new Date("2026-12-13T00:00:00Z") }).lanes[0];
 		expect(closed?.window).toEqual({ start: "2026-11-01", weeks: 6, closes: "2026-12-13", daysLeft: 0, open: false });
-		expect(closed?.lamp).toEqual({ color: "red", reasons: [{ color: "red", text: "the lane's wall-clock window is not open (2026-11-01 to 2026-12-13)" }] });
+		expect(closed?.lamp).toEqual({ color: "red", reasons: [{ color: "red", text: "the lane's wall-clock window closed on 2026-12-13" }] });
+	});
+
+	test("a task passes Gates, Assay and Dock to Main as its events record it, lit green while it is worked on", () => {
+		const cp = { actor: "control-plane", lane: "lane-a", task: "t-1" } as const;
+		const read = input(undefined, [
+			...base,
+			{ ...cp, type: "task.session_started", payload: { role: "doer" } },
+			{ ...cp, type: "change.submitted", payload: { commit: "c1", pull_request: PULL_REQUEST } },
+			{ ...cp, type: "task.session_ended", payload: {} },
+			{ ...cp, type: "gate.result", payload: { gate: "tests", ok: true } },
+			{ ...cp, type: "verification.started", payload: {} },
+			{ ...cp, type: "task.verified", payload: { head: "c1" } },
+			{ ...cp, type: "task.closed", payload: { outcome: "merged" } },
+		]);
+		expect(task(read, "t-1").stamps.map(stamp => [stamp.station, stamp.state.state, stamp.seq])).toEqual([
+			["Orders", "queued", 1],
+			["Cells", "working", 2],
+			["Gates", "submitted", 4],
+			["Gates", "gating", 5],
+			["Assay", "verifying", 6],
+			["Dock", "done", 7],
+			["Main", "closed", 8],
+		]);
+		expect(task(read, "t-1").lamp).toEqual({ color: "white", reasons: [] });
+		for (const [at, station, color] of [[5, "Gates", "green"], [6, "Assay", "green"], [7, "Dock", "white"]] as const) {
+			const tag = floor({ ...read, log: readLog(logPath, at) }).lanes[0]?.tasks[0];
+			expect([at, tag?.station, tag?.lamp.color]).toEqual([at, station, color]);
+		}
+	});
+
+	test("a lane whose only light is a task running is quiet", () => {
+		const line = floor(input(undefined, [...base, { actor: "control-plane", lane: "lane-a", task: "t-1", type: "sandbox.started", payload: {} }])).lanes[0];
+		expect([line?.lamp.color, line?.quiet]).toEqual(["green", true]);
 	});
 
 	test("a held task is stopped, and waits at its gates once it has submitted", () => {
@@ -507,11 +547,51 @@ describe("lamps and stations", () => {
 	});
 });
 
+describe("what the log lacks is not recorded, never a default", () => {
+	const first = EVENTS[0] as EventInput;
+	const payload = first.payload as Record<string, never>;
+
+	test("a recording from before deadline_minutes, an empty field, and a stop without its exit code", () => {
+		const { deadline_minutes: _, ...older } = payload;
+		const read = input(undefined, [
+			{ ...first, payload: { ...older, deadline: "2026-12-01T10:10:00.000Z", kind: "" } },
+			{ actor: "control-plane", lane: "lane-a", task: "t-1", type: "sandbox.started", payload: {} },
+			{ actor: "control-plane", lane: "lane-a", task: "t-1", type: "sandbox.stopped", payload: {} },
+		]);
+		const projection = task(read, "t-1");
+		expect(projection.recorded).toMatchObject({ deadlineMinutes: NOT_RECORDED, kind: NOT_RECORDED });
+		expect(projection.sessions[0]?.stop).toEqual({ seq: 3, ts: eventTime(3), reason: NOT_RECORDED, exitCode: NOT_RECORDED });
+		expect(projection.sessions[0]?.model).toBe(NOT_RECORDED);
+		expect(floor(read).lanes[0]?.tasks[0]?.kind).toBe(NOT_RECORDED);
+	});
+
+	test("the time of event 0, which isn't an event", () => {
+		expect(floor(input(0)).log).toEqual({ at: 0, head: 21, atTime: NOT_RECORDED, chain: chain21 });
+	});
+});
+
 describe("reading the log", () => {
 	test("refuses an event the log doesn't hold yet, and anything that isn't an event number", () => {
 		recordLog(logPath);
 		expect(() => readLog(logPath, 22)).toThrow(new ReplayError("the log holds 21 events, so there is no event 22"));
 		expect(() => readLog(logPath, -1)).toThrow(ReplayError);
 		expect(readLog(logPath, 21).at).toBe(21);
+	});
+
+	/** Edits the log from a second connection with its triggers dropped, as the event-log tests do. */
+	function tamper(...statements: string[]): void {
+		const db = new Database(logPath);
+		for (const statement of statements) db.run(statement);
+		db.close();
+	}
+
+	test("the head is the newest event the log holds, even past a break, and a position past the readable events has no time", () => {
+		recordLog(logPath);
+		tamper("DROP TRIGGER events_no_update", "UPDATE events SET payload = 'not json' WHERE seq = 6");
+		const replay = floor({ ...input(12) });
+		expect(replay.log).toEqual({ at: 12, head: 21, atTime: NOT_RECORDED, chain: { ok: false, seq: 6, reason: "payload is not JSON the log accepts" } });
+		expect(input(12).log.events.map(event => event.seq)).toEqual([1, 2, 3, 4, 5]);
+		tamper("DROP TRIGGER events_append_only", "INSERT INTO events (seq, id, ts, type, actor, payload, prev_hash, hash) VALUES (30, 'x', 't', 'a.b', 'someone', '{}', 'p', 'h')");
+		expect(readLog(logPath).head).toBe(30);
 	});
 });

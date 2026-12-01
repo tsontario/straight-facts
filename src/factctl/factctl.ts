@@ -1,9 +1,10 @@
+import { join } from "node:path";
 import { parseArgs } from "node:util";
+import { loadApprovers } from "../control-plane/roster";
 import { EventLogError, type EventLog } from "../event-log/event-log";
 import { EVENT_LOG_PATH, HALT_DIR, openEventLog } from "../control-plane/state";
 import { HaltError, raiseHaltAsApprover } from "../halt/halt";
-import { BudgetError } from "../model-proxy/budgets";
-import { CHECKOUT_ROOT, loadCheckout } from "../read-model/checkout";
+import { CHECKOUT_ROOT, CheckoutError, loadCheckout } from "../read-model/checkout";
 import { readLog, ReplayError, type LogSnapshot } from "../read-model/log";
 import { desk, floor, halt, lane, ledger, ProjectionError, rules, task, type ReadModelInput } from "../read-model/projections";
 import type { LedgerFilter, Projection } from "../read-model/types";
@@ -78,7 +79,7 @@ export async function factctl(args: readonly string[], context: FactctlContext):
 			context.err(USAGE);
 			return 2;
 		}
-		if (error instanceof EventLogError || error instanceof ReplayError || error instanceof ProjectionError || error instanceof HaltError || error instanceof BudgetError) {
+		if (error instanceof EventLogError || error instanceof ReplayError || error instanceof ProjectionError || error instanceof HaltError || error instanceof CheckoutError) {
 			context.err(`factctl: ${error.message}`);
 			return 1;
 		}
@@ -106,11 +107,13 @@ async function run(args: readonly string[], context: FactctlContext): Promise<nu
 	if (key === "halt raise") {
 		if (values.json) throw new UsageError("halt takes --json only with status");
 		if (values.by === undefined) throw new UsageError("a halt needs --by @handle");
-		const checkout = await loadCheckout(context.checkoutRoot);
+		// Only the roster, as the halt command reads it: a charter or budget file that fails to
+		// load must not keep a halt from being raised (L-0005).
+		const approvers = await loadApprovers(join(context.checkoutRoot, "APPROVERS.md"));
 		const log = context.openLog();
 		try {
 			const scope = argument as string;
-			const { killed } = await raiseHaltAsApprover({ log, approvers: checkout.approvers, haltDir: context.haltDir }, scope, values.by, values.reason ?? "");
+			const { killed } = await raiseHaltAsApprover({ log, approvers, haltDir: context.haltDir }, scope, values.by, values.reason ?? "");
 			context.out(`halted ${scope.startsWith("repo:") ? scope.toLowerCase() : scope}; stopped ${killed.length} container(s)`);
 			return 0;
 		} finally {

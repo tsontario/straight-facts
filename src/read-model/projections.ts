@@ -84,6 +84,8 @@ export const STATIONS: readonly StationColumn[] = [
 const OFF_NORMAL: readonly string[] = ["launch.refused", "change.refused", "model.refused", "approval.request_refused", "change.conflicted", "sandbox.kill_failed", "image.pin_stale"];
 /** States in which a task's work is under way. */
 const RUNNING_STATES: readonly string[] = ["working", "gating", "verifying"];
+/** Enforcement states that count as in force for L-0037 (laws/README.md); anything else, misspellings included, does not. */
+const ENFORCED: readonly string[] = ["runtime", "ci", "review"];
 const DAY_MS = 86_400_000;
 const NANO_PER_USD = 1_000_000_000;
 const TITLE_LIMIT = 80;
@@ -519,9 +521,11 @@ function openRequests(channel: ChannelState): RequestRecord[] {
 	return [...channel.requests.values()].filter(record => !record.closed && record.outcome === undefined && record.decision === undefined);
 }
 
+/** Supervision lifts only when each of the five lists enforcement, and every entry is one that is in force. */
 function supervision(laws: readonly MarkdownFile[]): Supervision {
 	const states = SUPERVISING_LAWS.map(id => ({ id, enforcement: strings(laws.find(law => law.front?.id === id)?.front?.enforcement) }));
-	return { inForce: states.some(law => law.enforcement === NOT_RECORDED || law.enforcement.includes("advisory")), laws: states };
+	const enforced = (enforcement: Recorded<readonly string[]>): boolean => enforcement !== NOT_RECORDED && enforcement.length > 0 && enforcement.every(entry => ENFORCED.includes(entry));
+	return { inForce: !states.every(law => enforced(law.enforcement)), laws: states };
 }
 
 /** Red reasons for a budget spent, and for an open scope's window closed or not given, which refuses every task (L-0027). */
@@ -530,7 +534,7 @@ function budgetReasons(whose: string, budget: BudgetGauge, window: Recorded<Wind
 	if (budget.remaining.nanoUsd <= 0) reasons.push({ color: "red", text: `${whose} money budget is spent` });
 	if (budget.remaining.tokens <= 0) reasons.push({ color: "red", text: `${whose} token budget is spent` });
 	if (open && window === NOT_RECORDED) reasons.push({ color: "red", text: `${whose} wall-clock window is not given, so every task is refused` });
-	else if (open && window !== NOT_RECORDED && !window.open) reasons.push({ color: "red", text: `${whose} wall-clock window is not open (${window.start} to ${window.closes})` });
+	else if (open && window !== NOT_RECORDED && !window.open) reasons.push({ color: "red", text: `${whose} wall-clock window closed on ${window.closes}` });
 	return reasons;
 }
 
@@ -552,7 +556,8 @@ function windowGauge(window: Window | undefined, asOf: Date): Recorded<WindowGau
 		weeks: window.weeks,
 		closes: closes.toISOString().slice(0, 10),
 		daysLeft: left > 0 ? Math.ceil(left / DAY_MS) : 0,
-		open: asOf.getTime() >= window.start.getTime() && left > 0,
+		// As `record` decides whether a task may be recorded: open until it closes.
+		open: left > 0,
 	};
 }
 

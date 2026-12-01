@@ -149,7 +149,22 @@ describe("factctl's rooms", () => {
 		raw("DROP TRIGGER events_no_update", "UPDATE events SET payload = 'not json' WHERE seq = 6");
 		const result = await run("ledger");
 		const lines = result.out.split("\n");
-		expect([result.code, lines[0], lines[1]]).toEqual([1, "event 5 of 5; chain broken at event 6: payload is not JSON the log accepts", "5 of 5 matching events"]);
+		// The log holds 21 events: only those before the break can be listed.
+		expect([result.code, lines[0], lines[1]]).toEqual([1, "event 21 of 21; chain broken at event 6: payload is not JSON the log accepts", "5 of 5 matching events"]);
+		const replay = await run("ledger", "--at", "12");
+		expect([replay.code, replay.out.split("\n")[0]]).toEqual([1, "replay: event 12 of 21; charters and laws as in the checkout; chain broken at event 6: payload is not JSON the log accepts"]);
+	});
+
+	test("supervision prints as lifted only when each of the five laws is in force, and says merges still need an approver", async () => {
+		const rulesLine = async (): Promise<string | undefined> => (await run("rules")).out.split("\n").find(line => line.startsWith("supervision"));
+		expect(await rulesLine()).toBe("supervision (L-0037): in force; L-0001 [review], L-0005 [ci], L-0006 [advisory], L-0024 [review, ci], L-0027 not recorded");
+		await Bun.write(join(root, "laws/L-0006-reserved.md"), "---\nid: L-0006\ntitle: Reserved\nstatus: active\nenforcement: [ci]\n---\n");
+		await Bun.write(join(root, "laws/L-0027-budgets.md"), "---\nid: L-0027\ntitle: Budgets\nstatus: active\nenforcement: [runtime]\n---\n");
+		expect(await rulesLine()).toBe("supervision (L-0037): lifted (L-0037 §2); merges still need an approver under L-0039; L-0001 [review], L-0005 [ci], L-0006 [ci], L-0024 [review, ci], L-0027 [runtime]");
+	});
+
+	test("prints spend as the spend the model proxy recorded", async () => {
+		expect((await run("floor")).out.split("\n")).toContain("  budget: recorded spend $0.15 of $10.00, $9.85 left; 700 of 1,000,000 tokens, 999,300 left");
 	});
 
 	test("no read leaves the log any different", async () => {
@@ -177,6 +192,17 @@ describe("factctl halt", () => {
 		expect([last?.seq, last?.type, last?.actor, last?.payload]).toEqual([22, "halt.raised", APPROVER, { scope, reason: "checking the halt" }]);
 		expect(JSON.parse(readFileSync(join(haltDir, HALT_FILE_NAME), "utf8"))).toEqual({ scopes: ["lane:lane-b", scope] });
 		expect(JSON.parse((await run("halt", "status", "--json")).out).inForce.map((entry: { scope: string }) => entry.scope)).toEqual(["lane:lane-b", scope]);
+	}, 60_000);
+
+	test.skipIf(!dockerAvailable)("raises a halt when a charter, the budget file or a laws directory can't be read, as the halt reads only the roster", async () => {
+		await Bun.write(join(root, "lanes/0001-alpha.md"), "---\nid: lane-a\nbudget: [not, a, budget\n---\n");
+		await Bun.write(join(root, "lanes/factory-budget.yml"), "money_usd: [\n");
+		rmSync(join(root, "amendments"), { recursive: true });
+		expect((await run("floor")).code).not.toBe(0);
+		const scope = `repo:sf-factctl-test/broken-${process.pid}`;
+		expect(await run("halt", scope, "--by", APPROVER, "--reason", "checkout broken")).toEqual({ code: 0, out: `halted ${scope}; stopped 0 container(s)`, err: "" });
+		expect(logged().at(-1)?.payload).toEqual({ scope, reason: "checkout broken" });
+		expect(JSON.parse(readFileSync(join(haltDir, HALT_FILE_NAME), "utf8")).scopes).toContain(scope);
 	}, 60_000);
 
 	test("refuses what the halt refuses, and records nothing", async () => {

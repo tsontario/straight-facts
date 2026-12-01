@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { canonicalJson, type JsonValue } from "./canonical-json";
@@ -343,9 +343,23 @@ describe("EventLogReader.openReadOnly", () => {
 		expect(readdirSync(dir)).toEqual([]);
 	});
 
-	test("refuses a file that holds no event log", () => {
+	test("refuses a file that holds no event log, and leaves no WAL file of its own behind", () => {
 		writeFileSync(path, "");
 		expect(() => EventLogReader.openReadOnly(path)).toThrow(/^cannot read the event log at .*no such table: events/);
+		expect(readdirSync(dir)).toEqual(["events.db"]);
+	});
+
+	test.skipIf(process.getuid?.() === 0)("reports a WAL file it may not create as an event log error", () => {
+		seeded();
+		raw("PRAGMA wal_checkpoint(TRUNCATE)");
+		rmSync(`${path}-wal`, { force: true });
+		rmSync(`${path}-shm`, { force: true });
+		chmodSync(dir, 0o500);
+		try {
+			expect(() => EventLogReader.openReadOnly(path)).toThrow(EventLogError);
+		} finally {
+			chmodSync(dir, 0o700);
+		}
 	});
 
 	test("its connection refuses every write, whatever the statement", () => {

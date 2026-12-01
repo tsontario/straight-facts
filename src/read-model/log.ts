@@ -30,12 +30,12 @@ export function readLog(path: string, at?: number): LogSnapshot {
 	try {
 		return reader.snapshot(log => {
 			const chain = log.verify();
+			const head = log.head();
 			const events: LoggedEvent[] = [];
-			let head = 0;
 			try {
 				for (const event of log.read()) {
-					head = event.seq;
-					if (at === undefined || event.seq <= at) events.push(event);
+					if (at !== undefined && event.seq > at) break;
+					events.push(event);
 				}
 			} catch (error) {
 				if (chain.ok || !(error instanceof SyntaxError)) throw error;
