@@ -11,13 +11,15 @@ A-0005 belongs to a proposal that was closed without being merged (#19), so this
 
 This amendment changes the Constitution. Under [L-0034](../laws/L-0034-amendment-procedure.md) §4 it takes effect only once seven days have passed since `proposed`, so not before 2026-12-07, and every listed approver has approved it. Any change to the Change section restarts the seven days. Under L-0034 §5 the record and the change land together, in the pull request that merges it, with `status` set to `approved` then. Under [L-0039](../laws/L-0039-merge-authority.md) §10, the approval is the approving review on that pull request.
 
+This record was first merged on 2026-11-30 (#47) together with its change, while `status` was still `proposed` and before the seven days had passed. Under Art. IX §5 that change never took effect, so the text it put in `CONSTITUTION.md` misstated the Constitution in force. It was then taken back out (#50), restoring Art. V §1, the Constitution's version line, L-0013 and its index row to their text before #47. That corrects the record of the Constitution; it doesn't change the Constitution. This record stayed, as the proposal recorded on 2026-11-30. The approving review on #47 is not this amendment's approval: under L-0039 §10, that is the review on the pull request that lands this record with `status` set to `approved`. The change lands again in that pull request, once the seven days have passed and the approver approves it.
+
 ## Problem
 
 Art. V §1 names one agent harness: "The factory uses omp as its agent harness, and only through omp's public surfaces." [L-0013](../laws/L-0013-omp-harness.md) derives from it and is about omp alone. The record now needs a second harness:
 
 - **Decision 0006 is merged** (#30, 2026-11-30). It puts omp and Claude Code behind one runtime interface, with omp the default. Its step 3 runs Claude Code, unmodified and pinned, on an API key. Its table "What each step needs" lists, for step 3, "L-0013 generalized from omp to agent runtimes".
-- **Steps 1 and 2 are built and need no amendment.** Step 1 (#36) puts omp behind the `AgentRuntime` interface. Step 2 (#43) serves the control plane's tools over MCP through the gateway's tool route. Both are open pull requests.
-- **Lane-0002's charter would require step 3.** Its proposed criterion 6 (#44) says "Agents run on omp or Claude Code, behind one interface", with "A required CI test runs a task end to end on each runtime with a scripted model."
+- **Steps 1 and 2 are built and need no amendment.** Step 1 (#36) puts omp behind the `AgentRuntime` interface. Step 2 (#43) serves the control plane's tools over MCP through the gateway's tool route. Both merged on 2026-11-30.
+- **Lane-0002's charter requires step 3 once this amendment is approved.** Its criterion 6 (#44, merged) says "Once A-0006 (Constitution Art. V §1, #47) is approved, Claude Code runs behind the same interface and takes the same tasks, and a required CI test runs a task end to end on each runtime with a scripted model."
 
 Claude Code is a harness in its own right, not an omp extension. Running agents on it is not using omp, so step 3 conflicts with Art. V §1 as written. Decision 0006 is policy. Under Art. II §2 a policy that conflicts with the Constitution is void, so step 3 cannot be built until Art. V §1 changes.
 
