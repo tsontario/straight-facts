@@ -1,7 +1,10 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { catchUp } from "../changes/catch-up";
+import { ControlClone } from "../changes/clone";
+import { taskQueue } from "../changes/tool";
 import type { JsonValue } from "../event-log/canonical-json";
 import { EventLog, type LoggedEvent } from "../event-log/event-log";
 import { LaunchRefused, type ControlPlane, type RefusalCode, type Session, type StopReason, type TaskSpec } from "../launcher/launcher";
@@ -11,12 +14,14 @@ import type { LaneCharter, Window } from "../model-proxy/budgets";
 import { loadPricePolicy, type Amount } from "../model-proxy/policy";
 import { loadTaxonomy, type Gate, type Taxonomy } from "../tasks/taxonomy";
 import { isRecord } from "../util/guards";
-import type { CheckRun, PullRequests } from "./github";
+import { closingComment } from "./branch-sync";
+import type { CheckRun, PullRequestState, PullRequests } from "./github";
 import { GATE_LIST, Orchestrator, VERIFIER_FOLLOW_UP, type OrchestratorOptions } from "./orchestrator";
 import { FOLLOW_UP } from "./session";
 import { taskState } from "./state";
 import { verbatimBlocks } from "./verdict";
 import { loadVerifierPolicy, verifierModel, type VerifierPolicy } from "./verifier-policy";
+import { seedRemote, sh } from "./test-support";
 
 const NANO = 1_000_000_000;
 const APPROVERS: ReadonlySet<string> = new Set(["@approver"]);
@@ -69,6 +74,11 @@ describe("the orchestrator, with sessions of its own making", () => {
 	let checks: Map<string, CheckRun[]>;
 	/** The comments posted on pull requests, in order. */
 	let comments: { readonly pullRequest: string; readonly body: string; readonly id: number; readonly url: string }[];
+	/** Each pull request's state on GitHub, open unless set; and every pull request whose state was read, in order. */
+	let pullStates: Map<string, PullRequestState>;
+	let stateReads: string[];
+	/** How many closing comments GitHub refuses before it takes one. */
+	let refusedClosings: number;
 	/** Every orchestrator a test made, stopped after it. */
 	let made: Orchestrator[];
 
@@ -83,6 +93,11 @@ describe("the orchestrator, with sessions of its own making", () => {
 		removed = [];
 		checks = new Map();
 		comments = [];
+		pullStates = new Map();
+		stateReads = [];
+		refusedClosings = 0;
+		sessionCatchUps = [];
+		checkReads = [];
 		made = [];
 		plane = {
 			log,
@@ -155,7 +170,12 @@ describe("the orchestrator, with sessions of its own making", () => {
 				return ended.promise;
 			},
 			checkApprovals: async () => {},
-			catchUp: unused,
+			// As the launcher's does, in the task's queue; the fake sandbox is handed nothing back.
+			catchUp: () => {
+				sessionCatchUps.push(spec.taskId);
+				const task = { taskId: spec.taskId, laneId: spec.laneId, repo: spec.repo, base: spec.base, kind: spec.kind };
+				return (spec.queue ?? taskQueue())(async () => catchUp({ log, approvers: APPROVERS, task, clone: await plane.clone(spec.repo), publisher: plane.publisher }));
+			},
 			filled: spec.verifier === undefined ? { from: "base", head: spec.base } : { from: "branch", head: spec.verifier.head, main: "d".repeat(40) },
 			ended: ended.promise,
 		};
@@ -164,12 +184,27 @@ describe("the orchestrator, with sessions of its own making", () => {
 	/** Resolves once the task's next launch has its session, or has failed. */
 	const waiters = new Map<string, () => void>();
 	const launched = (task: string): Promise<void> => new Promise(resolve => waiters.set(task, resolve));
+	/** The tasks whose running session the orchestrator caught up through, in order. */
+	let sessionCatchUps: string[] = [];
+	/** The heads whose check runs were read, in order. */
+	let checkReads: string[] = [];
 
 	function orchestrator(options: Partial<OrchestratorOptions> = {}): Orchestrator {
 		const pullRequests: PullRequests = {
-			checkRuns: async head => checks.get(head) ?? [],
+			checkRuns: async head => {
+				checkReads.push(head);
+				return checks.get(head) ?? [];
+			},
 			text: async () => ({ title: "Add the docs", body: "PR-BODY-MARKER: the docs say how to run a task." }),
+			state: async pullRequest => {
+				stateReads.push(pullRequest);
+				return pullStates.get(pullRequest) ?? { state: "open" };
+			},
 			comment: async (pullRequest, body) => {
+				if (refusedClosings > 0 && body.startsWith("The factory closed task")) {
+					refusedClosings -= 1;
+					throw new Error("GitHub answered HTTP 502");
+				}
 				const posted = { pullRequest, body, id: comments.length + 1, url: `https://example.invalid/comment/${comments.length + 1}` };
 				comments.push(posted);
 				return posted;
@@ -1350,4 +1385,501 @@ describe("the orchestrator, with sessions of its own making", () => {
 		expect(signals).toHaveLength(1);
 		expect(signals[0]?.aborted).toBe(true);
 	});
+
+	// Branch sync (decision 0007 §5, build step 4; decision 0003 step 4), on a real repository.
+
+	/** These tests run real git, which a loaded CI runner can slow well past the default five seconds. */
+	const GIT_TIMEOUT_MS = 30_000;
+	/** The task repository's remote, and main's first commit, which the tasks start from. */
+	let remote: string;
+	let first: string;
+	/** How often the control plane opened its clone: for `watch()`'s fetch of main, and for each catch-up with no session. */
+	let clones = 0;
+	const prOf = (id: string): string => `https://example.invalid/pull/${id}`;
+	const headOf = (id: string): string => sh(remote, ["rev-parse", `refs/heads/sf/${id}`]);
+	/** Gives the control plane a clone of a real remote, and the push a submission and a catch-up make. Call before making the orchestrator. */
+	function withRepository(): void {
+		({ remote, main: first } = seedRemote(dir));
+		clones = 0;
+		const clone = join(dir, "clone.git");
+		plane = {
+			...plane,
+			clone: () => {
+				clones += 1;
+				return ControlClone.open(clone, remote);
+			},
+			publisher: {
+				async push(target, commit, branch) {
+					await target.run(["push", "--quiet", target.remote, `${commit}:refs/heads/${branch}`]);
+				},
+				pullRequest: unused,
+			},
+		};
+	}
+	/** Records a docs task on the repository, from main's first commit. */
+	function repoTask(id: string, minutes = 10): void {
+		const budget = { money_usd: 2, tokens: 2_000_000 };
+		record("task.recorded", id, { repo: REPO, kind: "docs", base: first, model: "some-model", budget, deadline_minutes: minutes, acceptance: ["it is done"], instructions: "Do it.\n" }, "lane-0002", "@approver");
+	}
+	/** A clone of the remote, on the task's branch if it was pushed, else on main's first commit. */
+	function checkout(id: string): string {
+		const work = mkdtempSync(join(dir, "work-"));
+		sh(dir, ["clone", "--quiet", remote, work]);
+		const pushed = sh(remote, ["branch", "--list", `sf/${id}`]) !== "";
+		sh(work, ["checkout", "--quiet", "-B", "task", pushed ? `origin/sf/${id}` : first]);
+		return work;
+	}
+	/** Writes `files` in `work`, commits them, and pushes the commit to `branch`; returns it. */
+	function commitAndPush(work: string, files: Readonly<Record<string, string>>, branch: string): string {
+		for (const [path, content] of Object.entries(files)) {
+			mkdirSync(dirname(join(work, path)), { recursive: true });
+			writeFileSync(join(work, path), content);
+		}
+		sh(work, ["add", "--all"]);
+		sh(work, ["commit", "--quiet", "-m", "a change"]);
+		sh(work, ["push", "--quiet", "origin", `HEAD:refs/heads/${branch}`]);
+		return sh(work, ["rev-parse", "HEAD"]);
+	}
+	/** Moves main on the remote, as another task's merged pull request would. */
+	function moveMain(files: Readonly<Record<string, string>>): string {
+		const work = mkdtempSync(join(dir, "main-"));
+		sh(dir, ["clone", "--quiet", remote, work]);
+		return commitAndPush(work, files, "main");
+	}
+	/**
+	 * A doer that commits `files` on the task's branch, pushes them and submits them to the
+	 * task's pull request. Its head's gates pass, or, with `pending`, GitHub reports none of
+	 * its check runs yet.
+	 */
+	const pushing =
+		(files: Readonly<Record<string, string>>, pending = false) =>
+		async (spec: TaskSpec): Promise<void> => {
+			const head = commitAndPush(checkout(spec.taskId), files, `sf/${spec.taskId}`);
+			if (!pending) passingChecks(head);
+			record("change.submitted", spec.taskId, { branch: `sf/${spec.taskId}`, commit: head, pull_request: prOf(spec.taskId) }, spec.laneId);
+		};
+	/** A conflict session's doer: merges main into the branch, resolves the conflict with `files`, and submits to the same pull request. */
+	const resolving =
+		(files: Readonly<Record<string, string>>) =>
+		async (spec: TaskSpec): Promise<void> => {
+			const work = checkout(spec.taskId);
+			// It conflicts: the merge stops for the resolution.
+			const identity = { GIT_AUTHOR_NAME: "Someone", GIT_AUTHOR_EMAIL: "someone@example.com", GIT_COMMITTER_NAME: "Someone", GIT_COMMITTER_EMAIL: "someone@example.com" };
+			const merge = Bun.spawnSync(["git", "-C", work, "merge", "--quiet", "origin/main"], { env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", ...identity }, stdout: "ignore", stderr: "ignore" });
+			if (merge.exitCode !== 1) throw new Error(`the merge didn't stop for a conflict: exit ${merge.exitCode}`);
+			const head = commitAndPush(work, files, `sf/${spec.taskId}`);
+			passingChecks(head);
+			record("change.submitted", spec.taskId, { branch: `sf/${spec.taskId}`, commit: head, pull_request: prOf(spec.taskId) }, spec.laneId);
+		};
+	/**
+	 * Passes over the queue until `done` holds. Catch-ups run real git in subprocesses, and
+	 * the gate waits poll on real timers, so the wait is real time: a fake clock would stop them.
+	 */
+	async function eventually(o: Orchestrator, done: () => boolean): Promise<void> {
+		for (let tries = 0; tries < 2000 && !done(); tries += 1) {
+			o.pass();
+			await Bun.sleep(5);
+		}
+		if (!done()) throw new Error("the orchestrator never got there");
+	}
+	/** Passes over the queue for 200 milliseconds of real time, which a catch-up on this small repository needs, for what mustn't happen to have its chance. */
+	async function passes(o: Orchestrator): Promise<void> {
+		for (let tries = 0; tries < 40; tries += 1) {
+			o.pass();
+			await Bun.sleep(5);
+		}
+	}
+	/** Runs a task until it is done: `agent` submits, its gates pass, and its first verifier passes it. Returns the head verified. */
+	async function finish(o: Orchestrator, id: string, agent: Agent): Promise<string> {
+		agents.set(id, agent);
+		agents.set(`${id}--v1`, judging(["met"], "passed", "PASS"));
+		await eventually(o, () => stateOf(id) === "done");
+		return headOf(id);
+	}
+
+	test("a task branch behind main is caught up with no session running; a clean catch-up of a verified head keeps the task done once its ci gates pass again, along a chain of catch-ups", async () => {
+		withRepository();
+		repoTask("t-behind");
+		const o = orchestrator();
+		const head = await finish(o, "t-behind", pushing({ "docs/behind.md": "The task's page.\n" }));
+		const theirs = moveMain({ "docs/other.md": "Another task's page.\n" });
+		await o.watch();
+		await eventually(o, () => ofTask("t-behind", "change.synced").length === 1);
+		const merge = headOf("t-behind");
+		expect(ofTask("t-behind", "change.synced")).toEqual([{ branch: "sf/t-behind", commit: merge, main: theirs, head }]);
+		// The control plane's merge of main into the verified head, with no session: only the work session and its verifier ever launched.
+		expect(sh(remote, ["rev-list", "--parents", "-n", "1", merge]).split(" ")).toEqual([merge, head, theirs]);
+		expect(launches.map(spec => spec.taskId)).toEqual(["t-behind", "t-behind--v1"]);
+		// The merge awaits its gates; once they pass on it, the task is done again, on the first verdict.
+		expect(stateOf("t-behind")).toBe("submitted");
+		passingChecks(merge);
+		await eventually(o, () => stateOf("t-behind") === "done");
+		expect(ofTask("t-behind", "gate.result").filter(result => result.head === merge).map(result => [result.gate, result.result])).toEqual([
+			["secret-scan", "passed"],
+			["checks", "passed"],
+		]);
+		expect(ofTask("t-behind", "task.verified")).toEqual([
+			{ head, verification: 1 },
+			{ head: merge, verification: 1 },
+		]);
+		// main moves again: the catch-up of the merge carries the verdict on.
+		const again = moveMain({ "docs/third.md": "A third page.\n" });
+		await o.watch();
+		await eventually(o, () => ofTask("t-behind", "change.synced").length === 2);
+		const second = headOf("t-behind");
+		expect(ofTask("t-behind", "change.synced")[1]).toEqual({ branch: "sf/t-behind", commit: second, main: again, head: merge });
+		passingChecks(second);
+		await eventually(o, () => ofTask("t-behind", "task.verified").length === 3);
+		expect(ofTask("t-behind", "task.verified")[2]).toEqual({ head: second, verification: 1 });
+		expect(stateOf("t-behind")).toBe("done");
+		expect(verifications()).toHaveLength(1);
+		expect(launches.map(spec => spec.taskId)).toEqual(["t-behind", "t-behind--v1"]);
+	}, GIT_TIMEOUT_MS);
+
+	test("a catch-up waits while the task is gating or verifying, and runs after the verdict", async () => {
+		withRepository();
+		repoTask("t-wait");
+		agents.set("t-wait", pushing({ "docs/wait.md": "The task's page.\n" }, true));
+		const verdict = Promise.withResolvers<void>();
+		agents.set("t-wait--v1", async spec => {
+			await verdict.promise;
+			await judging(["met"], "passed", "LATE")(spec);
+		});
+		const o = orchestrator();
+		// Its gates are read, and none has concluded yet.
+		await eventually(o, () => checkReads.length > 0);
+		const head = headOf("t-wait");
+		expect(stateOf("t-wait")).toBe("submitted");
+		moveMain({ "docs/other.md": "Another task's page.\n" });
+		await o.watch();
+		await passes(o);
+		expect([ofTask("t-wait", "change.synced"), headOf("t-wait")]).toEqual([[], head]);
+		// One has concluded: the task is gating, and the catch-up still waits.
+		checks.set(head, [checkRun("secret-scan", "success"), checkRun("checks", null, 2)]);
+		await eventually(o, () => stateOf("t-wait") === "gating");
+		await passes(o);
+		expect([ofTask("t-wait", "change.synced"), headOf("t-wait")]).toEqual([[], head]);
+		// A restarted orchestrator finds the task gating, before it reads its gates again: the catch-up waits there too.
+		o.interrupt();
+		await settle();
+		const restarted = orchestrator();
+		await restarted.watch();
+		await passes(restarted);
+		expect([ofTask("t-wait", "change.synced"), headOf("t-wait")]).toEqual([[], head]);
+		// Its gates pass: the verifier starts on the same head, and the catch-up still waits.
+		passingChecks(head);
+		await eventually(restarted, () => sessions.has("t-wait--v1"));
+		await restarted.watch();
+		await passes(restarted);
+		expect(stateOf("t-wait")).toBe("verifying");
+		expect([ofTask("t-wait", "change.synced"), headOf("t-wait")]).toEqual([[], head]);
+		verdict.resolve();
+		await eventually(restarted, () => ofTask("t-wait", "change.synced").length === 1);
+		const seq = (type: string): number => [...log.readTask("t-wait")].find(event => event.type === type)?.seq ?? 0;
+		expect(seq("verification.verdict")).toBeLessThan(seq("task.verified"));
+		expect(seq("task.verified")).toBeLessThan(seq("change.synced"));
+		expect(ofTask("t-wait", "change.synced")[0]?.head).toBe(head);
+		passingChecks(headOf("t-wait"));
+		await eventually(restarted, () => stateOf("t-wait") === "done");
+	}, GIT_TIMEOUT_MS);
+
+	test("a catch-up waits while a verification its lane can't fund is held", async () => {
+		withRepository();
+		repoTask("t-held");
+		agents.set("t-held", pushing({ "docs/held.md": "The task's page.\n" }));
+		const o = orchestrator({ lanes: lanes({ "lane-0002": { budget: { nanoUsd: 4 * NANO, tokens: LARGE.tokens } } }) });
+		await eventually(o, () => ofTask("t-held", "task.held").length === 1);
+		expect(state("t-held")).toEqual({ state: "held", code: "lane_budget" });
+		const head = headOf("t-held");
+		moveMain({ "docs/other.md": "Another task's page.\n" });
+		await o.watch();
+		await passes(o);
+		expect([ofTask("t-held", "change.synced"), headOf("t-held")]).toEqual([[], head]);
+	}, GIT_TIMEOUT_MS);
+
+	test("a catch-up that failed is tried again once a minute has passed", async () => {
+		withRepository();
+		repoTask("t-retry");
+		// The remote refuses the catch-up's first push.
+		let refused = 0;
+		const { push } = plane.publisher;
+		plane = {
+			...plane,
+			publisher: {
+				...plane.publisher,
+				async push(target, commit, branch) {
+					if (refused === 0) {
+						refused += 1;
+						throw new Error("the remote refused the push");
+					}
+					await push(target, commit, branch);
+				},
+			},
+		};
+		const o = orchestrator();
+		const head = await finish(o, "t-retry", pushing({ "docs/retry.md": "The task's page.\n" }));
+		moveMain({ "docs/other.md": "Another task's page.\n" });
+		await o.watch();
+		await eventually(o, () => refused === 1);
+		await passes(o);
+		expect([ofTask("t-retry", "change.synced"), headOf("t-retry")]).toEqual([[], head]);
+		clock = new Date(clock.getTime() + 61_000);
+		await eventually(o, () => ofTask("t-retry", "change.synced").length === 1);
+		expect(ofTask("t-retry", "change.synced")[0]?.head).toBe(head);
+	}, GIT_TIMEOUT_MS);
+
+	test("a conflict session whose submission still lacks main is caught up through the running session, and its task gets another conflict session", async () => {
+		withRepository();
+		repoTask("t-again");
+		const o = orchestrator();
+		await finish(o, "t-again", pushing({ "docs/again.md": "The task's line.\n" }));
+		const theirs = moveMain({ "docs/again.md": "Main's line.\n" });
+		// The conflict session submits a change that doesn't merge main, and keeps running.
+		const stays = Promise.withResolvers<void>();
+		agents.set("t-again", async spec => {
+			await pushing({ "docs/again.md": "The task's line, again.\n" })(spec);
+			await stays.promise;
+		});
+		await o.watch();
+		await eventually(o, () => ofTask("t-again", "change.conflicted").length === 2);
+		const second = headOf("t-again");
+		expect(sessionCatchUps).toEqual(["t-again"]);
+		expect(ofTask("t-again", "change.conflicted")[1]).toEqual({ branch: "sf/t-again", head: second, main: theirs, reason: "conflict" });
+		expect(stateOf("t-again")).toBe("working");
+		// It ends, submitted: its task gets another conflict session, and isn't closed.
+		agents.set("t-again", "hang");
+		stays.resolve();
+		await eventually(o, () => doerSessions("t-again").length === 3);
+		expect(doerSessions("t-again").map(session => session.purpose)).toEqual(["work", "conflict", "conflict"]);
+		expect(ofTask("t-again", "task.session_ended").map(payload => payload.reason)).toEqual(["submitted", "submitted"]);
+		expect(ofTask("t-again", "task.closed")).toEqual([]);
+	}, GIT_TIMEOUT_MS);
+
+	test("tries no catch-up while a halt covers the task, and catches it up once the halt is lifted", async () => {
+		withRepository();
+		repoTask("t-halted");
+		const o = orchestrator();
+		const head = await finish(o, "t-halted", pushing({ "docs/halted.md": "The task's page.\n" }));
+		record("halt.raised", undefined, { scope: "lane:lane-0002", reason: "test" }, undefined, "@approver");
+		moveMain({ "docs/other.md": "Another task's page.\n" });
+		await o.watch();
+		const opened = clones;
+		await passes(o);
+		// Not even started: a catch-up with no session would open the clone.
+		expect([clones, ofTask("t-halted", "change.synced"), headOf("t-halted")]).toEqual([opened, [], head]);
+		record("halt.lifted", undefined, { scope: "lane:lane-0002" }, undefined, "@approver");
+		await eventually(o, () => ofTask("t-halted", "change.synced").length === 1);
+	}, GIT_TIMEOUT_MS);
+
+	test("a catch-up waits while the task's session is being launched, then goes through it", async () => {
+		withRepository();
+		repoTask("t-launch");
+		const gate = Promise.withResolvers<void>();
+		let held = false;
+		const o = orchestrator({
+			launch: async spec => {
+				// The conflict session's launch takes a while.
+				if (spec.purpose === "conflict") {
+					held = true;
+					await gate.promise;
+				}
+				launches.push(spec);
+				const session = fake(spec);
+				sessions.set(spec.taskId, session);
+				return session;
+			},
+		});
+		const head = await finish(o, "t-launch", pushing({ "docs/launch.md": "The task's line.\n" }));
+		agents.set("t-launch", "hang");
+		moveMain({ "docs/launch.md": "Main's line.\n" });
+		await o.watch();
+		await eventually(o, () => held);
+		// main moves again while the launch is under way.
+		const again = moveMain({ "docs/other.md": "Another task's page.\n" });
+		await o.watch();
+		await passes(o);
+		expect([ofTask("t-launch", "change.conflicted").length, ofTask("t-launch", "change.synced"), sessionCatchUps]).toEqual([1, [], []]);
+		// Launched: the catch-up goes through the session, and finds the head conflicted with the new main.
+		gate.resolve();
+		await eventually(o, () => ofTask("t-launch", "change.conflicted").length === 2);
+		expect(sessionCatchUps).toEqual(["t-launch"]);
+		expect(ofTask("t-launch", "change.conflicted")[1]).toEqual({ branch: "sf/t-launch", head, main: again, reason: "conflict" });
+	}, GIT_TIMEOUT_MS);
+
+	test("a conflicted branch gets a conflict session, from the branch head, which merges main and submits to the same pull request; the agent's resolution needs a new verdict", async () => {
+		withRepository();
+		repoTask("t-c");
+		const o = orchestrator();
+		const head = await finish(o, "t-c", pushing({ "docs/shared.md": "The task's line.\n" }));
+		const theirs = moveMain({ "docs/shared.md": "Main's line.\n" });
+		agents.set("t-c", resolving({ "docs/shared.md": "The task's line, after main's.\n" }));
+		agents.set("t-c--v2", judging(["met"], "passed", "RESOLVED"));
+		await o.watch();
+		await eventually(o, () => doerSessions("t-c").length === 2);
+		expect(ofTask("t-c", "change.conflicted")).toEqual([{ branch: "sf/t-c", head, main: theirs, reason: "conflict" }]);
+		expect(ofTask("t-c", "change.synced")).toEqual([]);
+		// A new session of the same task, which the launcher fills from the branch's head, with main at refs/sf/main.
+		expect(doerSessions("t-c")[1]).toEqual({ role: "doer", session: 2, purpose: "conflict", minutes: 10 });
+		expect(launches.filter(spec => spec.taskId === "t-c").map(spec => [spec.purpose, spec.base])).toEqual([
+			["work", first],
+			["conflict", first],
+		]);
+		await eventually(o, () => ofTask("t-c", "task.verified").length === 2);
+		const note = sessions.get("t-c")?.prompts[0] ?? "";
+		expect(note).toContain("This is session 2 of the task, a conflict session. The task's branch conflicts with main.");
+		expect(note).toContain(`main has moved to ${theirs}, and the control plane couldn't bring this task's branch, at ${head}, up to date with it: merging main into it conflicts.`);
+		expect(note).toContain("Call update_from_main");
+		expect(note).toContain("call submit_work");
+		// Its merge contains main, and went to the same branch and pull request.
+		const resolved = headOf("t-c");
+		expect(() => sh(remote, ["merge-base", "--is-ancestor", theirs, resolved])).not.toThrow();
+		expect(ofTask("t-c", "change.submitted").map(payload => [payload.branch, payload.pull_request])).toEqual([
+			["sf/t-c", prOf("t-c")],
+			["sf/t-c", prOf("t-c")],
+		]);
+		// The agent's resolution was gated and verified again: a verdict doesn't carry to an agent's commit.
+		expect(verifications().map(spec => [spec.taskId, spec.verifier?.head])).toEqual([
+			["t-c--v1", head],
+			["t-c--v2", resolved],
+		]);
+		expect(ofTask("t-c", "task.verified")).toEqual([
+			{ head, verification: 1 },
+			{ head: resolved, verification: 2 },
+		]);
+		expect(stateOf("t-c")).toBe("done");
+	}, GIT_TIMEOUT_MS);
+
+	test("a conflicted branch with no minutes or budget left closes instead; a not-done task's pull request gets the closing comment, stays open, and is no longer caught up", async () => {
+		withRepository();
+		repoTask("t-late");
+		const o = orchestrator();
+		// Its first session uses all ten of its minutes.
+		const late = await finish(o, "t-late", async spec => {
+			await pushing({ "docs/late.md": "The task's line.\n" })(spec);
+			clock = new Date(clock.getTime() + 10 * 60_000);
+		});
+		repoTask("t-broke");
+		const broke = await finish(o, "t-broke", pushing({ "docs/broke.md": "The task's line.\n" }));
+		// Its budget is spent.
+		record("model.reserved", "t-broke", { reservation: "r-broke", reserved_nano_usd: 2 * NANO, reserved_tokens: 1 });
+		// A task still open, whose branch main's moves don't conflict with.
+		repoTask("t-open");
+		await finish(o, "t-open", pushing({ "docs/open.md": "The task's line.\n" }));
+		moveMain({ "docs/late.md": "Main's line.\n", "docs/broke.md": "Main's line.\n" });
+		await o.watch();
+		await eventually(o, () => stateOf("t-late") === "closed" && stateOf("t-broke") === "closed");
+		// The open task is caught up cleanly, and done again once its gates pass on the merge.
+		await eventually(o, () => ofTask("t-open", "change.synced").length === 1);
+		passingChecks(headOf("t-open"));
+		await eventually(o, () => stateOf("t-open") === "done");
+		expect(ofTask("t-late", "change.conflicted")).toHaveLength(1);
+		expect(ofTask("t-late", "task.closed")).toEqual([{ outcome: "not_done", reason: "deadline", pull_request: prOf("t-late") }]);
+		expect(ofTask("t-broke", "task.closed")).toEqual([{ outcome: "not_done", reason: "budget", pull_request: prOf("t-broke") }]);
+		// No conflict session started.
+		expect([doerSessions("t-late").length, doerSessions("t-broke").length]).toEqual([1, 1]);
+		// Each pull request gets the closing comment, once.
+		await eventually(o, () => ofTask("t-late", "change.commented").length === 1 && ofTask("t-broke", "change.commented").length === 1);
+		for (const [id, reason] of [
+			["t-late", "deadline"],
+			["t-broke", "budget"],
+		] as const) {
+			const closing = comments.filter(comment => comment.pullRequest === prOf(id) && comment.body === closingComment(id, reason));
+			expect(closing).toHaveLength(1);
+			expect(ofTask(id, "change.commented")).toEqual([{ pull_request: prOf(id), comment: closing[0]?.url ?? "", comment_id: closing[0]?.id ?? 0 }]);
+		}
+		expect(closingComment("t-late", "deadline")).toContain("This pull request stays open");
+		// Nothing closes the pull requests, whose state is still read; main moves on cleanly, and the open task's branch is caught up, but neither of theirs.
+		moveMain({ "docs/fourth.md": "A fourth page.\n" });
+		await o.watch();
+		await eventually(o, () => ofTask("t-open", "change.synced").length === 2);
+		await o.watch();
+		await passes(o);
+		expect([headOf("t-late"), headOf("t-broke")]).toEqual([late, broke]);
+		for (const id of ["t-late", "t-broke"]) {
+			expect(ofTask(id, "change.synced")).toEqual([]);
+			expect(ofTask(id, "change.conflicted")).toHaveLength(1);
+			expect(ofTask(id, "change.closed")).toEqual([]);
+			expect(ofTask(id, "change.commented")).toHaveLength(1);
+			expect(stateReads.filter(read => read === prOf(id)).length).toBeGreaterThanOrEqual(2);
+		}
+	}, GIT_TIMEOUT_MS);
+
+	test("a merged or closed pull request is recorded, and catch-ups stop", async () => {
+		withRepository();
+		const o = orchestrator();
+		repoTask("t-merged");
+		const merged = await finish(o, "t-merged", pushing({ "docs/merged.md": "Merged.\n" }));
+		repoTask("t-closed");
+		const closed = await finish(o, "t-closed", pushing({ "docs/closed.md": "Closed.\n" }));
+		// A task closed not done, whose pull request an approver merges anyway.
+		repoTask("t-gave-up");
+		agents.set("t-gave-up", pushing({ "docs/gave-up.md": "Gave up.\n" }));
+		agents.set("t-gave-up--v1", judging(["not_checkable"], "passed", "NC"));
+		await eventually(o, () => stateOf("t-gave-up") === "closed" && ofTask("t-gave-up", "change.commented").length === 1);
+		const squash = "f".repeat(40);
+		pullStates.set(prOf("t-merged"), { state: "merged", mergeCommit: squash });
+		pullStates.set(prOf("t-closed"), { state: "closed" });
+		pullStates.set(prOf("t-gave-up"), { state: "merged", mergeCommit: squash });
+		await o.watch();
+		expect(ofTask("t-merged", "change.merged")).toEqual([{ pull_request: prOf("t-merged"), merge_commit: squash }]);
+		expect(ofTask("t-merged", "task.closed")).toEqual([{ outcome: "merged" }]);
+		expect(state("t-merged")).toEqual({ state: "closed", outcome: "merged" });
+		expect(ofTask("t-closed", "change.closed")).toEqual([{ pull_request: prOf("t-closed") }]);
+		expect(ofTask("t-closed", "task.closed")).toEqual([{ outcome: "not_done", reason: "closed", pull_request: prOf("t-closed") }]);
+		expect(state("t-closed")).toEqual({ state: "closed", outcome: "not_done", reason: "closed" });
+		// A closed pull request gets no closing comment.
+		expect(ofTask("t-closed", "change.commented")).toEqual([]);
+		// The merge of a task already closed is recorded; the task stays closed as it was.
+		expect(ofTask("t-gave-up", "change.merged")).toEqual([{ pull_request: prOf("t-gave-up"), merge_commit: squash }]);
+		expect(ofTask("t-gave-up", "task.closed")).toEqual([{ outcome: "not_done", reason: "criteria", pull_request: prOf("t-gave-up") }]);
+		expect(state("t-gave-up")).toEqual({ state: "closed", outcome: "not_done", reason: "criteria" });
+		// Catch-ups stop, and so do the reads.
+		const reads = stateReads.length;
+		moveMain({ "docs/other.md": "Another task's page.\n" });
+		await o.watch();
+		await passes(o);
+		expect([headOf("t-merged"), headOf("t-closed")]).toEqual([merged, closed]);
+		for (const id of ["t-merged", "t-closed", "t-gave-up"]) expect(ofTask(id, "change.synced")).toEqual([]);
+		expect(stateReads).toHaveLength(reads);
+	}, GIT_TIMEOUT_MS);
+
+	test("reads no pull request's state while its task's session runs, and reads it once the session has ended", async () => {
+		withRepository();
+		repoTask("t-busy");
+		const o = orchestrator();
+		await finish(o, "t-busy", pushing({ "docs/busy.md": "Busy.\n" }));
+		// A conflict session runs, and hangs.
+		agents.set("t-busy", "hang");
+		moveMain({ "docs/busy.md": "Main's line.\n" });
+		await o.watch();
+		await eventually(o, () => sessions.get("t-busy")?.spec.purpose === "conflict");
+		pullStates.set(prOf("t-busy"), { state: "merged", mergeCommit: null });
+		const reads = stateReads.length;
+		await o.watch();
+		expect(stateReads).toHaveLength(reads);
+		expect(ofTask("t-busy", "change.merged")).toEqual([]);
+		// Once it has ended, the merge is read and recorded.
+		await end("t-busy");
+		await o.watch();
+		expect(ofTask("t-busy", "change.merged")).toEqual([{ pull_request: prOf("t-busy"), merge_commit: null }]);
+		expect(state("t-busy")).toEqual({ state: "closed", outcome: "merged" });
+	}, GIT_TIMEOUT_MS);
+
+	test("posts a closing comment GitHub refused at the next watch, once", async () => {
+		withRepository();
+		repoTask("t-refused");
+		agents.set("t-refused", pushing({ "docs/refused.md": "Refused.\n" }));
+		agents.set("t-refused--v1", judging(["not_checkable"], "passed", "NC"));
+		// The verdict's comment is posted; the closing comment is refused once.
+		refusedClosings = 1;
+		const o = orchestrator();
+		await eventually(o, () => stateOf("t-refused") === "closed" && refusedClosings === 0);
+		await settle();
+		expect(ofTask("t-refused", "change.commented")).toEqual([]);
+		await o.watch();
+		await o.watch();
+		const closing = comments.filter(comment => comment.body === closingComment("t-refused", "criteria"));
+		expect(closing.map(comment => comment.pullRequest)).toEqual([prOf("t-refused")]);
+		expect(ofTask("t-refused", "change.commented")).toEqual([{ pull_request: prOf("t-refused"), comment: closing[0]?.url ?? "", comment_id: closing[0]?.id ?? 0 }]);
+	}, GIT_TIMEOUT_MS);
 });

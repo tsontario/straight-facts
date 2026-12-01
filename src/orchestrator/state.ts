@@ -8,14 +8,14 @@ import { isRecord } from "../util/guards";
  *
  * | State     | Entered by |
  * |-----------|------------|
- * | queued    | `task.recorded` by an approver on the roster; and `task.session_ended` with no submission in that session, until the orchestrator starts the next session or records `task.closed` |
+ * | queued    | `task.recorded` by an approver on the roster; `task.session_ended` with no submission in that session, until the orchestrator starts the next session or records `task.closed`; and `change.conflicted` for the branch's current head, which queues a `conflict` session (§5): at once while submitted or done, and at the session's end if a session runs |
  * | held      | `task.held`, with its `code` |
  * | working   | `task.session_started` with `role: "doer"`, or, for an older hand run, which recorded no session, the task's `sandbox.started` while it is queued |
  * | submitted | `change.submitted` by the control plane, then `task.session_ended`; and, once done, a control-plane push that moves the branch's head (`change.pushed`, `change.submitted`, `change.synced`), whose new head awaits its gates |
  * | gating    | a `gate.result` while submitted, or while held: a gate wait a halt held is read again once the halt is lifted (§6), and nothing records the lift |
  * | verifying | `verification.started` |
- * | done      | `task.verified` whose `head` is the branch's current head: the newest commit of the task's control-plane `change.pushed`, `change.submitted` or `change.synced` |
- * | closed    | `task.closed`, with `outcome` `merged`, or `not_done` and a `reason` |
+ * | done      | `task.verified` whose `head` is the branch's current head: the newest commit of the task's control-plane `change.pushed`, `change.submitted` or `change.synced`. A clean catch-up of a done head moves the head, so the task awaits its gates again; the orchestrator records `task.verified` for the new head once they pass (§5) |
+ * | closed    | `task.closed`, with `outcome` `merged`, or `not_done` and a `reason`; and `change.merged` or `change.closed`, the pull request's merge or close, which the orchestrator follows with `task.closed`, `merged`, or `not_done` with reason `closed` (§5) |
  *
  * The hand-run command, `src/launcher/run.ts` until the orchestrator replaced it, recorded
  * no session events: it recorded `task.run_ended` when its one session ended, and nothing
@@ -57,6 +57,8 @@ export function taskState(log: EventSource, approvers: ReadonlySet<string>, task
 	let submittedInSession = false;
 	/** The branch's head, as the control plane last pushed it. */
 	let head: string | undefined;
+	/** Whether a catch-up found that head conflicted with `main`, since it was pushed and since the latest doer session started. */
+	let conflicted = false;
 	for (const event of log.read()) {
 		if (event.task !== task) continue;
 		if (state === undefined) {
@@ -67,6 +69,7 @@ export function taskState(log: EventSource, approvers: ReadonlySet<string>, task
 		const payload = isRecord(event.payload) ? event.payload : {};
 		if (HEAD_MOVES.includes(event.type) && typeof payload.commit === "string") {
 			head = payload.commit;
+			conflicted = false;
 			// Done holds for the head verified: a new head awaits its gates again.
 			if (state.state === "done") state = { state: "submitted" };
 		}
@@ -78,6 +81,7 @@ export function taskState(log: EventSource, approvers: ReadonlySet<string>, task
 				if (payload.role === "doer") {
 					state = { state: "working" };
 					submittedInSession = false;
+					conflicted = false;
 				}
 				break;
 			case "sandbox.started":
@@ -88,7 +92,8 @@ export function taskState(log: EventSource, approvers: ReadonlySet<string>, task
 				submittedInSession = true;
 				break;
 			case "task.session_ended":
-				if (state.state === "working") state = submittedInSession ? { state: "submitted" } : { state: "queued" };
+				// A session's submission that a catch-up found conflicted while it ran queues a `conflict` session.
+				if (state.state === "working") state = submittedInSession && !conflicted ? { state: "submitted" } : { state: "queued" };
 				break;
 			case "task.run_ended":
 				if (state.state === "working" || state.state === "queued") {
@@ -103,6 +108,18 @@ export function taskState(log: EventSource, approvers: ReadonlySet<string>, task
 				break;
 			case "task.verified":
 				if (head !== undefined && payload.head === head) state = { state: "done" };
+				break;
+			case "change.conflicted":
+				// A conflict on the head is an agent's to resolve: a `conflict` session is queued (§5).
+				if (head === undefined || payload.head !== head) break;
+				conflicted = true;
+				if (state.state === "submitted" || state.state === "done") state = { state: "queued" };
+				break;
+			case "change.merged":
+				state = { state: "closed", outcome: "merged" };
+				break;
+			case "change.closed":
+				state = { state: "closed", outcome: "not_done", reason: "closed" };
 				break;
 			case "task.closed":
 				state =
