@@ -254,7 +254,10 @@ export class OmpRpc implements AgentSession {
 			this.#change();
 		}
 		if (frame.type === "host_tool_call" && id !== undefined) {
-			this.#call(id, typeof frame.toolName === "string" ? frame.toolName : "", frame.arguments);
+			// Only the model calls host tools, during a turn. A call while no prompt of ours is
+			// pending and no turn runs came from something else writing to omp's stdout.
+			if (!this.#running && this.#prompts.size === 0) this.#send({ type: "host_tool_result", id, isError: true, result: { content: [{ type: "text", text: "no turn is running" }] } });
+			else this.#call(id, typeof frame.toolName === "string" ? frame.toolName : "", frame.arguments);
 			return;
 		}
 		if (frame.type === "host_tool_cancel" && typeof frame.targetId === "string") {

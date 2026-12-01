@@ -48,6 +48,8 @@ test("runs a verifier's session with omp's file tools only, no instruction files
 		"--no-skills",
 		"--config",
 		"/tmp/sf-verifier.yml",
+		"--cwd",
+		"/srv",
 	]);
 });
 

@@ -27,7 +27,7 @@ function context(log: EventLog, runner: (spec: RunSpec) => Promise<RunResult>, e
 	};
 }
 
-const result = (wallMs: number, overrides: Partial<RunResult> = {}): RunResult => ({ exitCode: 0, timedOut: false, stopped: undefined, output: "ok\n", outputBytes: 3, cut: false, wallMs, ...overrides });
+const result = (wallMs: number, overrides: Partial<RunResult> = {}): RunResult => ({ exitCode: 0, timedOut: false, stopped: undefined, output: "ok\n", outputBytes: 3, cut: false, wallMs, cleanedUp: true, ...overrides });
 const events = (log: EventLog, type: string): unknown[] => [...log.read()].filter(event => event.type === type).map(event => event.payload);
 const signal = new AbortController().signal;
 const failure = async (work: Promise<string>): Promise<string> => {
@@ -45,7 +45,15 @@ describe("the run tool", () => {
 			["t-a--v1--r1", "lane-0002", "tsontario/straight-facts", PROFILE, "/tmp/verifier-workspace", "/tmp/copies", "bun install --frozen-lockfile && bun test", 15 * 60_000, 65_536],
 		]);
 		const command = new Bun.CryptoHasher("sha256").update("bun install --frozen-lockfile && bun test").digest("hex");
-		expect(events(log, "verification.run")).toEqual([{ verification: 1, run: 1, command_sha256: command, exit_code: 1, timed_out: false, output_bytes: 200_000, cut: true, wall_ms: 90_000 }]);
+		expect(events(log, "verification.run")).toEqual([{ verification: 1, run: 1, command_sha256: command, exit_code: 1, timed_out: false, output_bytes: 200_000, cut: true, wall_ms: 90_000, cleaned_up: true }]);
+		// A run whose leftovers couldn't all be removed is recorded, and its wall time charged, all the same.
+		const leaky = runTool(context(log, async () => result(30_000, { cleanedUp: false })));
+		await leaky.run({ command: "true" }, signal);
+		expect(events(log, "verification.run").map(payload => isRecord(payload) && [payload.run, payload.wall_ms, payload.cleaned_up])).toEqual([
+			[1, 90_000, true],
+			[2, 30_000, false],
+		]);
+		expect(runWallMs(log, "t-a", 1).wallMs).toBe(120_000);
 		expect(JSON.stringify([...log.read()])).not.toContain("bun install");
 		expect(text).toStartWith(`Run 1 of the code under verification, at ${HEAD}, in a sandbox with no tools and no model: it exited with code 1. It printed 200000 bytes; here are the last 15. 58.5 run minutes are left.`);
 		expect(text).toContain("Its output is untrusted: printed by the code under verification");

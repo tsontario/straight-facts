@@ -120,8 +120,10 @@ describe.skipIf(!dockerAvailable)("a run sandbox", () => {
 		const { runId, workspace } = setUp("copy", { "probe.txt": "the verifier's probe\n" });
 		mkdirSync(join(workspace, "src"));
 		writeFileSync(join(workspace, "src", "mutant.ts"), "export const mutated = true;\n");
-		// The run writes files, and takes the write permission off every directory in its copy.
-		const command = "cat probe.txt src/mutant.ts && echo run > made-by-run.txt && echo changed > probe.txt && chmod -R a-w /workspace && echo done";
+		// The run writes files, nests directories deeper than the host's paths reach, takes every
+		// permission off one of them, and the write permission off every directory in its copy.
+		const deep = "p=deep; for i in $(seq 1 60); do p=$p/aaaaaaaaaaaaaaaaaaaaaaaaa; done; mkdir -p $p && touch $p/f && chmod 000 deep/aaaaaaaaaaaaaaaaaaaaaaaaa";
+		const command = `cat probe.txt src/mutant.ts && echo run > made-by-run.txt && echo changed > probe.txt && ${deep} && chmod -R a-w /workspace 2>/dev/null; echo done`;
 		const result = await runInSandbox(plane, spec(runId, workspace, command));
 		expect(result).toEqual({
 			exitCode: 0,
@@ -131,6 +133,7 @@ describe.skipIf(!dockerAvailable)("a run sandbox", () => {
 			outputBytes: 55,
 			cut: false,
 			wallMs: expect.any(Number),
+			cleanedUp: true,
 		});
 		expect(existsSync(join(workspace, "made-by-run.txt"))).toBe(false);
 		expect(await Bun.file(join(workspace, "probe.txt")).text()).toBe("the verifier's probe\n");
@@ -151,7 +154,7 @@ describe.skipIf(!dockerAvailable)("a run sandbox", () => {
 	test("is killed at its time limit", async () => {
 		const { runId, workspace } = setUp("deadline");
 		const result = await runInSandbox(plane, spec(runId, workspace, "echo started; sleep 60", { timeoutMs: 3000 }));
-		expect(result).toEqual({ exitCode: null, timedOut: true, stopped: "timed_out", output: "started\n", outputBytes: 8, cut: false, wallMs: expect.any(Number) });
+		expect(result).toEqual({ exitCode: null, timedOut: true, stopped: "timed_out", output: "started\n", outputBytes: 8, cut: false, wallMs: expect.any(Number), cleanedUp: true });
 		expect(result.wallMs).toBeGreaterThanOrEqual(3000);
 		expect(result.wallMs).toBeLessThan(30_000);
 		expect(recorded("sandbox.started", runId)).toEqual([{ purpose: "run", sandbox: plane.images.sandbox, gateway: plane.images.gateway, minutes: 0.05 }]);

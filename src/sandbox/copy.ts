@@ -96,6 +96,37 @@ export async function copyWorkspace(image: string, spec: CopySpec, maxBytes: num
 }
 
 /**
+ * Empties a copy the host can't remove: a run can take the write permission off its
+ * directories, or nest them deeper than the host's paths reach. A container with no
+ * network, in the `copy-to` role, as the copy's owner, gives every directory back its write
+ * permission and deletes everything in it, following no link (`find -delete` works down
+ * the tree a directory at a time, however deep). The host then removes the empty directory.
+ * Throws `SandboxError` if it fails; the container is gone either way.
+ */
+export async function emptyWorkspace(image: string, spec: { readonly taskId: string; readonly laneId: string; readonly repo: string; readonly dir: string }): Promise<void> {
+	const name = containerName(spec.taskId, "copy-to");
+	const args = sandboxRunArgs(image, {
+		taskId: spec.taskId,
+		laneId: spec.laneId,
+		repo: spec.repo,
+		network: "none",
+		readOnly: [],
+		role: "copy-to",
+		workspace: spec.dir,
+		command: ["sh", "-c", "chmod -R u+rwx /workspace && find /workspace -mindepth 1 -delete"],
+	});
+	try {
+		const proc = Bun.spawn(["docker", ...args], { stdin: "ignore", stdout: "ignore", stderr: "pipe", env: dockerClientEnv() });
+		const timer = setTimeout(() => void killUntilExited(name, proc.exited), DEFAULT_TIMEOUT_MS);
+		const [stderr, code] = await Promise.all([tail(proc.stderr), proc.exited]);
+		clearTimeout(timer);
+		if (code !== 0) throw new SandboxError(`could not empty the copy (exit ${code}): ${stderr.trim()}`);
+	} finally {
+		await removeContainer(name);
+	}
+}
+
+/**
  * Kills a container, which was started with --rm, so Docker then removes it. Kills it
  * again every few seconds until its docker client has exited.
  */

@@ -230,6 +230,8 @@ export class Orchestrator {
 		const lostChecks = lostVerifications(log, approvers);
 		const now = this.#now();
 		const remove = this.#options.removeContainers ?? removeTaskContainers;
+		// Run copies a crashed orchestrator left behind: no run is under way yet.
+		await rm(join(this.#options.workspaces, "runs"), { recursive: true, force: true }).catch((error: unknown) => this.#options.say?.(`orchestrator: couldn't remove old run copies: ${error instanceof Error ? error.message : String(error)}`));
 		for (const { task, session, unstopped, minutes } of lost) {
 			await remove(task.id);
 			if (unstopped !== undefined) this.#record(task, "sandbox.stopped", { reason: "lost", exit_code: null, wall_ms: Math.max(0, now.getTime() - unstopped) });

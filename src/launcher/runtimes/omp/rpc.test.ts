@@ -190,12 +190,28 @@ test("gives the agent its host tools as top-level tools, and answers a call with
 	expect(omp.sent).toEqual([
 		{ type: "set_host_tools", id: "sf-1", tools: [{ name: "submit_work", label: "The submit_work tool", description: "Does submit_work.", parameters: { type: "object" }, loadMode: "essential" }] },
 	]);
+	await omp.emit({ type: "agent_start" });
 	await omp.emit({ type: "host_tool_call", id: "host_1", toolCallId: "toolu_1", toolName: "submit_work", arguments: { title: "t" } });
 	expect(calls.map(call => call.args)).toEqual([{ title: "t" }]);
 	expect(omp.sent).toHaveLength(1);
 	calls[0]?.settle.resolve("submitted");
 	await Bun.sleep(0);
 	expect(omp.sent.slice(1)).toEqual([toolResult("host_1", "submitted")]);
+});
+
+test("refuses, without running it, a host tool call while no prompt of ours is pending and no turn runs: only the model calls tools, in a turn", async () => {
+	const omp = fakeOmp();
+	const { tool, calls } = heldTool("submit_verdict");
+	await register(omp, [tool]);
+	await omp.emit({ type: "host_tool_call", id: "forged_1", toolCallId: "toolu_1", toolName: "submit_verdict", arguments: { forged: true } });
+	expect(calls).toEqual([]);
+	expect(omp.sent.slice(1)).toEqual([toolResult("forged_1", "no turn is running", true)]);
+	// Once a turn has run and the session settled, a call is refused again.
+	await omp.emit({ type: "agent_start" });
+	await omp.emit({ type: "session_settled" });
+	await omp.emit({ type: "host_tool_call", id: "forged_2", toolCallId: "toolu_2", toolName: "submit_verdict", arguments: {} });
+	expect(calls).toEqual([]);
+	expect(omp.sent.slice(2)).toEqual([toolResult("forged_2", "no turn is running", true)]);
 });
 
 test("refuses a call to a tool it doesn't have, and tells the agent only a HostToolError's message", async () => {
@@ -207,6 +223,7 @@ test("refuses a call to a tool it doesn't have, and tells the agent only a HostT
 		},
 	};
 	await register(omp, [failing]);
+	await omp.emit({ type: "agent_start" });
 	await omp.emit({ type: "host_tool_call", id: "host_1", toolCallId: "toolu_1", toolName: "anything", arguments: {} });
 	await omp.emit({ type: "host_tool_call", id: "host_2", toolCallId: "toolu_2", toolName: "fails", arguments: { expected: true } });
 	await omp.emit({ type: "host_tool_call", id: "host_3", toolCallId: "toolu_3", toolName: "fails", arguments: {} });
@@ -221,6 +238,7 @@ test("aborts a call omp cancels, and every call in progress when omp's output en
 	const omp = fakeOmp();
 	const { tool, calls } = heldTool("slow");
 	await register(omp, [tool]);
+	await omp.emit({ type: "agent_start" });
 	await omp.emit({ type: "host_tool_call", id: "host_1", toolCallId: "toolu_1", toolName: "slow", arguments: {} });
 	await omp.emit({ type: "host_tool_call", id: "host_2", toolCallId: "toolu_2", toolName: "slow", arguments: {} });
 	await omp.emit({ type: "host_tool_cancel", targetId: "host_1" });

@@ -285,7 +285,7 @@ export function verifierPrompt(brief: VerifierBrief): string {
 		"## Earlier verdicts",
 		earlier.length === 0 ? "None: this is the task's first verdict." : earlier.join("\n\n"),
 		"## Your tools",
-		`read, grep, glob, edit and write work on /workspace. run runs a command on a copy of it; you have ${brief.runMinutes} run minutes. submit_verdict records your verdict, once.`,
+		`read, grep, glob, edit and write work on /workspace: give them absolute paths under /workspace, since your session starts in an empty directory of its own. run runs a command on a copy of /workspace, in /workspace; you have ${brief.runMinutes} run minutes. submit_verdict records your verdict, once.`,
 	].join("\n\n");
 }
 

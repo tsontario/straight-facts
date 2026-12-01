@@ -137,6 +137,8 @@ export function runTool(context: RunContext): HostTool {
 				output_bytes: result.outputBytes,
 				cut: result.cut,
 				wall_ms: result.wallMs,
+				// A run that left something behind is still charged; the leftovers are the operator's to see.
+				cleaned_up: result.cleanedUp,
 			});
 			const left = Math.max(0, leftMs - result.wallMs) / 60_000;
 			const ending =

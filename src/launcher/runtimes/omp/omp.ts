@@ -3,6 +3,13 @@ import { OmpRpc } from "./rpc";
 
 /** Where a verifier's session writes its omp config: on the sandbox's /tmp tmpfs, since its root is read-only. */
 const VERIFIER_CONFIG = "/tmp/sf-verifier.yml";
+/**
+ * A verifier's omp project directory: the sandbox image's own `/srv`, empty and, on the
+ * sandbox's read-only root, unwritable. omp reads its project's settings, prompts, rules,
+ * skills, tools, plugins and extensions from the directory it starts in, so the verifier's
+ * starts where the doer's work is not; its file tools reach `/workspace` by absolute path.
+ */
+export const VERIFIER_CWD = "/srv";
 
 /**
  * Writes the verifier's omp config, then starts the session script with the arguments that
@@ -23,9 +30,14 @@ const VERIFIER_SCRIPT = `printf 'goal:\\n  enabled: false\\n' > ${VERIFIER_CONFI
  * - `--no-context-files`: no `AGENTS.md` or `CLAUDE.md` from the workspace;
  * - `--no-rules` and `--no-skills`: no omp rule or skill from the workspace;
  * - `--config`, a file written on the sandbox's tmpfs that turns off omp's `goal` tool,
- *   which `--tools` leaves in place.
+ *   which `--tools` leaves in place;
+ * - `--cwd /srv` (`VERIFIER_CWD`), after the session script's `--cwd /workspace`, which it
+ *   overrides: omp 19.2.1 reads `.omp/SYSTEM.md` and `.omp/APPEND_SYSTEM.md` from its
+ *   project directory into the system prompt whatever the flags above say, and discovers
+ *   its project's tools and plugins there. None of the doer's files is in `/srv`.
  *
- * A doer could plant any of those files for the verifier to read as instructions.
+ * A doer could plant any of those files for the verifier to read as instructions, or as
+ * code that runs in omp's process, beside the host tools.
  */
 export const omp: AgentRuntime<OmpRpc> = {
 	name: "omp",
@@ -33,7 +45,7 @@ export const omp: AgentRuntime<OmpRpc> = {
 	command: (model, role) => {
 		const session = ["--model", `anthropic/${model}`];
 		if (role === "doer") return ["sf-session", ...session];
-		return ["sh", "-c", VERIFIER_SCRIPT, "sf-session", ...session, "--tools", "read,grep,glob,edit,write", "--no-context-files", "--no-rules", "--no-skills", "--config", VERIFIER_CONFIG];
+		return ["sh", "-c", VERIFIER_SCRIPT, "sf-session", ...session, "--tools", "read,grep,glob,edit,write", "--no-context-files", "--no-rules", "--no-skills", "--config", VERIFIER_CONFIG, "--cwd", VERIFIER_CWD];
 	},
 	start: sandbox => new OmpRpc(sandbox.stdin, sandbox.stdout),
 };

@@ -1,9 +1,9 @@
-import { chmod, lstat, mkdtemp, readdir, rm } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import type { JsonValue } from "../event-log/canonical-json";
 import { scopeCovers } from "../gateway/halt";
 import { HaltState, writeHaltFile } from "../halt/halt";
-import { copyWorkspace, killUntilExited, removeContainer } from "../sandbox/copy";
+import { copyWorkspace, emptyWorkspace, killUntilExited, removeContainer } from "../sandbox/copy";
 import { startTaskNetwork, type TaskNetwork } from "../sandbox/network";
 import { containerName, startSandbox, validateTask } from "../sandbox/sandbox";
 import type { NetworkProfile } from "../tasks/taxonomy";
@@ -71,6 +71,8 @@ export interface RunResult {
 	readonly cut: boolean;
 	/** The run sandbox's wall time, start to exit. */
 	readonly wallMs: number;
+	/** Whether the run sandbox, its gateway and networks, and the copy were all removed afterwards. */
+	readonly cleanedUp: boolean;
 }
 
 /** A timer can't wait longer than this (about 24.8 days). */
@@ -120,7 +122,7 @@ export async function runInSandbox(plane: Pick<ControlPlane, "log" | "approvers"
 			readOnly: spec.profile.readOnly,
 		});
 	} catch (error) {
-		await cleanUp(network, copy);
+		await cleanUp(plane.images.sandbox, spec, network, copy).catch(() => {});
 		// A halt raised meanwhile kills the copying containers or the gateway itself, which fails the step it stopped.
 		if (!(error instanceof LaunchRefused) && covered()) throw refuse();
 		throw error;
@@ -144,6 +146,7 @@ export async function runInSandbox(plane: Pick<ControlPlane, "log" | "approvers"
 	spec.signal?.addEventListener("abort", abort, { once: true });
 	const output = new OutputTail(spec.outputBytes);
 	const reading = Promise.all([output.drain(sandbox.stdout), output.drain(sandbox.stderr)]);
+	let result: RunResult;
 	try {
 		record("sandbox.started", { purpose: "run", sandbox: plane.images.sandbox, gateway: plane.images.gateway, minutes: spec.timeoutMs / 60_000 });
 		if (spec.signal?.aborted) abort();
@@ -156,7 +159,7 @@ export async function runInSandbox(plane: Pick<ControlPlane, "log" | "approvers"
 		// Killed by a halt, which kills every container in its scope itself.
 		const why: StopReason = reason === "exited" && covered() ? "halted" : reason;
 		record("sandbox.stopped", { reason: why, exit_code: code, wall_ms: wallMs });
-		return {
+		result = {
 			exitCode: why === "exited" ? code : null,
 			timedOut: why === "deadline",
 			stopped: STOPPED[why],
@@ -164,25 +167,33 @@ export async function runInSandbox(plane: Pick<ControlPlane, "log" | "approvers"
 			outputBytes: output.total,
 			cut: output.cut,
 			wallMs,
+			cleanedUp: true,
 		};
-	} finally {
+	} catch (error) {
 		clearTimeout(timer);
 		spec.signal?.removeEventListener("abort", abort);
-		// The sandbox ran with --rm, and its docker client has exited, so Docker has removed it
-		// unless the client failed; the network can't be removed while it is attached.
-		await cleanUp(taskNetwork, copy, containerName(spec.runId));
+		await cleanUp(plane.images.sandbox, spec, taskNetwork, copy, containerName(spec.runId)).catch(() => {});
+		throw error;
 	}
+	// The sandbox ran with --rm, and its docker client has exited, so Docker has removed it
+	// unless the client failed; the network can't be removed while it is attached. A run that
+	// ran is a run that ran, its wall time to be charged, even if what it left can't be removed.
+	const cleanedUp = await cleanUp(plane.images.sandbox, spec, taskNetwork, copy, containerName(spec.runId)).then(
+		() => true,
+		() => false,
+	);
+	return cleanedUp ? result : { ...result, cleanedUp };
 }
 
 /**
  * Removes the run's sandbox, if it is named, then its gateway and networks, then the copy.
  * Each step is tried whatever the others did; the first failure is thrown after all of them.
  */
-async function cleanUp(network: TaskNetwork | undefined, copy: string, sandbox?: string): Promise<void> {
+async function cleanUp(image: string, spec: RunSpec, network: TaskNetwork | undefined, copy: string, sandbox?: string): Promise<void> {
 	const failures: unknown[] = [];
 	if (sandbox !== undefined) await removeContainer(sandbox).catch((error: unknown) => failures.push(error));
 	await network?.stop().catch((error: unknown) => failures.push(error));
-	await removeCopy(copy).catch((error: unknown) => failures.push(error));
+	await removeCopy(image, spec, copy).catch((error: unknown) => failures.push(error));
 	if (failures.length > 0) throw failures[0];
 }
 
@@ -239,23 +250,17 @@ class OutputTail {
 }
 
 /**
- * Removes a run's copy. A run can take the write permission off its directories, so if the
- * first attempt fails, every directory in it, found with lstat so no link is followed, is
- * made writable again and the removal tried once more. The run's sandbox is gone by then.
+ * Removes a run's copy. A run can take the write permission off its directories, or nest
+ * them deeper than the host's paths reach, so if the host can't remove it, a sandbox with
+ * no network empties it, as the copy's owner, following no link, and the host removes the
+ * empty directory.
  */
-async function removeCopy(copy: string): Promise<void> {
+async function removeCopy(image: string, spec: RunSpec, copy: string): Promise<void> {
 	try {
 		await rm(copy, { recursive: true, force: true });
 		return;
 	} catch {
-		await makeDirectoriesWritable(copy);
+		await emptyWorkspace(image, { taskId: spec.runId, laneId: spec.laneId, repo: spec.repo, dir: copy });
 	}
 	await rm(copy, { recursive: true, force: true });
-}
-
-async function makeDirectoriesWritable(dir: string): Promise<void> {
-	const stat = await lstat(dir).catch(() => undefined);
-	if (!stat?.isDirectory()) return;
-	await chmod(dir, 0o700);
-	for (const name of await readdir(dir)) await makeDirectoriesWritable(join(dir, name));
 }
