@@ -201,9 +201,14 @@ function refuseTask(log: EventLog, task: TaskFile, code: TaskRefusalCode, messag
 	return new TaskRefused(code, message);
 }
 
-/** Whether a task id was used: any event of the task's but a refusal (L-0019 §4). */
+/**
+ * Whether a task id was used: any event of the task's but a refusal (L-0019 §4). Reads
+ * only the task's events, through the log's index, and stops at the first that counts:
+ * `recordTask` runs it holding the log's write lock.
+ */
 function used(log: EventLog, taskId: string): boolean {
-	return [...log.read()].some(event => event.task === taskId && event.type !== "task.refused");
+	for (const event of log.readTask(taskId)) if (event.type !== "task.refused") return true;
+	return false;
 }
 
 /** Records the refusal of a task whose id was used before, and returns it to throw (L-0019 §4). */

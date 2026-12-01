@@ -213,6 +213,19 @@ describe("recording a task", () => {
 		]);
 	});
 
+	test("checks the id, holding the log's write lock, from the task's own events, not by reading the whole log", async () => {
+		const checked = await checkTask(plane, parseTaskFile(taskToml()), options);
+		for (let n = 0; n < 50; n += 1) log.append({ type: "model.call", actor: "control-plane", task: `t-other-${n}`, lane: "lane-0002", payload: {} });
+		log.append({ type: "task.refused", actor: "control-plane", task: "t-docs-0001", lane: "lane-0002", payload: { code: "no_lane" } });
+		log.read = () => {
+			throw new Error("read the whole log");
+		};
+		recordTask(log, checked);
+		expect([...log.readTask("t-docs-0001")].map(event => event.type)).toEqual(["task.refused", "task.recorded"]);
+		// Now used: refused, still without reading the whole log.
+		expect(() => recordTask(log, checked)).toThrow(TaskRefused);
+	});
+
 	test("records nothing for an operator who is not on the roster", async () => {
 		for (const by of ["@someone-else", "control-plane"]) {
 			const error = await record(plane, parseTaskFile(taskToml()), { ...options, by }).catch((caught: unknown) => caught);

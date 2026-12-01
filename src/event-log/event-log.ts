@@ -71,6 +71,7 @@ CREATE TABLE IF NOT EXISTS events (
 	prev_hash TEXT    NOT NULL,
 	hash      TEXT    NOT NULL UNIQUE
 ) STRICT;
+CREATE INDEX IF NOT EXISTS events_task ON events (task, seq);
 CREATE TRIGGER IF NOT EXISTS events_append_only BEFORE INSERT ON events
 WHEN NEW.seq IS NOT (SELECT coalesce(max(seq), 0) + 1 FROM events)
 	OR NEW.prev_hash IS NOT coalesce((SELECT hash FROM events WHERE seq = NEW.seq - 1), '${GENESIS_HASH}')
@@ -159,6 +160,19 @@ export class EventLog {
 	/** Yields events in order, starting at `fromSeq`. */
 	*read(fromSeq = 1): Generator<LoggedEvent> {
 		for (const row of this.#rows(fromSeq)) {
+			yield { ...fromRow(row), payload: JSON.parse(row.payload) as JsonValue };
+		}
+	}
+
+	/**
+	 * Yields the events of one task, in order, through the index on `task`: it reads only
+	 * that task's rows, however long the log is.
+	 */
+	*readTask(task: string): Generator<LoggedEvent> {
+		const rows = this.#db
+			.query<EventRow, [string]>("SELECT seq, id, ts, type, actor, lane, task, payload, prev_hash, hash FROM events WHERE task = ? ORDER BY seq")
+			.iterate(task);
+		for (const row of rows) {
 			yield { ...fromRow(row), payload: JSON.parse(row.payload) as JsonValue };
 		}
 	}

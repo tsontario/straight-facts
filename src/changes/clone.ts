@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
 import { git, gitOk, GitError } from "./git";
 
@@ -10,8 +10,9 @@ import { git, gitOk, GitError } from "./git";
  * Fetches into a clone are serialized, across processes, by the lock file
  * `sf-fetch.lock` in it: `record` and a session's `submit_work` or catch-up can fetch into
  * the same clone at once. The lock holds the process id of its holder; a lock whose holder
- * no longer runs is removed. A fetch waits for the lock for at most `lockWaitMs`, two
- * minutes by default, then fails, naming the lock file.
+ * no longer runs is removed, and so is one left without a process id for 5 seconds, whose
+ * holder stopped between making it and writing it. A fetch waits for the lock for at most
+ * `lockWaitMs`, two minutes by default, then fails, naming the lock file.
  * - Limit: two waiters that find the same dead holder at once can both remove the lock;
  *   the second can then remove the first's new one, and their fetches overlap, as every
  *   fetch could before the lock.
@@ -21,6 +22,8 @@ const SHA = /^[0-9a-f]{40}$/;
 const FETCH_LOCK = "sf-fetch.lock";
 const LOCK_WAIT_MS = 120_000;
 const LOCK_POLL_MS = 25;
+/** How long a lock file without a process id counts as held: its holder writes the id as it makes the file. */
+const UNWRITTEN_LOCK_MS = 5_000;
 
 export interface CloneOptions {
 	/** How long a fetch waits for another's lock; two minutes by default. */
@@ -133,17 +136,21 @@ export class ControlClone {
 
 /**
  * Whether the process a lock file names still runs. A file without a process id is taken
- * as held: its holder may be writing it.
+ * as held while it is younger than `UNWRITTEN_LOCK_MS`, since its holder may be about to
+ * write it; an older one was left by a holder that stopped between making it and writing it.
  */
 function holderRuns(path: string): boolean {
-	let pid: number;
+	let text: string;
+	let age: number;
 	try {
-		pid = Number.parseInt(readFileSync(path, "utf8"), 10);
+		text = readFileSync(path, "utf8");
+		age = Date.now() - statSync(path).mtimeMs;
 	} catch {
 		// Released meanwhile: not held.
 		return false;
 	}
-	if (!Number.isInteger(pid) || pid <= 0) return true;
+	const pid = Number.parseInt(text, 10);
+	if (!Number.isInteger(pid) || pid <= 0) return age < UNWRITTEN_LOCK_MS;
 	try {
 		process.kill(pid, 0);
 		return true;

@@ -298,6 +298,36 @@ log.close();
 		other.close();
 		log.close();
 	});
+
+	test("reads one task's events, in order, through the index on task", () => {
+		const log = EventLog.open(path);
+		for (const input of sample) log.append(input);
+		log.append({ type: "task.ended", actor: "agent-2", lane: "lane-0001", task: "task-2", payload: {} });
+		log.append({ type: "task.ended", actor: "agent-1", lane: "lane-0001", task: "task-1", payload: { ok: true } });
+		expect([...log.readTask("task-1")].map(event => [event.seq, event.type, event.payload])).toEqual([
+			[2, "task.started", { kind: "feature" }],
+			[3, "memory.write", { text: "ok", tags: ["a", "b"] }],
+			[5, "task.ended", { ok: true }],
+		]);
+		expect([...log.readTask("task-9")]).toEqual([]);
+		log.close();
+		const db = new Database(path);
+		const plan = db
+			.query<{ detail: string }, [string]>("EXPLAIN QUERY PLAN SELECT seq, id, ts, type, actor, lane, task, payload, prev_hash, hash FROM events WHERE task = ? ORDER BY seq")
+			.all("task-1")
+			.map(row => row.detail);
+		db.close();
+		expect(plan).toEqual(["SEARCH events USING INDEX events_task (task=?)"]);
+	});
+
+	test("adds the index on task to a log made before it existed", () => {
+		raw("CREATE TABLE events (seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, ts TEXT NOT NULL, type TEXT NOT NULL, actor TEXT NOT NULL, lane TEXT, task TEXT, payload TEXT NOT NULL, prev_hash TEXT NOT NULL, hash TEXT NOT NULL UNIQUE) STRICT");
+		EventLog.open(path).close();
+		const db = new Database(path);
+		const indexes = db.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'events' AND sql IS NOT NULL").all();
+		db.close();
+		expect(indexes.map(index => index.name)).toEqual(["events_task"]);
+	});
 });
 
 describe("canonicalJson", () => {

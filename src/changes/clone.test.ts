@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { seedRemote, sh, type Seeded } from "../orchestrator/test-support";
@@ -62,15 +62,32 @@ describe("fetching into a control clone", () => {
 		expect(existsSync(lock)).toBe(false);
 	});
 
+	/** Writes the lock file, last modified `ageMs` ago. */
+	const lockAged = (holder: string, ageMs: number): void => {
+		writeFileSync(lock, holder);
+		const then = new Date(Date.now() - ageMs);
+		utimesSync(lock, then, then);
+	};
+
 	test("gives up after its wait, naming the lock, and leaves another's lock in place", async () => {
 		const clone = await ControlClone.open(join(dir, "clone.git"), seeded.remote, { lockWaitMs: 200 });
-		for (const holder of [`${process.pid}\n`, ""]) {
-			// A lock without a process id may be one its holder is still writing: held.
-			writeFileSync(lock, holder);
+		// A running holder's lock; and locks without a process id, made under 5 seconds ago,
+		// whose holders may be about to write it: all held.
+		for (const [holder, ageMs] of [[`${process.pid}\n`, 60_000], ["", 0], ["", 4_000], ["not a pid\n", 4_000]] as const) {
+			lockAged(holder, ageMs);
 			const error = await clone.fetchBranch("main", "refs/sf/remote-main/t-1").catch((caught: unknown) => caught);
 			expect(error).toBeInstanceOf(GitError);
 			expect((error as GitError).message).toBe(`another fetch into ${join(dir, "clone.git")} has held ${lock} for 0.2s; if no fetch is going, remove that file`);
 			expect(readFileSync(lock, "utf8")).toBe(holder);
+		}
+	});
+
+	test("takes over a lock left without a process id for 5 seconds, whose holder stopped before writing it", async () => {
+		const clone = await ControlClone.open(join(dir, "clone.git"), seeded.remote, { lockWaitMs: 200 });
+		for (const holder of ["", "not a pid\n", "0\n"]) {
+			lockAged(holder, 6_000);
+			expect(await clone.fetchBranch("main", "refs/sf/remote-main/t-1")).toBe(seeded.main);
+			expect(existsSync(lock)).toBe(false);
 		}
 	});
 
