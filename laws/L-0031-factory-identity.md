@@ -20,7 +20,7 @@ Humans trust work differently depending on who produced it, and they are entitle
 
 - **In force:** none fully, so the law stays advisory.
   - The factory's GitHub identity exists as the GitHub App `straight-facts-factory`. `scripts/as-factory.sh` runs commands under it with a short-lived token.
-- **Built, not yet in force at runtime:** every sandbox commits as the factory bot, and `submit_work` (`src/changes/`) refuses a submission if any commit it adds to `main` and the task's branch, merges included, is authored or committed by anyone else, before the factory App pushes it (clauses 1 and 2). Commits already on `main` or the task's branch aren't its own, and aren't judged (decision 0003 §2). The control plane's own commits on a task's branch, a lockfile rewrite or a clean catch-up's merge of `main` (decision 0003 §4), are authored and committed as the factory bot too. No orchestrator starts sessions through the launcher yet.
+- **Built, not yet in force at runtime:** every sandbox commits as the factory bot, and `submit_work` (`src/changes/`) refuses a submission if any commit it adds to `main` and the task's branch, merges included, is authored or committed by anyone else, before the factory App pushes it (clauses 1 and 2). Commits already on `main` or the task's branch aren't its own, and aren't judged (decision 0003 §2). The control plane's own commits on a task's branch, a lockfile rewrite or a clean catch-up's merge of `main` (decision 0003 §4), are authored and committed as the factory bot too.
 - **Planned:**
   - Sandboxes receive only factory credentials ([L-0024](L-0024-sandbox-and-privilege.md)).
   - A CI check rejects factory-produced commits whose author is a human.

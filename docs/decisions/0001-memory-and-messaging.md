@@ -44,7 +44,7 @@ The control plane embeds [`@oh-my-pi/pi-mnemopi`](https://github.com/can1357/oh-
 
 ### Messaging: a brokered bus on the event log
 
-- **Tools.** The control plane registers host tools in every agent session (omp RPC `set_host_tools`): `memory_recall`, `memory_read`, `memory_retain`, `message_send`, and `inbox_read`.
+- **Tools.** The control plane registers host tools in every agent session (omp RPC `set_host_tools`): `memory_recall`, `memory_read`, `memory_retain`, `message_send`, and `inbox_read`. Verifier sessions are the exception: [decision 0007](0007-orchestrator.md) §4 gives them none of these, so the doer's context can't reach a verifier through memory or messages.
 - **Addressing.** A message can go to an agent in the same lane, to the lane channel, or to the factory channel. The factory channel is the only route between lanes.
 - **Delivery.** Messages wait in the recipient's inbox and arrive through `inbox_read`, labeled with sender, lane, and trust. When the recipient reaches a turn boundary, the control plane may send a nudge (for example, "3 unread") that contains no message content.
 - **Schema.** The factory's own minimal schema, modeled on A2A's Message and Part: `id`, `from`, `to`, `lane`, an optional `contextId`, `parts` (text, data, or file reference), `trust`, and `createdAt`.

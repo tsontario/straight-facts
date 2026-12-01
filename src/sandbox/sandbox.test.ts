@@ -7,7 +7,7 @@ import { EventLog } from "../event-log/event-log";
 import { writeHaltFile } from "../halt/halt";
 import { loadImages, testImage } from "../images/images";
 import { startTaskNetwork, type TaskNetwork } from "./network";
-import { DEFAULT_LIMITS, SandboxError, sandboxRunArgs, startSandbox, type SandboxSpec } from "./sandbox";
+import { DEFAULT_LIMITS, SandboxError, sandboxRunArgs, startSandbox, type SandboxRole, type SandboxSpec } from "./sandbox";
 
 /**
  * These tests run real containers. In CI they are required (decision 0002,
@@ -90,6 +90,48 @@ describe("sandboxRunArgs", () => {
 		expect(registryEnv(["github.com", "registry.npmjs.org"])).toEqual([`BUN_CONFIG_REGISTRY=${registry}`, `NPM_CONFIG_REGISTRY=${registry}`, `npm_config_registry=${registry}`]);
 		// Named with no value, each is unset in the container, even if the image sets it.
 		for (const readOnly of [[], ["github.com"]]) expect(registryEnv(readOnly)).toEqual(["BUN_CONFIG_REGISTRY", "NPM_CONFIG_REGISTRY", "npm_config_registry"]);
+	});
+
+	test("names a session's sandbox sf-sandbox-<task> on its task network, with a writable workspace and the gateway's proxy", () => {
+		const good: SandboxSpec = { taskId: "t-1", laneId: "lane-0001", repo: "a/b", network: "sf-task-t-1", workspace: "/tmp/w", command: ["true"], readOnly: [] };
+		for (const spec of [good, { ...good, role: "sandbox" as const }]) {
+			const args = sandboxRunArgs("img", spec);
+			expect(args[args.indexOf("--name") + 1]).toBe("sf-sandbox-t-1");
+			expect(args[args.indexOf("--network") + 1]).toBe("sf-task-t-1");
+			expect(args[args.indexOf("--mount") + 1]).toBe("type=bind,source=/tmp/w,target=/workspace");
+			expect(args).toContain("HTTPS_PROXY=http://gateway:3128");
+		}
+		expect(() => sandboxRunArgs("img", { ...good, network: "none" })).toThrow(SandboxError);
+	});
+
+	test("starts the copying containers with no network, under their own names, the copy's source mounted read-only, with the same hardening and labels", () => {
+		const session: SandboxSpec = { taskId: "t-1--v1--r2", laneId: "lane-0001", repo: "a/b", network: "sf-task-t-1--v1--r2", workspace: "/tmp/w", command: ["true"], readOnly: [] };
+		const sessionArgs = sandboxRunArgs("img", session);
+		const valuesOf = (args: string[], flag: string): string[] => args.flatMap((arg, index) => (arg === flag ? [args[index + 1] ?? ""] : []));
+		for (const role of ["copy-from", "copy-to"] as const) {
+			const args = sandboxRunArgs("img", { ...session, role, network: "none", readOnly: ["registry.npmjs.org"] });
+			expect(valuesOf(args, "--name")).toEqual([`sf-${role}-t-1--v1--r2`]);
+			expect(valuesOf(args, "--network")).toEqual(["none"]);
+			expect(valuesOf(args, "--mount")).toEqual([`type=bind,source=/tmp/w,target=/workspace${role === "copy-from" ? ",readonly" : ""}`]);
+			// The halt finds them by the task's labels.
+			expect(valuesOf(args, "--label")).toEqual(["straight-facts.sandbox=true", "straight-facts.task=t-1--v1--r2", "straight-facts.lane=lane-0001", "straight-facts.repo=a/b"]);
+			// Every hardening flag of a session's sandbox, unchanged.
+			for (const flag of ["--read-only", "--rm", "--interactive"]) expect(args).toContain(flag);
+			for (const flag of ["--tmpfs", "--user", "--cap-drop", "--security-opt", "--pids-limit", "--memory", "--memory-swap", "--cpus", "--ipc", "--shm-size", "--log-driver", "--workdir"]) {
+				expect(valuesOf(args, flag)).toEqual(valuesOf(sessionArgs, flag));
+			}
+			// No network, so no proxy and no registry: every such variable is named bare, unset.
+			const env = valuesOf(args, "--env");
+			expect(env.filter(value => /proxy|registry/i.test(value) && value.includes("="))).toEqual([]);
+			expect(env).toEqual(expect.arrayContaining(["HTTPS_PROXY", "https_proxy", "BUN_CONFIG_REGISTRY"]));
+			// A copying container joins no task network.
+			expect(() => sandboxRunArgs("img", { ...session, role, network: "sf-task-t-1--v1--r2" })).toThrow(SandboxError);
+			expect(() => sandboxRunArgs("img", { ...session, role, network: "host" })).toThrow(SandboxError);
+		}
+		// Only the fixed roles name a container.
+		for (const role of ["gateway", "copy-from-x", "sandbox --privileged", "constructor"]) {
+			expect(() => sandboxRunArgs("img", { ...session, network: "none", role: role as SandboxRole })).toThrow(SandboxError);
+		}
 	});
 });
 

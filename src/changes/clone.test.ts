@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { seedRemote, sh, type Seeded } from "../orchestrator/test-support";
@@ -97,4 +97,43 @@ describe("fetching into a control clone", () => {
 		expect(error).toBeInstanceOf(GitError);
 		expect(existsSync(lock)).toBe(false);
 	});
+});
+
+test("is created safely by several processes opening the same new clone at once", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "sf-clone-race-"));
+	try {
+		const go = join(dir, "go");
+		const clone = join(dir, "clones", "owner", "repo.git");
+		// Each process waits for `go`, so all of them create the clone at about the same moment.
+		const script = [
+			`import { existsSync } from "node:fs";`,
+			`import { ControlClone } from ${JSON.stringify(join(import.meta.dir, "clone.ts"))};`,
+			`while (!existsSync(${JSON.stringify(go)})) await Bun.sleep(1);`,
+			`const opened = await ControlClone.open(${JSON.stringify(clone)}, ${JSON.stringify(dir)});`,
+			`console.log((await opened.run(["rev-parse", "--is-bare-repository"])).trim());`,
+		].join("\n");
+		const openers = Array.from({ length: 8 }, () => Bun.spawn(["bun", "-e", script], { stdout: "pipe", stderr: "pipe" }));
+		writeFileSync(go, "");
+		const results = await Promise.all(openers.map(async proc => [await proc.exited, (await new Response(proc.stdout).text()).trim(), (await new Response(proc.stderr).text()).trim()]));
+		expect(results).toEqual(openers.map(() => [0, "true", ""]));
+		// Nothing is left beside the clone but the clone itself.
+		expect(readdirSync(join(dir, "clones", "owner"))).toEqual(["repo.git"]);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("refuses a clone path that holds something other than a bare repository, leaving nothing of its own", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "sf-clone-stray-"));
+	try {
+		const clone = join(dir, "repo.git");
+		mkdirSync(clone);
+		writeFileSync(join(clone, "stray"), "not a repository\n");
+		const refused = await ControlClone.open(clone, dir).catch((error: unknown) => error);
+		expect(refused).toBeInstanceOf(GitError);
+		expect((refused as Error).message).toBe(`${clone} exists and is not a bare repository`);
+		expect(readdirSync(dir)).toEqual(["repo.git"]);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
 });

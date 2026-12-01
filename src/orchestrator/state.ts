@@ -10,18 +10,19 @@ import { isRecord } from "../util/guards";
  * |-----------|------------|
  * | queued    | `task.recorded` by an approver on the roster; and `task.session_ended` with no submission in that session, until the orchestrator starts the next session or records `task.closed` |
  * | held      | `task.held`, with its `code` |
- * | working   | `task.session_started` with `role: "doer"`, or, for a hand run, which records no session, the task's `sandbox.started` while it is queued |
+ * | working   | `task.session_started` with `role: "doer"`, or, for an older hand run, which recorded no session, the task's `sandbox.started` while it is queued |
  * | submitted | `change.submitted` by the control plane, then `task.session_ended`; and, once done, a control-plane push that moves the branch's head (`change.pushed`, `change.submitted`, `change.synced`), whose new head awaits its gates |
  * | gating    | a `gate.result` while submitted, or while held: a gate wait a halt held is read again once the halt is lifted (§6), and nothing records the lift |
  * | verifying | `verification.started` |
  * | done      | `task.verified` whose `head` is the branch's current head: the newest commit of the task's control-plane `change.pushed`, `change.submitted` or `change.synced` |
  * | closed    | `task.closed`, with `outcome` `merged`, or `not_done` and a `reason` |
  *
- * The hand-run command (`src/launcher/run.ts`) records no session events: it records
- * `task.run_ended` when its one session ends, and nothing runs the task again. So a
- * `task.run_ended` with reason `submitted` leaves the task submitted, its pull request
- * awaiting its gates and verification; any other reason closes it `not_done`, with that
- * reason (`no_submission`, `deadline`, `halted`, `failed` or `interrupted`).
+ * The hand-run command, `src/launcher/run.ts` until the orchestrator replaced it, recorded
+ * no session events: it recorded `task.run_ended` when its one session ended, and nothing
+ * ran the task again. The log keeps those records, so a `task.run_ended` with reason
+ * `submitted` leaves the task submitted, its pull request awaiting its gates and
+ * verification; any other reason closes it `not_done`, with that reason
+ * (`no_submission`, `deadline`, `halted`, `failed` or `interrupted`).
  *
  * Only the control plane's events count, besides the first `task.recorded` by an approver
  * on the roster (decision 0007 §2): anyone could append an event naming the task. `closed`
@@ -44,7 +45,7 @@ export type TaskState =
 
 const HOLD_CODES: readonly string[] = ["halted", "lane_budget", "factory_budget"];
 /** The control plane's events that move the task's branch; each gives its new head as `commit`. */
-const HEAD_MOVES: readonly string[] = ["change.pushed", "change.submitted", "change.synced"];
+export const HEAD_MOVES: readonly string[] = ["change.pushed", "change.submitted", "change.synced"];
 
 /**
  * The task's state, or undefined if the log has no `task.recorded` of the task's by one

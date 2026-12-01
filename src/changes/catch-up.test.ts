@@ -22,6 +22,10 @@ description = "checks"
 hosts = []
 methods = []
 read_only = []
+[network.npm]
+hosts = []
+methods = []
+read_only = ["registry.npmjs.org"]
 [[path_gates]]
 paths = ["@protected-core"]
 gates = ["checks"]
@@ -30,11 +34,13 @@ produces = "code-change"
 gates = []
 network = "none"
 writes = ["**"]
+verifier_network = "npm"
 [kinds.docs]
 produces = "document"
 gates = []
 network = "none"
 writes = ["**/*.md"]
+verifier_network = "npm"
 `);
 const BOT = { GIT_AUTHOR_NAME: FACTORY_BOT.name, GIT_AUTHOR_EMAIL: FACTORY_BOT.email, GIT_COMMITTER_NAME: FACTORY_BOT.name, GIT_COMMITTER_EMAIL: FACTORY_BOT.email };
 const PERSON = { GIT_AUTHOR_NAME: "A Person", GIT_AUTHOR_EMAIL: "person@example.com", GIT_COMMITTER_NAME: "A Person", GIT_COMMITTER_EMAIL: "person@example.com" };

@@ -1,7 +1,7 @@
 import { join } from "node:path";
 // Hosts that accept writes from anyone holding a token: never reachable over HTTPS, only
 // through the gateway's read-only endpoints (decision 0002 §2), which exist for these alone.
-import { READ_ONLY_ENDPOINT_HOSTS } from "../gateway/endpoints";
+import { NPM_ENDPOINT, READ_ONLY_ENDPOINT_HOSTS } from "../gateway/endpoints";
 
 /**
  * Loads and validates the task taxonomy (L-0009) from `tasks/taxonomy.toml`,
@@ -10,8 +10,9 @@ import { READ_ONLY_ENDPOINT_HOSTS } from "../gateway/endpoints";
  * The file is protected core; this module is how code reads it. Validation is
  * strict, so a typo cannot quietly drop a gate. It rejects duplicate keys
  * (the TOML parser does this), unknown or missing fields, unknown gates and
- * network profiles, bad values, and path patterns that are not plain
- * repository-relative globs.
+ * network profiles, bad values, path patterns that are not plain
+ * repository-relative globs, and a kind's verifier network that is anything
+ * but the kind's own profile plus the npm read-only endpoint (decision 0007 §4).
  */
 
 export type Enforcement = "ci" | "review" | "manual";
@@ -41,6 +42,11 @@ export interface TaskKind {
 	/** The kind's own gates, the gates required for all kinds first. */
 	readonly gates: readonly Gate[];
 	readonly network: NetworkProfile;
+	/**
+	 * The network the kind's verifier run sandboxes get: the kind's profile plus the npm
+	 * read-only endpoint, so a run can install dependencies (decision 0007 §4).
+	 */
+	readonly verifierNetwork: NetworkProfile;
 	/** Repository path patterns the kind may change; empty means none. */
 	readonly writes: readonly string[];
 }
@@ -209,24 +215,32 @@ export function parseTaxonomy(text: string): Taxonomy {
 		});
 	}
 
+	const profileOf = (value: unknown, where: string): NetworkProfile | undefined => {
+		const name = str(value, where, problems);
+		if (name === undefined) return undefined;
+		const profile = network.get(name);
+		if (!profile) problems.push(`${where}: unknown profile ${JSON.stringify(name)}`);
+		return profile;
+	};
+
 	const kinds = new Map<string, TaskKind>();
 	for (const [name, raw] of entries(root.kinds, "kinds", problems)) {
 		const where = `kinds.${name}`;
 		if (!ID.test(name)) problems.push(`${where}: name must match ${ID}`);
 		const kind = asRecord(raw, where, problems);
 		if (!kind) continue;
-		onlyKeys(kind, ["produces", "gates", "network", "writes"], where, problems);
+		onlyKeys(kind, ["produces", "gates", "network", "verifier_network", "writes"], where, problems);
 		const produces = oneOf(kind.produces, OUTPUTS, `${where}.produces`, problems);
 		const own = resolve(kind.gates, `${where}.gates`);
-		const networkName = str(kind.network, `${where}.network`, problems);
-		const profile = networkName === undefined ? undefined : network.get(networkName);
-		if (networkName !== undefined && !profile) {
-			problems.push(`${where}.network: unknown profile ${JSON.stringify(networkName)}`);
+		const profile = profileOf(kind.network, `${where}.network`);
+		const verifierProfile = profileOf(kind.verifier_network, `${where}.verifier_network`);
+		if (profile && verifierProfile && !isVerifierProfile(profile, verifierProfile)) {
+			problems.push(`${where}.verifier_network: must be the kind's network profile plus the npm read-only endpoint`);
 		}
 		const writes = patterns(kind.writes, `${where}.writes`, problems, true);
-		if (produces && own && requiredForAll && profile && writes) {
+		if (produces && own && requiredForAll && profile && verifierProfile && writes) {
 			const all = [...requiredForAll, ...own.filter(gate => !requiredForAll.includes(gate))];
-			kinds.set(name, { name, produces, gates: all, network: profile, writes });
+			kinds.set(name, { name, produces, gates: all, network: profile, verifierNetwork: verifierProfile, writes });
 		}
 	}
 	if (kinds.size === 0 && problems.length === 0) problems.push("kinds: at least one kind is required");
@@ -244,6 +258,19 @@ function hostProblem(host: string): string | undefined {
 	if (!labels.every(label => LABEL.test(label))) return "is not a valid domain name";
 	if (/^\d+$/.test(labels[labels.length - 1]!)) return "must be a domain name, not an IP address";
 	return undefined;
+}
+
+/** True if `verifier` has `kind`'s hosts and methods, and its read-only endpoints plus npm's, as sets. */
+function isVerifierProfile(kind: NetworkProfile, verifier: NetworkProfile): boolean {
+	const same = (a: readonly string[], b: readonly string[]): boolean => {
+		const set = new Set(a);
+		return set.size === new Set(b).size && b.every(item => set.has(item));
+	};
+	return (
+		same(verifier.hosts, kind.hosts) &&
+		same(verifier.methods, kind.methods) &&
+		same(verifier.readOnly, [...kind.readOnly, NPM_ENDPOINT.host])
+	);
 }
 
 /** Validates repository path patterns; `allowEmpty` controls whether an empty list is valid. */

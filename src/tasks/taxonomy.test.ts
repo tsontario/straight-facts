@@ -28,6 +28,11 @@ hosts = []
 methods = []
 read_only = []
 
+[network.npm]
+hosts = []
+methods = []
+read_only = ["registry.npmjs.org"]
+
 [[path_gates]]
 paths = ["@protected-core"]
 gates = ["approver-review"]
@@ -37,12 +42,14 @@ produces = "code-change"
 gates = ["checks"]
 network = "none"
 writes = ["**"]
+verifier_network = "npm"
 
 [kinds.docs]
 produces = "document"
 gates = []
 network = "none"
 writes = ["**/*.md"]
+verifier_network = "npm"
 `;
 
 function problemsOf(text: string): readonly string[] {
@@ -99,6 +106,24 @@ describe("the shipped taxonomy", () => {
 		const laws = new Set(readdirSync(LAWS_DIR).map(file => file.slice(0, 6)));
 		const missing = [...taxonomy.gates.values()].filter(gate => !laws.has(gate.law)).map(gate => `${gate.id} → ${gate.law}`);
 		expect(missing).toEqual([]);
+	});
+
+	test("gives each kind's verifier runs the kind's network plus the npm read-only endpoint", async () => {
+		const taxonomy = await loadTaxonomy(TAXONOMY_PATH);
+		const profiles = Object.fromEntries([...taxonomy.kinds.values()].map(kind => [kind.name, `${kind.network.name} → ${kind.verifierNetwork.name}`]));
+		expect(profiles).toEqual({
+			feature: "package-registries → package-registries",
+			bugfix: "package-registries → package-registries",
+			refactor: "none → package-registries",
+			tests: "none → package-registries",
+			chore: "package-registries → package-registries",
+			docs: "none → package-registries",
+			research: "web-read-only → web-read-only",
+			design: "web-read-only → web-read-only",
+			revert: "none → package-registries",
+			"memory-promotion": "none → package-registries",
+			governance: "none → package-registries",
+		});
 	});
 });
 
@@ -212,11 +237,42 @@ describe("parseTaxonomy", () => {
 		const problems = problemsOf(
 			MINIMAL.replace("hosts = []\nmethods = []\nread_only = []", 'hosts = ["registry.npmjs.org"]\nmethods = ["GET"]\nread_only = ["gitlab.com"]'),
 		);
-		expect(problems).toEqual([
+		expect(problems.filter(problem => problem.startsWith("network."))).toEqual([
 			'network.none.hosts: "registry.npmjs.org" accepts token writes; list it in read_only instead',
 			'network.none.read_only: the gateway has no read-only endpoint for "gitlab.com"',
 		]);
 		expect(problemsOf(MINIMAL.replace("read_only = []\n", ""))).toContain('network.none: missing field "read_only"');
+	});
+
+	test("requires each kind's verifier network, and refuses an unknown profile", () => {
+		expect(problemsOf(MINIMAL.replace('writes = ["**"]\nverifier_network = "npm"', 'writes = ["**"]'))).toContain('kinds.feature: missing field "verifier_network"');
+		expect(problemsOf(MINIMAL.replace('writes = ["**"]\nverifier_network = "npm"', 'writes = ["**"]\nverifier_network = "internet"'))).toEqual([
+			'kinds.feature.verifier_network: unknown profile "internet"',
+		]);
+	});
+
+	test("refuses a verifier network that is anything but the kind's network plus the npm read-only endpoint", () => {
+		const npmProfile = '[network.npm]\nhosts = []\nmethods = []\nread_only = ["registry.npmjs.org"]';
+		const refused = (profile: string): readonly string[] => problemsOf(MINIMAL.replace(npmProfile, profile));
+		const expected = [
+			"kinds.feature.verifier_network: must be the kind's network profile plus the npm read-only endpoint",
+			"kinds.docs.verifier_network: must be the kind's network profile plus the npm read-only endpoint",
+		];
+		// Adds a host the kind can't reach.
+		expect(refused('[network.npm]\nhosts = ["example.com"]\nmethods = ["GET"]\nread_only = ["registry.npmjs.org"]')).toEqual(expected);
+		// Lacks the npm endpoint: the kind's own profile.
+		expect(refused("[network.npm]\nhosts = []\nmethods = []\nread_only = []")).toEqual(expected);
+		// Adds a read-only endpoint beyond npm's.
+		expect(refused('[network.npm]\nhosts = []\nmethods = []\nread_only = ["registry.npmjs.org", "github.com"]')).toEqual(expected);
+		// Drops a read-only endpoint the kind has.
+		const kindReadsGithub = MINIMAL.replace("[network.none]\nhosts = []\nmethods = []\nread_only = []", '[network.none]\nhosts = []\nmethods = []\nread_only = ["github.com"]');
+		expect(problemsOf(kindReadsGithub)).toEqual(expected);
+		expect(() => parseTaxonomy(kindReadsGithub.replace(npmProfile, '[network.npm]\nhosts = []\nmethods = []\nread_only = ["github.com", "registry.npmjs.org"]'))).not.toThrow();
+		// Adds a host beyond the kind's, with the same methods.
+		const kindReadsExample = MINIMAL.replace("[network.none]\nhosts = []\nmethods = []\nread_only = []", '[network.none]\nhosts = ["a.example.com"]\nmethods = ["GET"]\nread_only = []');
+		const plusNpm = '[network.npm]\nhosts = ["a.example.com"]\nmethods = ["GET"]\nread_only = ["registry.npmjs.org"]';
+		expect(() => parseTaxonomy(kindReadsExample.replace(npmProfile, plusNpm))).not.toThrow();
+		expect(problemsOf(kindReadsExample.replace(npmProfile, plusNpm.replace('["a.example.com"]', '["a.example.com", "b.example.com"]')))).toEqual(expected);
 	});
 });
 

@@ -4,9 +4,8 @@ import { ID_PATTERN } from "../util/ids";
 
 /**
  * The task file (decision 0007 §2): what an approver writes to record a task, with
- * `bun src/orchestrator/cli.ts record`, or to run one by hand, with
- * `bun src/launcher/run.ts`. It is TOML; any other key is refused, and `[budget]` comes
- * last, since TOML puts every key after a table's header in that table:
+ * `bun src/orchestrator/cli.ts record`. It is TOML; any other key is refused, and
+ * `[budget]` comes last, since TOML puts every key after a table's header in that table:
  *
  *   id = "t-docs-0001"          # a task id, used once: at most 50 characters, no "--"
  *   lane = "lane-0002"           # a lane with an open charter in lanes/

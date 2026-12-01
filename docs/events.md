@@ -36,7 +36,7 @@ The types are grouped by the part of the factory that appends them:
 
 ### `task.refused`
 
-Source: [`src/orchestrator/record.ts`](../src/orchestrator/record.ts) (`refuseTask`, called by `checkTask` and `recordTask`). `checkTask` is run by `record` ([`src/orchestrator/cli.ts`](../src/orchestrator/cli.ts)) and by the hand-run command ([`src/launcher/run.ts`](../src/launcher/run.ts)).
+Source: [`src/orchestrator/record.ts`](../src/orchestrator/record.ts) (`refuseTask`, called by `checkTask` and `recordTask`). `checkTask` is run by `record` ([`src/orchestrator/cli.ts`](../src/orchestrator/cli.ts)).
 
 Appended when a task is refused before it is recorded; the refusal is thrown after the append. `checkTask` checks, in this order: no acceptance criteria, a kind not in the taxonomy, a lane with no open charter, an id already used, a model not in the price policy, a halt covering the task's lane or repository, a lane wall-clock window that has closed or that its charter doesn't give, the same of the factory's, a money or token budget that doesn't fit what remains of the lane's budget, the same of the factory's, a secret or personal data found in the task file by the scanner, and a base commit that is not on `main`. `recordTask` repeats the id check, in the same transaction as its append of `task.recorded`. Nothing else is written to the payload.
 
@@ -48,9 +48,9 @@ Actor: `control-plane`. Lane and task: both set, from the task file.
 
 ### `task.recorded`
 
-Source: [`src/orchestrator/record.ts`](../src/orchestrator/record.ts) (`recordTask`, called by `record` and by `runTask` in [`src/launcher/run.ts`](../src/launcher/run.ts)).
+Source: [`src/orchestrator/record.ts`](../src/orchestrator/record.ts) (`recordTask`, called by `record`).
 
-Appended with `EventLog.appendIf`, only if the log still holds no event of the task's id but a `task.refused`; the check and the append are one transaction, so two commands recording one id can't both record it. When the check fails, `task.refused` with `reused_id` is appended instead. `record` appends it right after `checkTask`, and exits. `runTask` appends it once it has found that the run was not aborted, before the workspace is created and before the task is launched.
+Appended with `EventLog.appendIf`, only if the log still holds no event of the task's id but a `task.refused`; the check and the append are one transaction, so two commands recording one id can't both record it. When the check fails, `task.refused` with `reused_id` is appended instead. `record` appends it right after `checkTask`, and exits, or, with `--follow`, follows the task. The orchestrator reads it from the log: it runs only tasks whose first `task.recorded` is an approver's and gives `deadline_minutes`.
 
 Actor: the operator's approver roster handle (`checked.by`). Lane and task: both set, from the task file.
 
@@ -61,33 +61,187 @@ Actor: the operator's approver roster handle (`checked.by`). Lane and task: both
 | `base` | always | The base commit, with `main` resolved to the commit it was at when the task was checked. |
 | `model` | always | The model id from the task file. |
 | `budget` | always | An object: `money_usd` (number of US dollars) and `tokens` (number), from the task file. |
-| `deadline_minutes` | in records from decision 0007's step 1 on | A whole number: the minutes the task's sessions may run (decision 0007 §2), from the task file. The hand-run command sets its one session's deadline to its launch time plus these minutes. |
-| `deadline` | only in older records, from the hand-run command before that step | ISO 8601 string: the time of the append plus the task's `deadline_minutes`. Such records have no `deadline_minutes`. |
+| `deadline_minutes` | in records from decision 0007's step 1 on | A whole number: the minutes the task's doer sessions may run, all together (decision 0007 §3), from the task file. |
+| `deadline` | only in older records, from the hand-run command before that step | ISO 8601 string: the time of the append plus the task's `deadline_minutes`. Such records have no `deadline_minutes`, and the orchestrator doesn't run them. |
 | `acceptance` | always | The task file's acceptance criteria, as an array of strings. |
 | `instructions` | always | The task file's instructions text. |
 
-### `task.run_ended`
+### `task.session_started`
 
-Source: [`src/launcher/run.ts`](../src/launcher/run.ts) (`finish`, called by `runTask`).
+Source: [`src/orchestrator/orchestrator.ts`](../src/orchestrator/orchestrator.ts) (`#start`, called by `Orchestrator.pass`).
 
-Appended once at the end of `runTask`: after a launch that threw (the task's recording is already in the log), or after the session has been stopped and its end awaited.
+Appended when the orchestrator starts a session of a queued or held task, before the launch. The task's state becomes `working`.
 
-Actor: `control-plane`. Lane and task: both set, from the task file.
+Actor: `control-plane`. Lane and task: both set, from `task.recorded`.
 
 | Field | Present | Holds |
 | --- | --- | --- |
-| `reason` | always | Why the run ended; see below. |
+| `role` | always | `doer`. |
+| `session` | always | The session's number: 1 for the task's first, then one more than the task's sessions before it. |
+| `purpose` | always | `work` for the first session; `rework` for the one session after a failing `ci` gate or verdict (decision 0007 §4), whose prompt's note says what failed; `retry` for any other later one, after a session that failed, was lost, or was refused for flagged images. |
+| `minutes` | always | The minutes the session may use: the task's `deadline_minutes` less the `minutes` of its ended sessions. The launcher kills the session this long after its launch starts. |
+
+### `task.session_ended`
+
+Source: [`src/orchestrator/orchestrator.ts`](../src/orchestrator/orchestrator.ts) (`#start`, once its session has stopped; and `Orchestrator.recover`, for a lost session).
+
+Appended once a session's sandbox has stopped, or its launch has failed; and, when the orchestrator starts, for each session the log shows started and not ended (decision 0007 §1), after its `sandbox.stopped`.
+
+Actor: `control-plane`. Lane and task: both set.
+
+| Field | Present | Holds |
+| --- | --- | --- |
+| `role` | always | `doer`. |
+| `session` | always | The session's number, as in its `task.session_started`. |
+| `reason` | always | Why it ended; see below. |
 | `pull_request` | always | The `pull_request` value of the latest `change.submitted` event for this task whose actor is `control-plane` and whose `pull_request` is a string; `null` if there is none. |
-| `follow_ups` | always | The number of follow-up prompts the run sent after a turn ended without a submission: 0 or 1. It is 0 when the launch threw. |
+| `minutes` | always | The minutes it used: from the session's first `sandbox.started` to the `sandbox.stopped` after it, from the events' `ts`; 0 if its sandbox never started. For a `lost` session with no `sandbox.stopped`, to the last of its own events after its `sandbox.started`: `model.reserved`, `model.call`, `model.refused`, `change.submitted`, `change.refused`, `change.pushed`, `change.delivered`, `approval.requested` and `approval.request_refused`, by `control-plane`; 0 with none. A number of minutes, with fractions. |
+| `follow_ups` | always | The follow-up prompts sent after a turn ended without a submission: 0 or 1. 0 for a lost session. |
 
-`reason` is one of `submitted`, `no_submission`, `deadline`, `halted`, `failed`, `interrupted`, chosen by these branches:
+`reason` is one of:
 
-- The launch threw: `interrupted` if the run's abort signal was aborted; otherwise `halted` or `deadline` if the launcher refused with that code; otherwise `failed` (any other error, including a launcher refusal coded `image_flagged`).
-- The launch succeeded:
-  - `submitted` if the agent's turn handling found a `change.submitted` event for the task by `control-plane`, whether or not the run was aborted afterwards;
-  - otherwise `interrupted` if the abort signal was aborted;
-  - otherwise `no_submission` if the agent's turn ended without a submission after one follow-up and no approval request of the task was still open (not closed, without an outcome, and not refused);
-  - otherwise, when the session ended first or the turn handling failed: `deadline` if the session stopped with reason `deadline`; `halted` if it stopped with reason `halted` or a halt in the log covers the task's lane or repository; else `failed`.
+- `submitted`: a `change.submitted` by `control-plane` was recorded for the task after the session's `task.session_started`, whatever came after it;
+- `interrupted`, `lane_window` or `factory_window`: the orchestrator stopped the session, at its second SIGINT or SIGTERM, or because the lane's or the factory's wall-clock window closed;
+- `no_submission`: the agent's turn ended without a submission after one follow-up, and no approval request of the task's was open;
+- `deadline`: the launcher refused the launch with code `deadline`, or killed the sandbox at its deadline;
+- `halted`: the launcher refused the launch with code `halted`, stopped the sandbox for a halt, or the session ended while a halt covered the task's lane or repository;
+- `budget`: the session would have ended `no_submission` or `failed`, and the task's last `model.call` or `model.refused` after the session started was a `model.refused` with code `over_budget`;
+- `image_flagged`: the launcher refused the launch because the latest rescan report doesn't clear the images. The task is queued again, with no retry spent, and the orchestrator starts no session until a report it reads later clears them;
+- `failed`: any other end: the launch failed, or the runtime exited by itself. The task is queued again and retried a minute after this end, or five minutes after its second such end;
+- `lost`: the orchestrator recorded it at its start, the session having been started by an orchestrator that crashed. The task is retried as after `failed`.
+
+### `task.held`
+
+Source: [`src/orchestrator/orchestrator.ts`](../src/orchestrator/orchestrator.ts) (`#hold`, called by `Orchestrator.pass`).
+
+Appended when the orchestrator would start a session or a verification of a task, or read its gates, but can't, at most once per task and code. A verification a halt ended is held too. The task's state becomes `held`; it starts once the hold no longer applies, and the gates are read again, or the verification started again, after a halt is lifted.
+
+Actor: `control-plane`. Lane and task: both set.
+
+| Field | Present | Holds |
+| --- | --- | --- |
+| `code` | always | `halted`: a halt covers the task's lane or repository, or the factory. `lane_budget`: what the session may spend doesn't fit what remains of its lane's budget after the lane's spend and the unspent budgets of the lane's running sessions; it is checked in money and in tokens. For a doer session that is the task's unspent budget, its recorded budget plus every `reserved.taken` budget raise less its spend; for a verification, the fixed cap of `tasks/verifier.toml`; a running verification counts its cap less its spend. `factory_budget`: the same, of the factory's budget and every running session. The halt is checked first; the budgets only when the session limits leave room. |
+
+### `task.closed`
+
+Source: [`src/orchestrator/orchestrator.ts`](../src/orchestrator/orchestrator.ts) (`#close`).
+
+Appended when the orchestrator closes a task it won't run again. The task's state becomes `closed`, for good.
+
+Actor: `control-plane`. Lane and task: both set.
+
+| Field | Present | Holds |
+| --- | --- | --- |
+| `outcome` | always | `not_done`. (`merged` is for a later step of decision 0007.) |
+| `reason` | always | For a task waiting to start: `no_lane` (its lane has no open charter), `undeclared_kind` (its kind isn't in the taxonomy), `lane_window` or `factory_window` (the window has closed), or `deadline` (its sessions used its `deadline_minutes`). After a session: its `task.session_ended` reason, unless that was `submitted`, `image_flagged`, `failed` or `lost`; and `failed`, after the task's third `failed` or `lost` session. After its gates and verification (decision 0007 §4): `criteria` (a verdict found a criterion `not_checkable`), `gates` or `verdict` (a `ci` gate or a verdict failed after the task's rework session), `verifier_no_verdict`, `verifier_deadline` or `verifier_budget` (a verification ended without a verdict: its turn ended twice without one, its minutes ran out, or its budget did), or `verifier_failed` (after the task's third verification that failed or was lost). |
+
+### `task.run_ended`
+
+No code appends it now. The hand-run command, `src/launcher/run.ts`, appended it once at the end of each run until decision 0007's step 2 replaced the command with the orchestrator, and older logs hold it; `taskState` still reads it.
+
+Actor: `control-plane`. Lane and task: both set.
+
+| Field | Present | Holds |
+| --- | --- | --- |
+| `reason` | always | `submitted`, `no_submission`, `deadline`, `halted`, `failed` or `interrupted`, chosen as `task.session_ended`'s are. |
+| `pull_request` | always | As in `task.session_ended`. |
+| `follow_ups` | always | As in `task.session_ended`. |
+
+## Gates and verification
+
+Decision 0007 §4. Each is appended by the orchestrator, [`src/orchestrator/orchestrator.ts`](../src/orchestrator/orchestrator.ts), or by the verifier's host tools, [`src/orchestrator/run-tool.ts`](../src/orchestrator/run-tool.ts) and [`src/orchestrator/verdict.ts`](../src/orchestrator/verdict.ts). Actor: `control-plane`. Lane and task: both set, the task being the verified task's id. Nothing the verifier or the doer wrote is recorded, except as a SHA-256.
+
+### `gate.result`
+
+Appended once a task's doer session has submitted, for each `ci` gate of the task's kind and net change (`gatesFor()`), when GitHub Actions' check run of the same name on the branch's head has concluded, or the fixed wait (an hour, from when the wait began) has passed. If the gates themselves can't be worked out within the wait, the branch or its head being gone, say, one result is appended for the gate `gate-list`, `timed_out`, and the task's gates fail as for a timed-out gate. The task's state becomes `gating`. The gates are read again after a halt held the wait, or after the orchestrator restarts, so a head can have several results per gate; the latest counts.
+
+| Field | Present | Holds |
+| --- | --- | --- |
+| `head` | always | The commit judged: the branch's head. |
+| `gate` | always | The gate's id from `tasks/taxonomy.toml`, or `gate-list` when the gates couldn't be worked out. |
+| `result` | always | `passed` for the conclusion `success`; `failed` for any other conclusion; `timed_out` if no check run concluded within the wait. |
+| `conclusion` | always | GitHub's conclusion, or `null` when `timed_out`. |
+
+### `verification.started`
+
+Appended before a verifier session is launched, once every `ci` gate passed on the head. The task's state becomes `verifying`.
+
+| Field | Present | Holds |
+| --- | --- | --- |
+| `verification` | always | The verification's number: 1 for the task's first. |
+| `session` | always | The verifier session's id, `<task>--v<n>`: its sandbox events, model calls and proxy registration are under this id. |
+| `head` | always | The commit it judges. |
+| `model` | always | The first model in `tasks/verifier.toml` that differs from the task's. |
+| `runtime`, `auth` | always | From `tasks/verifier.toml`: `omp` and `api_key`. |
+| `minutes`, `run_minutes` | always | Its session minutes and run minutes, from `tasks/verifier.toml`. |
+| `budget` | always | Its cap: `money_usd` and `tokens`, from `tasks/verifier.toml`. |
+
+### `verification.run`
+
+Appended once a run of the verifier's `run` tool has ended and its run sandbox, gateway, networks and copy are gone. The run sandbox's own `sandbox.started` and `sandbox.stopped` are under its id, `<task>--v<n>--r<m>`, with purpose `run`.
+
+| Field | Present | Holds |
+| --- | --- | --- |
+| `verification` | always | The verification's number. |
+| `run` | always | The run's number within the verification, from 1. |
+| `command_sha256` | always | The SHA-256 of the command, hex. The command stays out of the log. |
+| `exit_code` | always | The command's exit code; `null` if it was killed. |
+| `timed_out` | always | Whether it was killed at its time limit: 15 minutes, or the run minutes left if fewer. |
+| `output_bytes` | always | How many bytes it printed, stdout and stderr together. The output stays out of the log. |
+| `cut` | always | Whether more was printed than the verifier was given (the last 64 KiB). |
+| `wall_ms` | always | The run sandbox's wall time, which is charged to the verification's run minutes. |
+
+### `verification.run_refused`
+
+Appended when the `run` tool refuses a command; nothing is run.
+
+| Field | Present | Holds |
+| --- | --- | --- |
+| `verification` | always | The verification's number. |
+| `code` | always | `invalid` (not a command), `busy` (another run of the verification is under way), `halted`, `minutes` (its run minutes are spent), `too_many` (no run id fits), or `failed` (the run sandbox couldn't be run). |
+
+### `verification.verdict`
+
+Appended by `submit_verdict` once the verdict's comment is posted on the task's pull request. One per verification.
+
+| Field | Present | Holds |
+| --- | --- | --- |
+| `verification`, `session`, `head` | always | As in `verification.started`. |
+| `criteria` | always | Each criterion's value, criterion 1 first: `met`, `not_met` or `not_checkable`. |
+| `gates` | always | Each manual gate's value: objects of `gate` and `value`, `passed` or `failed`. |
+| `outcome` | always | `pass` when every criterion is `met` and every gate `passed`; `criteria` when any criterion is `not_checkable`; otherwise `fail`. |
+| `reasons_sha256` | always | The SHA-256 of the canonical JSON of every value, reason and piece of evidence. The comment shows the same reasons and evidence, each in a verbatim block; an edit to them no longer matches. |
+| `comment`, `comment_id` | always | The comment's link and GitHub's id for it. |
+| `earlier` | always | Every earlier verdict on the task: objects of `verification`, `outcome`, `head` and `comment`. |
+
+### `verification.verdict_refused`
+
+Appended when `submit_verdict` refuses a verdict; nothing is posted.
+
+| Field | Present | Holds |
+| --- | --- | --- |
+| `verification` | always | The verification's number. |
+| `code` | always | `invalid` (not a verdict on the task's criteria and gates), `missing` (it leaves out a criterion or a gate), `references` (it mentions a person or another repository), `media` (it shows images or other media), `secret` (the scanner flagged it), `halted`, or `already` (the verification's verdict is recorded). |
+
+### `verification.ended`
+
+Appended once the verifier session has stopped, or, with reason `lost`, when an orchestrator starts and finds a verification started and not ended, after removing its sandboxes and recording them stopped. The verifier's workspace is removed.
+
+| Field | Present | Holds |
+| --- | --- | --- |
+| `verification`, `session` | always | As in `verification.started`. |
+| `reason` | always | `verdict`; `no_verdict` (its turn ended twice without one, after a follow-up); or, as `task.session_ended`'s are chosen, `deadline`, `budget`, `halted`, `failed`, `lost`, `interrupted`, `lane_window`, `factory_window` or `image_flagged`. After `halted`, `interrupted` or `image_flagged` the verification starts again on the same head; after `failed` or `lost`, too, up to the task's third such end. |
+| `minutes` | always | The verifier session's minutes, from its `sandbox.started` to its `sandbox.stopped`. They don't count against the task's `deadline_minutes`. |
+| `run_minutes`, `runs` | always | The wall time and number of its recorded runs. |
+
+### `task.verified`
+
+Appended when a verdict on the branch's current head passed and every `ci` gate passed on that head. The task's state is `done` while that head is the branch's.
+
+| Field | Present | Holds |
+| --- | --- | --- |
+| `head` | always | The head verified. |
+| `verification` | always | The number of the verification whose verdict passed. |
 
 ## Launching and sandboxes
 
@@ -98,15 +252,16 @@ Source: [`src/launcher/launcher.ts`](../src/launcher/launcher.ts) (`refuse` in `
 Appended when `launchTask` refuses a task, immediately before it throws. The sites are:
 
 - `halted`: a halt in the log covers the task's lane or repository, checked at the start; again after the rescan report is assessed, from the scopes of the halt file that `writeHaltFile` rewrites from the log; and a third time once omp in the sandbox has signalled it is ready. The third refusal comes after `sandbox.started` has been appended, and the sandbox is stopped before it is thrown.
-- `image_flagged`: after the image assessment, at least one of the two images the task would run (`sandbox`, `gateway`) is flagged.
-- `deadline`: after the rescan and the halt-file rewrite, the task's deadline has already passed.
+- `image_flagged`: the rescan report couldn't be looked for (`RescanUnreadable`: listing the rescan's runs or the latest run's artifacts, or downloading its report, failed, as when GitHub can't be reached or refuses the App's token); or, after the image assessment, at least one of the two images the task would run (`sandbox`, `gateway`) is flagged. A run with no `rescan-report` artifact, or a report that doesn't parse, is a missing report.
+- `deadline`: after the rescan and the halt-file rewrite, the session's deadline, its launch's start plus its minutes, has already passed.
 
 Actor: `control-plane`. Lane and task: both set.
 
 | Field | Present | Holds |
 | --- | --- | --- |
 | `code` | always | `halted`, `image_flagged` or `deadline`. |
-| `images` | only when `code` is `image_flagged` | An array with one object for each flagged image, with `image` (`sandbox` or `gateway`), `reference` (the image reference), `flag` and `critical`. `flag` is `missing` if there is no usable rescan report or the report has no entry for that image and reference; `old` if the report's `scannedAt` is more than 8 days before now; `critical` if the report entry lists critical findings. They are checked in that order. `critical` is an array of strings, the entry's critical finding ids when `flag` is `critical`, and empty otherwise. |
+| `images` | only when `code` is `image_flagged` | An array with one object for each flagged image, with `image` (`sandbox` or `gateway`), `reference` (the image reference), `flag` and `critical`; empty when the report couldn't be looked for. `flag` is `missing` if there is no usable rescan report or the report has no entry for that image and reference; `old` if the report's `scannedAt` is more than 8 days before now; `critical` if the report entry lists critical findings. They are checked in that order. `critical` is an array of strings, the entry's critical finding ids when `flag` is `critical`, and empty otherwise. |
+| `unreadable` | only when the report couldn't be looked for | `true`. No interruption is made for it here; the orchestrator makes one once the report has stayed unreadable for 10 minutes. |
 
 ### `image.pin_stale`
 
@@ -124,30 +279,43 @@ Actor: `control-plane`. Lane and task: both set.
 
 ### `interruption.pending`
 
-Source: [`src/launcher/launcher.ts`](../src/launcher/launcher.ts) (`interruptOnce`, called by `launchTask`).
+Source: [`src/launcher/launcher.ts`](../src/launcher/launcher.ts) (`interruptOnce`, called by `launchTask`, `checkImages` and `interruptUnreadable`, and by the orchestrator's `#hold` in [`src/orchestrator/orchestrator.ts`](../src/orchestrator/orchestrator.ts)).
 
-Appended for an image the rescan assessment flags or finds stale, unless the log already holds an `interruption.pending` event whose payload has the same `category`, `reference` and `flag` (for a stale pin, `flag` is absent on both). It is called for each stale image, and for each flagged image before the launch is refused. The approvals channel later delivers it as an issue.
+Appended, unless the log already holds an `interruption.pending` event by `control-plane` whose payload has the same `category`, `reference` and `flag` (absent on both but for a flagged image), for an image the rescan assessment flags or finds stale, for a rescan report that has stayed unreadable, and for the first `task.held` with code `lane_budget` of a lane's tasks, or with code `factory_budget` of any task. Anyone else's `interruption.pending`, which the approvals channel doesn't deliver, counts for nothing. For a flagged image or an unreadable report, only the `interruption.pending` events after the control plane's latest `images.cleared` count, so each hold of the images interrupts once. The launcher calls it for each stale image, and for each flagged image before the launch is refused. The orchestrator calls `checkImages`, which does the same for each flagged image, while a task waits to start, at most once a minute; and `interruptUnreadable` once the report has been unreadable, at every check, for 10 minutes. The approvals channel later delivers it as an issue.
 
 Actor: `control-plane`. Lane and task: neither is set.
 
-The payload is the interruption's own fields with any undefined value left out. There are two shapes.
+The payload is the interruption's own fields with any undefined value left out. There are four shapes.
 
 | Field | Present | Holds |
 | --- | --- | --- |
-| `category` | always | `image_flagged` or `image_pin_stale`. |
-| `reference` | always | The image reference. |
-| `flag` | only when `category` is `image_flagged` | `missing`, `old` or `critical`, as in `launch.refused`. |
-| `image` | always | `sandbox` or `gateway`. |
+| `category` | always | `image_flagged`, `image_pin_stale` or `budget_hold`. |
+| `reference` | always | The image reference; `rescan.yml` for an unreadable report; for `budget_hold`, `lane:<lane id>` or `factory`. |
+| `flag` | only when `category` is `image_flagged` | `missing`, `old` or `critical`, as in `launch.refused`; or `unreadable`. |
+| `image` | unless `category` is `budget_hold`, or `flag` is `unreadable` | `sandbox` or `gateway`. |
 | `decision` | always | Text stating the decision for the approver. |
-| `options` | always | An array of two strings. |
+| `options` | always | An array of strings: two for an image or an unreadable report, three for `budget_hold`. |
 | `recommendation` | always | Text. |
-| `evidence` | always | An object. For `image_flagged`: `flag`, `critical` (an array of strings, as above) and `report_scanned_at` (the report's `scannedAt`, or `null` if there is no report). For `image_pin_stale`: `age_days`, the same number as in `image.pin_stale`. |
+| `evidence` | always | An object. For a flagged image: `flag`, `critical` (an array of strings, as above) and `report_scanned_at` (the report's `scannedAt`, or `null` if there is no report). For an unreadable report: `unreadable_minutes`, whole minutes since the first check that found it so. For `image_pin_stale`: `age_days`, the same number as in `image.pin_stale`. For `budget_hold`: `remaining`, an object of `money_usd` and `tokens`, what remains of the lane's or the factory's budget after its spend and the running sessions' unspent budgets, negative when they promise more than remains; and `held`, the ids of the tasks held with that code, of the lane or of any lane. |
+
+### `images.cleared`
+
+Source: [`src/launcher/launcher.ts`](../src/launcher/launcher.ts) (`recordImagesCleared`, called by the orchestrator's `refreshImages` in [`src/orchestrator/orchestrator.ts`](../src/orchestrator/orchestrator.ts)).
+
+Appended when an orchestrator's check finds that the latest rescan report clears both images, after its last check found them flagged or the report unreadable, or a launch was refused for them. Image interruptions are deduplicated only against those after it.
+
+Actor: `control-plane`. Lane and task: neither is set.
+
+| Field | Present | Holds |
+| --- | --- | --- |
+| `sandbox` | always | The sandbox image reference the report cleared. |
+| `gateway` | always | The gateway image reference the report cleared. |
 
 ### `sandbox.started`
 
 Source: [`src/launcher/launcher.ts`](../src/launcher/launcher.ts) (`launchTask`).
 
-Appended once the session's sandbox process has been started (after the task's gateway is up and the workspace is filled), before the launcher waits for omp to signal that it is ready. It is not appended if the launch fails before that point.
+Appended once the session's sandbox process has been started (after the task's gateway is up and the workspace is filled), before the launcher waits for omp to signal that it is ready. It is not appended if the launch fails before that point. A verifier session's is under its own id, `<task>--v<n>`, with purpose `verification`; a run sandbox's ([`src/launcher/run-sandbox.ts`](../src/launcher/run-sandbox.ts)) under `<task>--v<n>--r<m>`, with purpose `run`, the image references and minutes only.
 
 Actor: `control-plane`. Lane and task: both set.
 
@@ -156,21 +324,23 @@ Actor: `control-plane`. Lane and task: both set.
 | `model` | always | The task's model id. |
 | `sandbox` | always | The sandbox image reference. |
 | `gateway` | always | The gateway image reference. |
-| `deadline` | always | The task's deadline, as an ISO 8601 string. |
+| `purpose` | in records from decision 0007's step 2 on | The session's purpose, as in `task.session_started`, or `verification` or `run`. A `work` session's workspace holds the task's branch at its base; any other doer's, the branch's head as fetched from the remote, with `main` at `refs/sf/main`, or the base if the branch isn't there; a verifier's, the verified task's branch at the head it judges, with `main` at `refs/sf/main`. |
+| `minutes` | in records from decision 0007's step 2 on | The minutes the session may run, as the orchestrator gave them. |
+| `deadline` | always | The session's deadline, its launch's start plus its minutes, as an ISO 8601 string. |
 
 ### `sandbox.stopped`
 
-Source: [`src/launcher/launcher.ts`](../src/launcher/launcher.ts) (`launchTask`).
+Source: [`src/launcher/launcher.ts`](../src/launcher/launcher.ts) (`launchTask`); and [`src/orchestrator/orchestrator.ts`](../src/orchestrator/orchestrator.ts) (`Orchestrator.recover`), for a lost session.
 
-Appended once the session's sandbox process has exited, after the task token is unregistered from the model proxy and the task's network has been stopped.
+Appended once the session's sandbox process has exited, after the task token is unregistered from the model proxy and the task's network has been stopped. When the orchestrator starts, it is also appended, with reason `lost`, for each session the log shows started and not ended whose sandbox started and has no `sandbox.stopped`, after the orchestrator has removed the task's containers and networks.
 
 Actor: `control-plane`. Lane and task: both set.
 
 | Field | Present | Holds |
 | --- | --- | --- |
-| `reason` | always | The reason the launcher set first, while the sandbox was still running; `exited` if it set none. `stopped`: the launcher stopped the session (`Session.stop`, or giving up on omp starting or taking its host tools). `deadline`: the task's deadline timer killed it. `halted`: the launcher stopped it on seeing a halt once omp was ready. `exited`: the sandbox exited with no reason set, which is what happens when it exits on its own or is killed from outside the launcher, as a halt's `docker kill` does. |
-| `exit_code` | always | The sandbox process's exit code. |
-| `wall_ms` | always | Milliseconds, rounded, from the moment the session's sandbox process had been started (the clock is read after `startSandbox` returns, before `sandbox.started` is appended) to the moment the process had exited, the task token was unregistered, and the task's network stop had finished. It does not include the launcher's earlier steps (the rescan, the gateway start, filling the workspace), and it includes the network stop. |
+| `reason` | always | The reason the launcher set first, while the sandbox was still running; `exited` if it set none. `stopped`: the launcher stopped the session (`Session.stop`, or giving up on omp starting or taking its host tools). `deadline`: the task's deadline timer killed it. `halted`: the launcher stopped it on seeing a halt once omp was ready. `exited`: the sandbox exited with no reason set, which is what happens when it exits on its own or is killed from outside the launcher, as a halt's `docker kill` does. `lost`: the orchestrator that started the session crashed, and the next one removed its sandbox. |
+| `exit_code` | always | The sandbox process's exit code; `null` when `reason` is `lost`. |
+| `wall_ms` | always | Milliseconds, rounded, from the moment the session's sandbox process had been started (the clock is read after `startSandbox` returns, before `sandbox.started` is appended) to the moment the process had exited, the task token was unregistered, and the task's network stop had finished. It does not include the launcher's earlier steps (the rescan, the gateway start, filling the workspace), and it includes the network stop. When `reason` is `lost`: from the `ts` of the session's `sandbox.started` to the restart, an upper bound on the sandbox's time. |
 
 ### `sandbox.kill_failed`
 

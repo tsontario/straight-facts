@@ -20,6 +20,10 @@ description = "checks"
 hosts = []
 methods = []
 read_only = []
+[network.npm]
+hosts = []
+methods = []
+read_only = ["registry.npmjs.org"]
 [[path_gates]]
 paths = ["@protected-core"]
 gates = ["checks"]
@@ -28,16 +32,19 @@ produces = "code-change"
 gates = []
 network = "none"
 writes = ["**"]
+verifier_network = "npm"
 [kinds.docs]
 produces = "document"
 gates = []
 network = "none"
 writes = ["**/*.md"]
+verifier_network = "npm"
 [kinds.core]
 produces = "code-change"
 gates = []
 network = "none"
 writes = ["@protected-core"]
+verifier_network = "npm"
 `);
 const BOT = { GIT_AUTHOR_NAME: FACTORY_BOT.name, GIT_AUTHOR_EMAIL: FACTORY_BOT.email, GIT_COMMITTER_NAME: FACTORY_BOT.name, GIT_COMMITTER_EMAIL: FACTORY_BOT.email };
 const GATEWAY_LOCK = `{\n  "packages": {\n    "left-pad": ["left-pad@1.3.0", "http://gateway:4873/left-pad/-/left-pad-1.3.0.tgz", {}, "sha512-XI5MPzVNApjAyhQzphX8BkmKsKUxD4LdyK24iZeQuN/Npr+rAjjc"]\n  }\n}\n`;
