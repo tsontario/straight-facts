@@ -1,10 +1,10 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { chmodSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { canonicalJson, type JsonValue } from "./canonical-json";
-import { EventLog, EventLogError, EventLogReader, GENESIS_HASH, type EventInput, type LoggedEvent, type VerifyResult } from "./event-log";
+import { EventLog, EventLogError, EventLogReader, GENESIS_HASH, NoEventLogError, type EventInput, type LoggedEvent, type VerifyResult } from "./event-log";
 
 let dir: string;
 let path: string;
@@ -343,10 +343,33 @@ describe("EventLogReader.openReadOnly", () => {
 		expect(readdirSync(dir)).toEqual([]);
 	});
 
-	test("refuses a file that holds no event log, and leaves no WAL file of its own behind", () => {
-		writeFileSync(path, "");
+	test("refuses a file that isn't an SQLite database, an empty one included, and creates nothing beside it", () => {
+		for (const content of ["", "not a database at all"]) {
+			writeFileSync(path, content);
+			expect(() => EventLogReader.openReadOnly(path)).toThrow(new EventLogError(`not an event log: ${path} is not an SQLite database`));
+			expect(readdirSync(dir)).toEqual(["events.db"]);
+		}
+	});
+
+	test("refuses a database that holds no event log, and leaves the WAL file it made, which a writer may use", () => {
+		raw("CREATE TABLE other (a)");
+		rmSync(`${path}-wal`, { force: true });
+		rmSync(`${path}-shm`, { force: true });
 		expect(() => EventLogReader.openReadOnly(path)).toThrow(/^cannot read the event log at .*no such table: events/);
-		expect(readdirSync(dir)).toEqual(["events.db"]);
+		expect(existsSync(`${path}-wal`)).toBe(true);
+	});
+
+	test("says no log is there only when no file is", () => {
+		expect(() => EventLogReader.openReadOnly(path)).toThrow(NoEventLogError);
+		writeFileSync(path, "x");
+		const error = (() => {
+			try {
+				EventLogReader.openReadOnly(path);
+			} catch (thrown) {
+				return thrown;
+			}
+		})();
+		expect([error instanceof EventLogError, error instanceof NoEventLogError]).toEqual([true, false]);
 	});
 
 	test.skipIf(process.getuid?.() === 0)("reports a WAL file it may not create as an event log error", () => {
