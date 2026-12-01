@@ -137,6 +137,10 @@ describe("main's history, as the checkout's git records it", () => {
 		const [pr] = mergedPullRequests([{ commit: "c1", date: "2026-11-30T00:00:00.000Z", message: `Quote the convention (#70)\n\n${body}` }], undefined);
 		// A fence closes only with its own character, at least as many: `~~~` doesn't close `~~~~`.
 		expect([pr?.serves, pr?.builds, pr?.malformed]).toEqual([[{ lane: "lane-0003", criterion: 1 }], [{ decision: "0005", step: "2" }], []]);
+		// Indented three spaces, a fence opens and closes; indented four, it is no fence.
+		const indented = ["   ```", "Serves: lane-0003 #8", "   ```", "    ```", "Serves: lane-0003 #9", "    ```"].join("\n");
+		const [quoted] = mergedPullRequests([{ commit: "c2", date: "2026-11-30T00:00:00.000Z", message: `Indent (#71)\n\n${indented}` }], undefined);
+		expect(quoted?.serves).toEqual([{ lane: "lane-0003", criterion: 9 }]);
 	});
 
 	test("is not recorded for a checkout that isn't a git checkout, even inside one", async () => {

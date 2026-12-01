@@ -164,6 +164,28 @@ describe("a task's state, rebuilt from its recorded events", () => {
 		expect(after("change.synced", { commit: HEAD_A }, "@someone")).toEqual({ state: "done" });
 	});
 
+	test("leaves done for a failing check on the verified head: gating for a gate, submitted for a verdict; a check on another head leaves it done", () => {
+		const verifiedOn = (head: string): void => {
+			session(1);
+			submit(head);
+			after("task.session_ended", { reason: "submitted" });
+			after("verification.started", { head });
+			expect(after("task.verified", { head })).toEqual({ state: "done" });
+		};
+		recorded();
+		verifiedOn(HEAD_A);
+		// Checks on a head the branch isn't at, and passing checks on its own, leave it done.
+		expect(after("gate.result", { gate: "checks", head: HEAD_B, result: "failed", conclusion: "failure" })).toEqual({ state: "done" });
+		expect(after("verification.verdict", { verification: 2, head: HEAD_B, outcome: "fail" })).toEqual({ state: "done" });
+		expect(after("gate.result", { gate: "checks", head: HEAD_A, result: "passed", conclusion: "success" })).toEqual({ state: "done" });
+		expect(after("verification.verdict", { verification: 2, head: HEAD_A, outcome: "pass" })).toEqual({ state: "done" });
+		// Someone else's claim of a failure counts for nothing.
+		expect(after("gate.result", { gate: "checks", head: HEAD_A, result: "failed", conclusion: "failure" }, "@someone")).toEqual({ state: "done" });
+		expect(after("gate.result", { gate: "checks", head: HEAD_A, result: "timed_out", conclusion: null })).toEqual({ state: "gating" });
+		verifiedOn(HEAD_B);
+		expect(after("verification.verdict", { verification: 3, head: HEAD_B, outcome: "criteria" })).toEqual({ state: "submitted" });
+	});
+
 	describe("of a task run by hand, which records no sessions", () => {
 		test("is working once its sandbox starts, and submitted when its run ends submitted", () => {
 			recorded();

@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AsFactoryError, asFactory, type TokenScope } from "../control-plane/as-factory";
 import { SOURCE_REPO } from "../images/images";
-import { LINE_BREAK } from "../read-model/history";
+import { fenceAfter, LINE_BREAK } from "../read-model/history";
 import { isRecord } from "../util/guards";
 import type { ControlClone } from "./clone";
 import { safeConfig } from "./git";
@@ -40,17 +40,18 @@ const PUBLISH_SCOPE: TokenScope = { repo: SOURCE_REPO, permissions: { contents: 
  * criterion the task's record names (decision 0005 §6). Squash merges use the body as the
  * commit message, so the lines reach `main`, where the read model finds them. Only the
  * approver's record says what a task serves: an agent can't link its work to a criterion.
- * A lone carriage return ends a line too, as the read model and GitHub may read it.
+ * A lone carriage return ends a line too, as the read model and GitHub may read it. A body
+ * that ends inside a code fence has it closed first, as the read model reads fences
+ * (`fenceAfter`), so the lines after it aren't quoted.
  */
 export function withServes(body: string, lane: string, serves: readonly number[]): string {
-	const own = body
-		.split(LINE_BREAK)
-		.filter(line => !LINK_LINE.test(line))
-		.join("\n")
-		.trimEnd();
+	const kept = body.split(LINE_BREAK).filter(line => !LINK_LINE.test(line));
+	const open = kept.reduce<string | undefined>((fence, line) => fenceAfter(fence, line).open, undefined);
+	const own = kept.join("\n").trimEnd();
 	const links = serves.map(criterion => `Serves: ${lane} #${criterion}`);
 	if (links.length === 0) return own;
-	return `${own === "" ? "" : `${own}\n\n`}${links.join("\n")}\n`;
+	const closed = open === undefined ? own : `${own}\n${open}`;
+	return `${closed === "" ? "" : `${closed}\n\n`}${links.join("\n")}\n`;
 }
 
 /** A line that links a pull request to a lane criterion or a decision step, as the read model reads one. */

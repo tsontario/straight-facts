@@ -25,8 +25,8 @@ import { NOT_RECORDED, type MainHistory, type MergedPullRequest, type Recorded }
 /** The squash commit's title: the pull request's title, then its number. */
 const SQUASH_TITLE = /^(.*\S)\s+\(#(\d+)\)$/;
 const SERVES_LINE = /^Serves:\s*(\S+)\s+#(\d+)\s*$/;
-/** A Markdown code fence: three or more backticks or tildes, then perhaps an info string. */
-const FENCE = /^(`{3,}|~{3,})/;
+/** A Markdown code fence: three or more backticks or tildes, indented at most three spaces (CommonMark), then perhaps an info string. */
+const FENCE = /^ {0,3}(`{3,}|~{3,})/;
 const BUILDS_LINE = /^Builds:\s*decision\s+(\d{4})\s+step\s+(\d+[a-z]?)\s*$/i;
 const LINK_LINE = /^(?:Serves|Builds):/i;
 /** What an old title names as built: `decision NNNN step N`, with or without a comma. */
@@ -41,6 +41,20 @@ const MAX_LOG_BYTES = 64 * 1024 * 1024;
 /** What in `title` the read model would read as a link, were it an old title: each match as written. */
 export function titleLinks(title: string): string[] {
 	return [...title.matchAll(TITLE_BUILDS), ...title.matchAll(TITLE_SERVES)].map(match => match[0]);
+}
+
+/**
+ * Reads one line of Markdown for code fences: given the fence open before `line`, as it
+ * opened, the fence open after it, and whether the line is quoted, a fence itself or inside
+ * one. A fence closes with a run of its own character at least as long, and nothing after
+ * it; a line indented four spaces or more is no fence. The read model and the publisher read
+ * a body's fences alike, so a line the publisher appends is never quoted.
+ */
+export function fenceAfter(open: string | undefined, line: string): { readonly open: string | undefined; readonly quoted: boolean } {
+	const marker = FENCE.exec(line)?.[1];
+	if (open === undefined) return { open: marker, quoted: marker !== undefined };
+	const closes = marker !== undefined && marker[0] === open[0] && marker.length >= open.length && line.trim() === marker;
+	return { open: closes ? undefined : open, quoted: true };
 }
 
 /** One commit of the first-parent history, newest first. */
@@ -122,17 +136,10 @@ export function mergedPullRequests(commits: readonly HistoryCommit[], titleLinks
 		/** The fence of the code block the line is in, as it opened: a body quoting the convention's example links nothing. */
 		let fence: string | undefined;
 		for (const raw of body) {
+			const read = fenceAfter(fence, raw);
+			fence = read.open;
+			if (read.quoted) continue;
 			const line = raw.trim();
-			const marker = FENCE.exec(line)?.[1];
-			if (fence === undefined && marker !== undefined) {
-				fence = marker;
-				continue;
-			}
-			if (fence !== undefined) {
-				// A fence closes with a run of its own character at least as long, and nothing after it.
-				if (marker !== undefined && marker[0] === fence[0] && marker.length >= fence.length && line === marker) fence = undefined;
-				continue;
-			}
 			if (!LINK_LINE.test(line)) continue;
 			const served = SERVES_LINE.exec(line);
 			const built = BUILDS_LINE.exec(line);
