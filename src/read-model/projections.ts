@@ -82,14 +82,14 @@ export interface ReadModelInput {
 /** The laws L-0037 §1 waits on: while any is advisory, every merge needs an approver. */
 export const SUPERVISING_LAWS: readonly string[] = ["L-0001", "L-0005", "L-0006", "L-0024", "L-0027"];
 
-/** Main is reached by `task.closed` with `outcome: "merged"`, which nothing on main records yet. */
+/** Every station is recorded: Main since decision 0007 step 4, by `change.merged`, then `task.closed` with `outcome: "merged"`. */
 export const STATIONS: readonly StationColumn[] = [
 	{ station: "Orders", recorded: "yes" },
 	{ station: "Cells", recorded: "yes" },
 	{ station: "Gates", recorded: "yes" },
 	{ station: "Assay", recorded: "yes" },
 	{ station: "Dock", recorded: "yes" },
-	{ station: "Main", recorded: "no" },
+	{ station: "Main", recorded: "yes" },
 ];
 
 /** Progress past a refusal: work submitted, an approval asked for, a verdict given. */
@@ -620,6 +620,8 @@ function taskView(replay: Replay, facts: TaskFacts): TaskView {
 		if (state.state === "held") reasons.push({ color: "red", text: `held: ${state.code}`, ...entered });
 		reasons.push(...offNormal(facts), ...failedChecks(own));
 		if (RUNNING_STATES.includes(state.state)) reasons.push({ color: "green", text: state.state, ...entered });
+		// A catch-up's conflict on the head sends submitted work back to the queue for a `conflict` session: it waits at its gates.
+		if (state.state === "queued" && submitted && conflictOnHead(own)) reasons.push({ color: "green", text: "conflict session queued", ...entered });
 	}
 	for (const record of openRequests(replay.channel).filter(candidate => candidate.task === facts.id)) {
 		reasons.push({ color: "blue", text: `approval requested on issue #${record.issue}` });
@@ -695,11 +697,14 @@ function failedChecks(own: readonly LoggedEvent[]): LampReason[] {
 	return reasons;
 }
 
-/** Where a task in `state` is along its lane. A held task waits where it was: at its gates once it has submitted. */
+/**
+ * Where a task in `state` is along its lane. A held or queued task waits where it was: at
+ * its gates once it has submitted, its pull request open, as when a conflict queues a
+ * `conflict` session (decision 0007 §5).
+ */
 function stationOf(state: TaskState, submitted: boolean): TaskStation {
 	switch (state.state) {
 		case "queued":
-			return "Orders";
 		case "held":
 			return submitted ? "Gates" : "Orders";
 		case "working":
@@ -714,6 +719,13 @@ function stationOf(state: TaskState, submitted: boolean): TaskStation {
 		case "closed":
 			return state.outcome === "merged" ? "Main" : OFF_THE_LINE;
 	}
+}
+
+/** Whether a control-plane `change.conflicted` names the branch's current head: the newest commit the control plane pushed. */
+function conflictOnHead(own: readonly LoggedEvent[]): boolean {
+	const move = own.findLastIndex(event => HEAD_MOVES.includes(event.type) && isRecord(event.payload) && typeof event.payload.commit === "string");
+	const head = own[move]?.payload;
+	return move !== -1 && isRecord(head) && own.slice(move + 1).some(event => event.type === "change.conflicted" && isRecord(event.payload) && event.payload.head === head.commit);
 }
 
 /** Each control-plane `sandbox.started` among `events`, with the first `sandbox.stopped` of the same id after it and before that id's next start. */

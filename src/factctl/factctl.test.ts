@@ -119,6 +119,8 @@ describe("factctl's rooms", () => {
 		expect(flowLines).toContain("waiting on you: 2; interruptions recorded: 3; time: not recorded");
 		expect(flowLines).toContain("supervision (L-0037): in force; L-0001 [review], L-0005 [ci], L-0006 [advisory], L-0024 [review, ci], L-0027 not recorded");
 		expect(flowLines).toContain("    t-3  not recorded  not recorded  amber (off normal)  not recorded");
+		// Every station is recorded, Main included: no column says not recorded.
+		expect(flowLines).toContain("stations: Orders > Cells > Gates > Assay > Dock > Main");
 		const visionLines = (await run("vision")).out.split("\n");
 		expect(visionLines).toContain("main's history: not recorded");
 		expect(visionLines).toContain("  1. Alpha works. — not recorded; met: not recorded");

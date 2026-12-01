@@ -447,6 +447,34 @@ describe("a task's stations, at each event", () => {
 		input([...VISION_EVENTS, cp("gate.result", "t-v2", { head: h2, gate: "ci", result: "passed", conclusion: "success" })]);
 		expect(taskAtEachEvent(logPath, checkout, "t-v2").at(-1)).toEqual({ seq: 41, state: "done", station: "Dock" });
 	});
+
+	test("reach Main on the pull request's merge, change.merged alone, and the Main column is recorded", () => {
+		const read = input([...VISION_EVENTS, cp("change.merged", "t-v2", { pull_request: "https://github.com/owner/repo/pull/12", merge_commit: "9".repeat(40) })]);
+		expect([task(read, "t-v2").state, task(read, "t-v2").station]).toEqual([{ state: "closed", outcome: "merged" }, "Main"]);
+		expect(flow(read).stations.find(column => column.station === "Main")).toEqual({ station: "Main", recorded: "yes" });
+		expect(flow(read).lanes.find(line => line.id === "lane-v")?.tasks.find(tag => tag.id === "t-v2")?.station).toBe("Main");
+	});
+
+	test("keep submitted work at its gates while a conflict queues a session, and say so", () => {
+		const conflicted = cp("change.conflicted", "t-v2", { branch: "sf/t-v2", head: "2".repeat(40), main: "8".repeat(40) });
+		const read = input([...VISION_EVENTS, conflicted]);
+		expect([task(read, "t-v2").state, task(read, "t-v2").station]).toEqual([{ state: "queued" }, "Gates"]);
+		expect(task(read, "t-v2").lamp.reasons).toContainEqual({ color: "green", text: "conflict session queued", seq: 41 });
+		// A conflict on a head the branch has moved past queues nothing, and says nothing.
+		const moved = input([...VISION_EVENTS, cp("change.pushed", "t-v2", { branch: "sf/t-v2", commit: "7".repeat(40) }), conflicted]);
+		expect(task(moved, "t-v2").lamp.reasons.map(reason => reason.text)).not.toContain("conflict session queued");
+		// Queued after a session that submitted nothing, it still waits at its gates; a conflict on another head is no conflict session.
+		const requeued = input([
+			...VISION_EVENTS,
+			cp("task.session_started", "t-v2", { role: "doer", session: 2, purpose: "retry", minutes: 20 }),
+			cp("task.session_ended", "t-v2", { role: "doer", session: 2, reason: "no_submission", pull_request: null, minutes: 1, follow_ups: 1 }),
+			cp("change.conflicted", "t-v2", { branch: "sf/t-v2", head: "6".repeat(40), main: "8".repeat(40) }),
+		]);
+		expect([task(requeued, "t-v2").state, task(requeued, "t-v2").station]).toEqual([{ state: "queued" }, "Gates"]);
+		expect(task(requeued, "t-v2").lamp.reasons.map(reason => reason.text)).not.toContain("conflict session queued");
+		// Work never submitted waits at Orders: t-v4's refused launch queued it.
+		expect([task(read, "t-v4").state, task(read, "t-v4").station]).toEqual([{ state: "queued" }, "Orders"]);
+	});
 });
 
 describe("the traveler", () => {

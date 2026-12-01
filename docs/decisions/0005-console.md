@@ -108,10 +108,10 @@ The console is organised by how work moves, not by kinds of record.
 |---|---|---|
 | Orders | it is recorded with its lane, kind, base commit and acceptance criteria, and has no session yet | Yes, since decision 0007's step 1: `task.recorded`. |
 | Cells | a session is working on it in a sandbox | Yes: `task.session_started`, `task.session_ended`, `sandbox.started`, `sandbox.stopped`, `launch.refused`, and its model calls. |
-| Gates | its work is submitted and its kind's gates are running | Yes, since decision 0007's step 3: `change.submitted`, `change.refused`, `change.pushed`, `gate.result`. |
+| Gates | its work is submitted and its kind's gates are running; or, its work submitted, it is held or queued for another session, as for a conflict, which says "conflict session queued" | Yes, since decision 0007's step 3: `change.submitted`, `change.refused`, `change.pushed`, `gate.result`; and since step 4, `change.conflicted`. |
 | Assay | the independent verifier is judging it ([L-0020](../../laws/L-0020-independent-verification.md)) | Yes, since the same step: `verification.started`, `.run`, `.verdict`, `.ended`. The verifier's session and its runs have ids of their own, `<task>--v<n>` and `<task>--v<n>--r<m>`; their events are the task's verification, not tasks. |
 | Dock | its pull request waits for an approver's review ([L-0039](../../laws/L-0039-merge-authority.md)) | Its arrival is: `task.verified`. Reviews are not events. |
-| Main | it is merged | No. Merges are not events. |
+| Main | it is merged | Yes, since decision 0007's step 4: `change.merged`, which the orchestrator follows with `task.closed`, outcome `merged`. |
 
 **Two views of one lane.**
 
