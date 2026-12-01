@@ -24,7 +24,7 @@ import type { TaskKind } from "../tasks/taxonomy";
 import { omp } from "./runtimes/omp/omp";
 import type { OmpRpc } from "./runtimes/omp/rpc";
 import { RuntimeError, type AgentRuntime, type AgentSession, type PromptOutcome } from "./runtimes/runtime";
-import { assessImages, type ImageAssessment, type ScanSummary } from "./rescan";
+import { RescanUnreadable, assessImages, type ImageAssessment, type ScanSummary } from "./rescan";
 
 /**
  * The launcher (decision 0002 §1, build step 5): the only way an agent session starts,
@@ -72,7 +72,10 @@ export interface ControlPlane {
 	readonly proxyUrl: string;
 	/** The image references every task runs; in production, the pinned digests. */
 	readonly images: Readonly<Record<ImageName, string>>;
-	/** The latest rescan report, read before each task; undefined when there is none. */
+	/**
+	 * The latest rescan report, read before each task; undefined when there is none. Throws
+	 * `RescanUnreadable` when it can't be looked for.
+	 */
 	readonly rescanReport: () => Promise<ScanSummary | undefined>;
 	/** The control plane's clone of a repository, which it fetches from the repository's fixed remote. */
 	readonly clone: (repo: string) => Promise<ControlClone>;
@@ -201,13 +204,23 @@ export async function launchTask(plane: ControlPlane, spec: TaskSpec, runtime: A
 	const haltMessage = `a halt covers lane ${spec.laneId} or ${spec.repo}`;
 
 	if (new HaltState(plane.log, plane.approvers).refresh().covers(target)) throw refuse("halted", {}, haltMessage);
-	const assessment = assessImages(await plane.rescanReport(), plane.images, new Date());
+	let report: ScanSummary | undefined;
+	try {
+		report = await plane.rescanReport();
+	} catch (error) {
+		// Not known to be flagged, nor cleared: refused without an interruption, which the
+		// orchestrator makes once the report has stayed unreadable a while.
+		if (error instanceof RescanUnreadable) throw refuse("image_flagged", { images: [], unreadable: true }, "the latest rescan report couldn't be read");
+		throw error;
+	}
+	const assessment = assessImages(report, plane.images, new Date());
 	for (const image of assessment.stale) {
 		record("image.pin_stale", { image: image.image, reference: image.reference, age_days: image.ageDays });
 		interruptOnce(plane.log, stalePinInterruption(image));
 	}
 	if (assessment.flagged.length > 0) {
-		for (const image of assessment.flagged) interruptOnce(plane.log, flaggedInterruption(image));
+		const since = imageClearance(plane.log);
+		for (const image of assessment.flagged) interruptOnce(plane.log, flaggedInterruption(image), since);
 		const images = assessment.flagged.map(image => ({ image: image.image, reference: image.reference, flag: image.flag, critical: [...image.critical] }));
 		throw refuse("image_flagged", { images }, `the latest rescan does not clear ${assessment.flagged.map(image => image.image).join(" and ")}`);
 	}
@@ -486,11 +499,12 @@ export interface Interruption {
 
 /**
  * Records an interruption for the approver (L-0032), at most once per condition and image
- * digest; later occurrences are only recorded as events. The approval channel (decision
- * 0002 §5) delivers pending interruptions.
+ * digest among the interruptions after `since`, a sequence number; later occurrences are
+ * only recorded as events. The approval channel (decision 0002 §5) delivers pending
+ * interruptions.
  */
-export function interruptOnce(log: EventLog, interruption: Interruption): void {
-	for (const event of log.read()) {
+export function interruptOnce(log: EventLog, interruption: Interruption, since = 0): void {
+	for (const event of log.read(since + 1)) {
 		const prior = event.payload;
 		if (event.type !== "interruption.pending" || typeof prior !== "object" || prior === null || Array.isArray(prior)) continue;
 		if (prior.category === interruption.category && prior.reference === interruption.reference && prior.flag === interruption.flag) return;
@@ -501,16 +515,64 @@ export function interruptOnce(log: EventLog, interruption: Interruption): void {
 }
 
 /**
- * Whether the latest rescan report fails to clear either image a session would run, as
- * a launch judges them (decision 0002 §6). A flagged image is recorded as a pending
- * interruption, once per digest and condition, as a launch records it. The orchestrator
- * asks before it starts sessions, so tasks wait while the images are flagged instead of
- * each launch being refused.
+ * The sequence number of the control plane's latest `images.cleared`, or 0: an image
+ * interruption is made once per condition and digest after it, so each hold of the
+ * images reaches the approvers.
  */
-export async function imagesFlagged(plane: Pick<ControlPlane, "log" | "images" | "rescanReport">): Promise<boolean> {
-	const assessment = assessImages(await plane.rescanReport(), plane.images, new Date());
-	for (const image of assessment.flagged) interruptOnce(plane.log, flaggedInterruption(image));
-	return assessment.flagged.length > 0;
+function imageClearance(log: EventLog): number {
+	let seq = 0;
+	for (const event of log.read()) if (event.type === "images.cleared" && event.actor === "control-plane") seq = event.seq;
+	return seq;
+}
+
+/** Records that a rescan report cleared the images after they were held, so the next hold interrupts again. */
+export function recordImagesCleared(plane: Pick<ControlPlane, "log" | "images">): void {
+	plane.log.append({ type: "images.cleared", actor: "control-plane", payload: { sandbox: plane.images.sandbox, gateway: plane.images.gateway } });
+}
+
+/** What the latest rescan report says of the images every session runs. */
+export type ImageCheck = { readonly state: "cleared" } | { readonly state: "flagged" } | { readonly state: "unreadable" };
+
+/**
+ * Judges the images a session would run against the latest rescan report, as a launch
+ * does (decision 0002 §6), and records each flagged image as a pending interruption, once
+ * per digest and condition since the images were last cleared. A report that can't be
+ * looked for is `unreadable`, and interrupts nothing here (`interruptUnreadable`). The
+ * orchestrator asks before it starts sessions, so tasks wait while the images aren't
+ * cleared, instead of each launch being refused.
+ */
+export async function checkImages(plane: Pick<ControlPlane, "log" | "images" | "rescanReport">): Promise<ImageCheck> {
+	let report: ScanSummary | undefined;
+	try {
+		report = await plane.rescanReport();
+	} catch (error) {
+		if (error instanceof RescanUnreadable) return { state: "unreadable" };
+		throw error;
+	}
+	const assessment = assessImages(report, plane.images, new Date());
+	const since = imageClearance(plane.log);
+	for (const image of assessment.flagged) interruptOnce(plane.log, flaggedInterruption(image), since);
+	return { state: assessment.flagged.length > 0 ? "flagged" : "cleared" };
+}
+
+/**
+ * Interrupts the approvers, once since the images were last cleared, because the rescan
+ * report has been unreadable for `minutes`: no session starts meanwhile.
+ */
+export function interruptUnreadable(log: EventLog, minutes: number): void {
+	interruptOnce(
+		log,
+		{
+			category: "image_flagged",
+			reference: "rescan.yml",
+			flag: "unreadable",
+			decision: `Tasks wait, queued: the control plane hasn't been able to look for the rescan's report for ${Math.floor(minutes)} minutes, so it can't tell whether the images are cleared.`,
+			options: ["Check that GitHub is reachable from the Mac and that the factory's GitHub App token works (scripts/as-factory.sh gh api user)", "Leave the tasks waiting; they start once the report can be read and clears the images"],
+			recommendation: "Check GitHub and the App's token; nothing else is needed once the report can be read.",
+			evidence: { unreadable_minutes: Math.floor(minutes) },
+		},
+		imageClearance(log),
+	);
 }
 
 type Flagged = ImageAssessment["flagged"][number];
@@ -529,10 +591,10 @@ function flaggedInterruption(image: Flagged): Interruption {
 		flag: image.flag,
 		image: image.image,
 		decision: scan
-			? `Tasks are refused: the latest rescan finds critical vulnerabilities in the ${image.image} image.`
-			: `Tasks are refused: no rescan report from the last 8 days covers the ${image.image} image${image.flag === "missing" ? "" : " (the latest is older)"}.`,
+			? `Tasks wait, queued, until the images are cleared: the latest rescan finds critical vulnerabilities in the ${image.image} image.`
+			: `Tasks wait, queued, until the images are cleared: no rescan report from the last 8 days covers the ${image.image} image${image.flag === "missing" ? "" : " (the latest is older)"}.`,
 		options: scan
-			? ["Rebuild the image from the base publisher's latest digest and a current package snapshot, then pin it", "Keep tasks refused until a fixed image is pinned"]
+			? ["Rebuild the image from the base publisher's latest digest and a current package snapshot, then pin it", "Keep tasks waiting until a fixed image is pinned"]
 			: ["Run the rescan workflow (rescan.yml) on main", "Find out why the scheduled rescan did not report, and re-enable its schedule if GitHub disabled it"],
 		recommendation: scan ? "Rebuild and pin the image." : "Run rescan.yml, then check that its weekly schedule is enabled.",
 		evidence: { flag: image.flag, critical: [...image.critical], report_scanned_at: image.scannedAt ?? null },

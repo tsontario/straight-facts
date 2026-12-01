@@ -156,7 +156,7 @@ Source: [`src/launcher/launcher.ts`](../src/launcher/launcher.ts) (`refuse` in `
 Appended when `launchTask` refuses a task, immediately before it throws. The sites are:
 
 - `halted`: a halt in the log covers the task's lane or repository, checked at the start; again after the rescan report is assessed, from the scopes of the halt file that `writeHaltFile` rewrites from the log; and a third time once omp in the sandbox has signalled it is ready. The third refusal comes after `sandbox.started` has been appended, and the sandbox is stopped before it is thrown.
-- `image_flagged`: after the image assessment, at least one of the two images the task would run (`sandbox`, `gateway`) is flagged.
+- `image_flagged`: the rescan report couldn't be looked for (`RescanUnreadable`: GitHub couldn't be reached, or refused the App's token); or, after the image assessment, at least one of the two images the task would run (`sandbox`, `gateway`) is flagged.
 - `deadline`: after the rescan and the halt-file rewrite, the session's deadline, its launch's start plus its minutes, has already passed.
 
 Actor: `control-plane`. Lane and task: both set.
@@ -164,7 +164,8 @@ Actor: `control-plane`. Lane and task: both set.
 | Field | Present | Holds |
 | --- | --- | --- |
 | `code` | always | `halted`, `image_flagged` or `deadline`. |
-| `images` | only when `code` is `image_flagged` | An array with one object for each flagged image, with `image` (`sandbox` or `gateway`), `reference` (the image reference), `flag` and `critical`. `flag` is `missing` if there is no usable rescan report or the report has no entry for that image and reference; `old` if the report's `scannedAt` is more than 8 days before now; `critical` if the report entry lists critical findings. They are checked in that order. `critical` is an array of strings, the entry's critical finding ids when `flag` is `critical`, and empty otherwise. |
+| `images` | only when `code` is `image_flagged` | An array with one object for each flagged image, with `image` (`sandbox` or `gateway`), `reference` (the image reference), `flag` and `critical`; empty when the report couldn't be looked for. `flag` is `missing` if there is no usable rescan report or the report has no entry for that image and reference; `old` if the report's `scannedAt` is more than 8 days before now; `critical` if the report entry lists critical findings. They are checked in that order. `critical` is an array of strings, the entry's critical finding ids when `flag` is `critical`, and empty otherwise. |
+| `unreadable` | only when the report couldn't be looked for | `true`. No interruption is made for it here; the orchestrator makes one once the report has stayed unreadable for 10 minutes. |
 
 ### `image.pin_stale`
 
@@ -182,24 +183,37 @@ Actor: `control-plane`. Lane and task: both set.
 
 ### `interruption.pending`
 
-Source: [`src/launcher/launcher.ts`](../src/launcher/launcher.ts) (`interruptOnce`, called by `launchTask` and `imagesFlagged`, and by the orchestrator's `#hold` in [`src/orchestrator/orchestrator.ts`](../src/orchestrator/orchestrator.ts)).
+Source: [`src/launcher/launcher.ts`](../src/launcher/launcher.ts) (`interruptOnce`, called by `launchTask`, `checkImages` and `interruptUnreadable`, and by the orchestrator's `#hold` in [`src/orchestrator/orchestrator.ts`](../src/orchestrator/orchestrator.ts)).
 
-Appended, unless the log already holds an `interruption.pending` event whose payload has the same `category`, `reference` and `flag` (absent on both but for a flagged image), for an image the rescan assessment flags or finds stale, and for the first `task.held` with code `lane_budget` of a lane's tasks, or with code `factory_budget` of any task. The launcher calls it for each stale image, and for each flagged image before the launch is refused; `imagesFlagged`, which the orchestrator calls before it starts sessions, at most once a minute, for each flagged image. The approvals channel later delivers it as an issue.
+Appended, unless the log already holds an `interruption.pending` event whose payload has the same `category`, `reference` and `flag` (absent on both but for a flagged image), for an image the rescan assessment flags or finds stale, for a rescan report that has stayed unreadable, and for the first `task.held` with code `lane_budget` of a lane's tasks, or with code `factory_budget` of any task. For a flagged image or an unreadable report, only the `interruption.pending` events after the latest `images.cleared` count, so each hold of the images interrupts once. The launcher calls it for each stale image, and for each flagged image before the launch is refused. The orchestrator calls `checkImages`, which does the same for each flagged image, while a task waits to start, at most once a minute; and `interruptUnreadable` once the report has been unreadable, at every check, for 10 minutes. The approvals channel later delivers it as an issue.
 
 Actor: `control-plane`. Lane and task: neither is set.
 
-The payload is the interruption's own fields with any undefined value left out. There are three shapes.
+The payload is the interruption's own fields with any undefined value left out. There are four shapes.
 
 | Field | Present | Holds |
 | --- | --- | --- |
 | `category` | always | `image_flagged`, `image_pin_stale` or `budget_hold`. |
-| `reference` | always | The image reference; for `budget_hold`, `lane:<lane id>` or `factory`. |
-| `flag` | only when `category` is `image_flagged` | `missing`, `old` or `critical`, as in `launch.refused`. |
-| `image` | unless `category` is `budget_hold` | `sandbox` or `gateway`. |
+| `reference` | always | The image reference; `rescan.yml` for an unreadable report; for `budget_hold`, `lane:<lane id>` or `factory`. |
+| `flag` | only when `category` is `image_flagged` | `missing`, `old` or `critical`, as in `launch.refused`; or `unreadable`. |
+| `image` | unless `category` is `budget_hold`, or `flag` is `unreadable` | `sandbox` or `gateway`. |
 | `decision` | always | Text stating the decision for the approver. |
-| `options` | always | An array of strings: two for an image, three for `budget_hold`. |
+| `options` | always | An array of strings: two for an image or an unreadable report, three for `budget_hold`. |
 | `recommendation` | always | Text. |
-| `evidence` | always | An object. For `image_flagged`: `flag`, `critical` (an array of strings, as above) and `report_scanned_at` (the report's `scannedAt`, or `null` if there is no report). For `image_pin_stale`: `age_days`, the same number as in `image.pin_stale`. For `budget_hold`: `remaining`, an object of `money_usd` and `tokens`, what remains of the lane's or the factory's budget after its spend and the running sessions' unspent budgets, negative when they promise more than remains; and `held`, the ids of the tasks held with that code, of the lane or of any lane. |
+| `evidence` | always | An object. For a flagged image: `flag`, `critical` (an array of strings, as above) and `report_scanned_at` (the report's `scannedAt`, or `null` if there is no report). For an unreadable report: `unreadable_minutes`, whole minutes since the first check that found it so. For `image_pin_stale`: `age_days`, the same number as in `image.pin_stale`. For `budget_hold`: `remaining`, an object of `money_usd` and `tokens`, what remains of the lane's or the factory's budget after its spend and the running sessions' unspent budgets, negative when they promise more than remains; and `held`, the ids of the tasks held with that code, of the lane or of any lane. |
+
+### `images.cleared`
+
+Source: [`src/launcher/launcher.ts`](../src/launcher/launcher.ts) (`recordImagesCleared`, called by the orchestrator's `refreshImages` in [`src/orchestrator/orchestrator.ts`](../src/orchestrator/orchestrator.ts)).
+
+Appended when an orchestrator's check finds that the latest rescan report clears both images, after its last check found them flagged or the report unreadable, or a launch was refused for them. Image interruptions are deduplicated only against those after it.
+
+Actor: `control-plane`. Lane and task: neither is set.
+
+| Field | Present | Holds |
+| --- | --- | --- |
+| `sandbox` | always | The sandbox image reference the report cleared. |
+| `gateway` | always | The gateway image reference the report cleared. |
 
 ### `sandbox.started`
 

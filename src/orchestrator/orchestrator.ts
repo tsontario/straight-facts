@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { taskQueue, type TaskQueue } from "../changes/tool";
 import type { JsonValue } from "../event-log/canonical-json";
 import { HaltState } from "../halt/halt";
-import { imagesFlagged, interruptOnce, launchTask, type ControlPlane, type Session, type SessionPurpose, type TaskSpec } from "../launcher/launcher";
+import { checkImages, interruptOnce, interruptUnreadable, launchTask, recordImagesCleared, type ControlPlane, type Session, type SessionPurpose, type TaskSpec } from "../launcher/launcher";
 import type { LaneCharter, Window } from "../model-proxy/budgets";
 import { Ledger } from "../model-proxy/ledger";
 import type { Amount } from "../model-proxy/policy";
@@ -35,11 +35,11 @@ import { recordedTasks, sessionMinutes, taskHistory, type RecordedTask, type Tas
  *      kind is no longer declared (`undeclared_kind`, L-0009 §1), its lane's or the
  *      factory's window has closed (`lane_window`, `factory_window`), or its sessions have
  *      used its deadline minutes (`deadline`, L-0027 §1);
- *    - while the orchestrator is stopping, or the latest rescan report read doesn't clear
- *      the images every session runs, starts nothing, and records nothing of the task's:
- *      it stays queued. The launcher's check, `imagesFlagged`, records a flagged image as
- *      an interruption, once per digest and condition. The report is read again at most
- *      every `imagesMs`, before a pass;
+ *    - while the orchestrator is stopping, or the last rescan report read didn't clear the
+ *      images every session runs, or couldn't be read, starts nothing, and records nothing
+ *      of the task's: it stays queued (`refreshImages` says what is recorded). The report
+ *      is read only while a task waits to start, at most every `imagesMs`; until the first
+ *      read, sessions start, and the launcher's own check still refuses a flagged image;
  *    - leaves it queued, after a session that failed or was lost, until a minute has
  *      passed since that session's end, or five after its second such session
  *      (`RETRY_DELAYS_MS`), so a passing outage doesn't spend its retries at once;
@@ -126,6 +126,8 @@ export const RETRY_DELAYS_MS: readonly number[] = [60_000, 5 * 60_000];
 const POLL_MS = 10_000;
 const APPROVALS_MS = 30_000;
 const IMAGES_MS = 60_000;
+/** How long the rescan report may stay unreadable before the approvers are told: a passing outage tells them nothing. */
+export const UNREADABLE_MS = 10 * 60_000;
 
 /** How long a task waits before its next session, after `failures` sessions that failed or were lost. */
 function retryDelay(failures: number): number {
@@ -142,6 +144,8 @@ export class Orchestrator {
 	#stopping = false;
 	/** Whether the latest rescan report read fails to clear the images; until one is read, not. */
 	#imagesFlagged = false;
+	/** When the rescan report was first found unreadable, in the run of checks that found it so; epoch milliseconds. */
+	#unreadableSince: number | undefined;
 
 	constructor(options: OrchestratorOptions) {
 		this.#options = options;
@@ -173,8 +177,9 @@ export class Orchestrator {
 		}
 	}
 
-	/** One pass over the queue: see the module's comment. */
-	pass(): void {
+	/** One pass over the queue: see the module's comment. Returns whether a task waits to start, so the images are worth checking. */
+	pass(): boolean {
+		let waits = false;
 		const { plane, lanes, limits, factory } = this.#options;
 		const now = this.#now();
 		for (const run of this.#running.values()) {
@@ -199,7 +204,9 @@ export class Orchestrator {
 				this.#close(task, closure);
 				continue;
 			}
-			if (this.#stopping || this.#imagesFlagged) continue;
+			if (this.#stopping) continue;
+			waits = true;
+			if (this.#imagesFlagged) continue;
 			// A session that failed or was lost is retried only once time has passed since it ended.
 			const last = history.sessions.at(-1)?.ended;
 			if (last !== undefined && (last.reason === "failed" || last.reason === "lost") && now.getTime() - last.at < retryDelay(history.failures)) continue;
@@ -228,17 +235,31 @@ export class Orchestrator {
 			this.#start(task, history, left, budget);
 		}
 		this.#settle();
+		return waits;
 	}
 
 	/**
 	 * Asks whether the latest rescan report clears the images every session runs
-	 * (`imagesFlagged` in the launcher, which records a flagged image as an interruption).
-	 * While it doesn't, no session starts: tasks stay queued rather than have each launch
-	 * refused.
+	 * (`checkImages` in the launcher, which records a flagged image as an interruption, once
+	 * per digest and condition since the images were last cleared). While it doesn't, no
+	 * session starts: tasks stay queued rather than have each launch refused. A report that
+	 * can't be looked for holds them too, and once that has lasted `UNREADABLE_MS` it is
+	 * an interruption of its own. A check that clears the images after a hold records
+	 * `images.cleared`, so the next hold interrupts again.
 	 */
 	async refreshImages(): Promise<void> {
-		const flagged = await imagesFlagged(this.#options.plane);
-		if (flagged !== this.#imagesFlagged) this.#options.say?.(flagged ? "orchestrator: the latest rescan report doesn't clear the images; no session starts until it does" : "orchestrator: the images are cleared; sessions start again");
+		const { plane } = this.#options;
+		const check = await checkImages(plane);
+		const now = this.#now().getTime();
+		if (check.state === "unreadable") {
+			this.#unreadableSince ??= now;
+			if (now - this.#unreadableSince >= UNREADABLE_MS) interruptUnreadable(plane.log, (now - this.#unreadableSince) / 60_000);
+		} else {
+			this.#unreadableSince = undefined;
+		}
+		const flagged = check.state !== "cleared";
+		if (!flagged && this.#imagesFlagged) recordImagesCleared(plane);
+		if (flagged !== this.#imagesFlagged) this.#options.say?.(flagged ? `orchestrator: the rescan report is ${check.state}; no session starts until it clears the images` : "orchestrator: the images are cleared; sessions start again");
 		this.#imagesFlagged = flagged;
 	}
 
@@ -251,19 +272,22 @@ export class Orchestrator {
 	async run(): Promise<void> {
 		await this.recover();
 		const say = (error: unknown): void => this.#options.say?.(`orchestrator: ${error instanceof Error ? error.message : String(error)}`);
-		const passNow = (): void => {
+		/** Passes over the queue; returns whether a task waits to start. */
+		const passNow = (): boolean => {
 			try {
-				this.pass();
+				return this.pass();
 			} catch (error) {
 				say(error);
+				return false;
 			}
 		};
 		let checking: Promise<void> | undefined;
 		let checkedAt = Number.NEGATIVE_INFINITY;
+		// Every pass runs at once, with what the last check found. The images are checked only
+		// while a task waits to start, at most every `imagesMs`, and the check makes a pass of
+		// its own when it is done.
 		const passing = (): void => {
-			// A check under way makes its own pass when it is done.
-			if (checking !== undefined) return;
-			if (Date.now() - checkedAt < (this.#options.imagesMs ?? IMAGES_MS)) return passNow();
+			if (!passNow() || checking !== undefined || Date.now() - checkedAt < (this.#options.imagesMs ?? IMAGES_MS)) return;
 			checkedAt = Date.now();
 			checking = this.refreshImages()
 				.catch(say)

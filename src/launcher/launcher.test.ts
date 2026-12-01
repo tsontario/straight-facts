@@ -15,8 +15,8 @@ import { loadPricePolicy, type Amount } from "../model-proxy/policy";
 import { ModelProxy, type ProxyTask } from "../model-proxy/proxy";
 import type { TaskKind } from "../tasks/taxonomy";
 import { isRecord } from "../util/guards";
-import { LaunchError, LaunchRefused, launchTask, type ControlPlane, type TaskSpec } from "./launcher";
-import type { ScanSummary } from "./rescan";
+import { LaunchError, LaunchRefused, launchTask, recordImagesCleared, type ControlPlane, type TaskSpec } from "./launcher";
+import { RescanUnreadable, type ScanSummary } from "./rescan";
 
 /** A runtime as `launchTask` takes it: this test may not import a runtime's module (boundary.test.ts). */
 type AgentRuntime = Parameters<typeof launchTask>[2];
@@ -192,6 +192,31 @@ describe("refusing a task before anything starts", () => {
 		for (const payload of interruptions) {
 			expect(structuredClone(payload)).toMatchObject({ decision: expect.any(String), options: expect.any(Array), recommendation: expect.any(String), evidence: expect.any(Object) });
 		}
+	});
+
+	test("interrupts again for the same image condition once the images were cleared in between", async () => {
+		const clean = cleanReport(references, new Date().toISOString());
+		const flagged = { ...clean, images: clean.images.map(image => ({ ...image, critical: image.image === "gateway" ? ["CVE-1"] : [] })) };
+		await launchTask(plane(flagged), spec).catch(() => {});
+		await launchTask(plane(flagged), spec).catch(() => {});
+		recordImagesCleared({ log, images: references });
+		await launchTask(plane(flagged), spec).catch(() => {});
+		expect(payloads(log, "interruption.pending").map(payload => (isRecord(payload) ? payload.flag : undefined))).toEqual(["critical", "critical"]);
+	});
+
+	test("refuses a task whose rescan report can't be looked for, interrupting no one about any image", async () => {
+		const unreadable: ControlPlane = {
+			...plane(undefined),
+			rescanReport: async () => {
+				throw new RescanUnreadable("GitHub can't be reached");
+			},
+		};
+		const refused = await launchTask(unreadable, spec).catch((error: unknown) => error);
+		expect(refused).toBeInstanceOf(LaunchRefused);
+		expect((refused as LaunchRefused).code).toBe("image_flagged");
+		expect(payloads(log, "launch.refused")).toEqual([{ code: "image_flagged", images: [], unreadable: true }]);
+		expect(payloads(log, "interruption.pending")).toEqual([]);
+		expect(registered).toEqual([]);
 	});
 
 	test("refuses a malformed task before checking anything", async () => {

@@ -5,7 +5,7 @@ import { join } from "node:path";
 import type { JsonValue } from "../event-log/canonical-json";
 import { EventLog, type LoggedEvent } from "../event-log/event-log";
 import { LaunchRefused, type ControlPlane, type RefusalCode, type Session, type StopReason, type TaskSpec } from "../launcher/launcher";
-import type { ScanSummary } from "../launcher/rescan";
+import { RescanUnreadable, type ScanSummary } from "../launcher/rescan";
 import type { LaneCharter, Window } from "../model-proxy/budgets";
 import type { Amount } from "../model-proxy/policy";
 import { loadTaxonomy, type Taxonomy } from "../tasks/taxonomy";
@@ -634,6 +634,120 @@ describe("the orchestrator, with sessions of its own making", () => {
 		expect(state("t-a")).toEqual({ state: "working" });
 	});
 
+	/** A report on both images the sessions run, scanned now, finding `critical` in the sandbox image. */
+	const report = (critical: readonly string[] = []): ScanSummary => ({
+		scannedAt: new Date().toISOString(),
+		images: (["sandbox", "gateway"] as const).map(image => ({ image, reference: plane.images[image], pinnedAt: new Date().toISOString(), critical: image === "sandbox" ? critical : [] })),
+	});
+	const imageInterruptions = (): unknown[] =>
+		[...log.read()].filter(event => event.type === "interruption.pending").map(event => (isRecord(event.payload) ? [event.payload.flag, event.payload.reference] : []));
+
+	test("interrupts once per hold of the images: a hold after the images were cleared interrupts again", async () => {
+		let latest = report(["CVE-1"]);
+		const o = orchestrator({ plane: { ...plane, rescanReport: async () => latest } });
+		await o.refreshImages();
+		await o.refreshImages();
+		expect(imageInterruptions()).toEqual([["critical", plane.images.sandbox]]);
+		latest = report();
+		await o.refreshImages();
+		await o.refreshImages();
+		expect([...log.read()].filter(event => event.type === "images.cleared").map(event => [event.actor, event.payload])).toEqual([["control-plane", { sandbox: plane.images.sandbox, gateway: plane.images.gateway }]]);
+		// The same finding on the same pins, later: the approvers hear of it again.
+		latest = report(["CVE-1"]);
+		await o.refreshImages();
+		expect(imageInterruptions()).toEqual([
+			["critical", plane.images.sandbox],
+			["critical", plane.images.sandbox],
+		]);
+	});
+
+	test("holds tasks while the rescan report can't be read, and tells the approvers only once that has lasted ten minutes", async () => {
+		let unreadable = true;
+		const o = orchestrator({
+			plane: {
+				...plane,
+				rescanReport: async () => {
+					if (unreadable) throw new RescanUnreadable("GitHub can't be reached");
+					return report();
+				},
+			},
+		});
+		task("t-a");
+		await o.refreshImages();
+		o.pass();
+		clock = new Date(START.getTime() + 9 * 60_000);
+		await o.refreshImages();
+		o.pass();
+		// A passing failure: held, and nothing said, nor any image claimed to be missing.
+		expect(started()).toEqual([]);
+		expect(imageInterruptions()).toEqual([]);
+		// It clears: the task starts.
+		unreadable = false;
+		await o.refreshImages();
+		await pass(o, "t-a");
+		expect(started()).toEqual(["t-a"]);
+		// A lasting failure, counted from its own first check: one interruption, with its own flag.
+		unreadable = true;
+		clock = new Date(START.getTime() + 20 * 60_000);
+		await o.refreshImages();
+		clock = new Date(START.getTime() + 29 * 60_000);
+		await o.refreshImages();
+		expect(imageInterruptions()).toEqual([]);
+		clock = new Date(START.getTime() + 30 * 60_000);
+		await o.refreshImages();
+		clock = new Date(START.getTime() + 45 * 60_000);
+		await o.refreshImages();
+		const interruptions = [...log.read()].filter(event => event.type === "interruption.pending").map(event => event.payload);
+		expect(structuredClone(interruptions)).toEqual([
+			{
+				category: "image_flagged",
+				reference: "rescan.yml",
+				flag: "unreadable",
+				decision: expect.stringContaining("hasn't been able to look for the rescan's report for 10 minutes"),
+				options: expect.any(Array),
+				recommendation: expect.any(String),
+				evidence: { unreadable_minutes: 10 },
+			},
+		]);
+	});
+
+	test("reads the rescan report only while a task waits to start, and goes on passing while a read is under way", async () => {
+		let reads = 0;
+		const read = Promise.withResolvers<void>();
+		const slow = Promise.withResolvers<ScanSummary>();
+		const o = orchestrator({
+			plane: {
+				...plane,
+				rescanReport: () => {
+					reads += 1;
+					read.resolve();
+					return slow.promise;
+				},
+			},
+			pollMs: 5,
+			imagesMs: 0,
+			approvalsMs: 60_000,
+		});
+		const running = o.run();
+		// The orchestrator looks at its empty queue on its own clock, so this waits on the clock:
+		// many passes go by, and none reads the report.
+		await Bun.sleep(100);
+		expect(reads).toBe(0);
+		task("t-a");
+		await read.promise;
+		// While that read hangs, passes still run: a task of a closed lane is closed.
+		task("t-late", "lane-0001");
+		for (let waited = 0; taskState(log, APPROVERS, "t-late")?.state !== "closed"; waited += 10) {
+			if (waited > 5_000) throw new Error("no pass ran while the read was under way");
+			await Bun.sleep(10);
+		}
+		expect(reads).toBe(1);
+		slow.resolve(report());
+		o.interrupt();
+		o.interrupt();
+		await running;
+	});
+
 	test("restarts after a crash: records each lost session, charging its minutes only to its last own event, and retries its task", async () => {
 		// A session the crashed orchestrator ran: its sandbox started, then two model calls.
 		task("t-lost", "lane-0002", undefined, 10);
@@ -729,7 +843,8 @@ describe("the orchestrator, with sessions of its own making", () => {
 		let drained = false;
 		void o.drained.then(() => (drained = true));
 		expect(o.interrupt()).toBe("stopping");
-		o.pass();
+		// A queued task doesn't count as waiting to start, so nothing reads the rescan report.
+		expect(o.pass()).toBe(false);
 		await end("t-running", "exited");
 		o.pass();
 		// The session ended by itself and its task is queued for a retry, but nothing starts.

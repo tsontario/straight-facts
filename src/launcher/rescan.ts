@@ -7,9 +7,9 @@ import { isRecord } from "../util/guards";
 /**
  * The launcher's image gate (decision 0002 §6). Before each task it reads the scheduled
  * rescan's latest report, not the run's pass or fail status, for both images the task
- * would run. A report that is missing, unreadable or more than 8 days old flags both
- * images as critical: the scheduled workflow can be disabled, and an old clean report
- * proves nothing.
+ * would run. A report that is missing or more than 8 days old flags both images as
+ * critical, and one that can't be looked for at all refuses the task too: the scheduled
+ * workflow can be disabled, and an old clean report proves nothing.
  */
 
 /** A report older than this flags every image. */
@@ -73,24 +73,38 @@ export function parseRescanReport(value: unknown): ScanSummary | undefined {
 	return { scannedAt: value.scannedAt, images };
 }
 
+/** The rescan's report couldn't be looked for: GitHub couldn't be reached, or refused the App's token. */
+export class RescanUnreadable extends Error {
+	override readonly name = "RescanUnreadable";
+}
+
 /**
  * The report from the latest completed rescan of main, read as the factory's GitHub App
  * (artifacts can't be downloaded anonymously). Undefined, which the gate treats as a
- * missing report, when that run left none because it could not finish its scans, or when
- * the report can't be fetched at all.
+ * missing report, when there is no such run, or the run left no report because it could
+ * not finish its scans, or its report can't be read. Throws `RescanUnreadable` when the
+ * runs can't be listed at all.
+ * - Limit: a download that fails for GitHub's sake, after the listing worked, counts as
+ *   a missing report, as a run without one does.
  */
 export async function fetchRescanReport(): Promise<ScanSummary | undefined> {
 	const dir = await mkdtemp(join(tmpdir(), "sf-rescan-"));
 	try {
-		const runs = await exec(["scripts/as-factory.sh", "gh", "api", `repos/${SOURCE_REPO}/actions/workflows/rescan.yml/runs?branch=main&status=completed&per_page=1`]);
-		if (runs.code !== 0) return undefined;
-		const listed: unknown = JSON.parse(runs.stdout);
+		let listed: unknown;
+		try {
+			const runs = await exec(["scripts/as-factory.sh", "gh", "api", `repos/${SOURCE_REPO}/actions/workflows/rescan.yml/runs?branch=main&status=completed&per_page=1`]);
+			if (runs.code !== 0) throw new RescanUnreadable(`listing the rescan's runs failed (exit ${runs.code})`);
+			listed = JSON.parse(runs.stdout);
+		} catch (error) {
+			throw error instanceof RescanUnreadable ? error : new RescanUnreadable(`listing the rescan's runs failed: ${error instanceof Error ? error.message : String(error)}`);
+		}
 		const run = isRecord(listed) && Array.isArray(listed.workflow_runs) ? listed.workflow_runs[0] : undefined;
 		if (!isRecord(run) || typeof run.id !== "number" || run.path !== ".github/workflows/rescan.yml" || run.head_branch !== "main") return undefined;
-		const download = await exec(["scripts/as-factory.sh", "gh", "run", "download", String(run.id), "--repo", SOURCE_REPO, "--name", "rescan-report", "--dir", dir]);
-		if (download.code !== 0) return undefined;
+		const download = await exec(["scripts/as-factory.sh", "gh", "run", "download", String(run.id), "--repo", SOURCE_REPO, "--name", "rescan-report", "--dir", dir]).catch(() => undefined);
+		if (download?.code !== 0) return undefined;
 		return parseRescanReport(JSON.parse(await Bun.file(join(dir, "rescan-report.json")).text()));
-	} catch {
+	} catch (error) {
+		if (error instanceof RescanUnreadable) throw error;
 		return undefined;
 	} finally {
 		await rm(dir, { recursive: true, force: true });
