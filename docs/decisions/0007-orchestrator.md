@@ -99,7 +99,7 @@ The criterion-1 runs of 2026-11-30, on `claude-sonnet-5-5` [RUNS]:
 | submitted | `change.submitted` by the control plane, then `task.session_ended` |
 | gating | the gates of §4 running on the submitted head |
 | verifying | `verification.started` |
-| done | `task.verified`, for the branch's current head |
+| done | `task.verified`, for the branch's current head, while no later gate result or verdict on that head failed: one that did puts the task back to submitted |
 | closed | `task.closed`, with `outcome`: `merged`, or `not_done` and a reason |
 
 - **Sessions.** A task has at most one session at a time, numbered from 1. Each runs through the launcher, under the task's id, and records `task.session_started` with its number, its purpose and the minutes it may use, and `task.session_ended` with its reason, its pull request, and the minutes it used. These replace `task.run_ended`. Purposes:

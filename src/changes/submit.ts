@@ -6,7 +6,7 @@ import type { EventLog } from "../event-log/event-log";
 import { FACTORY_BOT } from "../control-plane/identity";
 import { CodeownersError, protectedCore } from "../control-plane/codeowners";
 import { HaltState } from "../halt/halt";
-import { titleLinks } from "../read-model/history";
+import { CARRIED_FILE, titleLinks } from "../read-model/history";
 import { writesAllowed, type TaskKind } from "../tasks/taxonomy";
 import type { ControlClone } from "./clone";
 import { GitError, GitOutputLimit } from "./git";
@@ -44,7 +44,8 @@ import type { Scanner } from "./scan";
  *    the protected core from the base commit, so a task can't widen it by editing
  *    `CODEOWNERS`. A merge's change is measured from its parent on `main`, else its parent
  *    on the task's branch, else its first parent. No task may change CI workflows or
- *    actions, which run on its pull request before anyone reviews it;
+ *    actions, which run on its pull request before anyone reviews it, nor
+ *    `lanes/carried.toml`, the approver's record of how merged work links;
  * 4. empties every lockfile tarball URL on the gateway's npm endpoint, as bun records a
  *    package from the default registry, in a commit of its own, and refuses a package file
  *    that still names the gateway;
@@ -237,6 +238,7 @@ export async function submitWork(context: SubmitContext, submission: Submission)
 		const paths = await changedPaths(clone, changes, netBase, incoming);
 		const forbidden = forbiddenPaths(task.kind, paths, isProtected);
 		if (forbidden?.code === "workflows") return refuse("workflows", `no task may change CI workflows or actions: ${forbidden.paths.join(", ")}`);
+		if (forbidden?.paths.includes(CARRIED_FILE)) return refuse("writes", `no task may change ${CARRIED_FILE}: it is the approver's record of how merged work links to criteria and steps (decision 0005 §6)`);
 		if (forbidden) return refuse("writes", `a ${task.kind.name} task may not change: ${forbidden.paths.join(", ")}`);
 
 		const changed = new Set(paths);
@@ -316,12 +318,14 @@ export async function protectedCoreAt(clone: ControlClone, base: string): Promis
 
 /**
  * The paths of a change that a task of `kind` may not make: any CI workflow or action,
- * which no task may change, else any outside the kind's `writes`; undefined if there are none.
+ * which no task may change, else any outside the kind's `writes`, and `lanes/carried.toml`,
+ * the approver's record of how merged work links, which no task may change either;
+ * undefined if there are none.
  */
 export function forbiddenPaths(kind: TaskKind, paths: readonly string[], isProtected: (path: string) => boolean): { readonly code: "workflows" | "writes"; readonly paths: string[] } | undefined {
 	const workflows = paths.filter(isWorkflowPath);
 	if (workflows.length > 0) return { code: "workflows", paths: workflows };
-	const outside = paths.filter(path => !writesAllowed(kind, [path], isProtected));
+	const outside = paths.filter(path => path === CARRIED_FILE || !writesAllowed(kind, [path], isProtected));
 	return outside.length > 0 ? { code: "writes", paths: outside } : undefined;
 }
 

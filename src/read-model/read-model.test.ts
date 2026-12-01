@@ -68,13 +68,14 @@ const t2: TaskTag = {
 };
 
 /** A criterion from a checkout with no git history: no pull request is known, and no task serves it. */
-const unknown = (number: number, title: string, text: string): LaneLine["criteria"][number] => ({ number, title, text, status: NOT_RECORDED, met: NOT_RECORDED, decisions: [], pullRequests: [], tasks: [] });
-const noProgress = { notStarted: 0, inProgress: 0, built: 0, notRecorded: 0, met: NOT_RECORDED } as const;
+const unknown = (number: number, title: string, text: string): LaneLine["criteria"][number] => ({ number, title, text, status: NOT_RECORDED, met: NOT_RECORDED, decisions: [], pullRequests: [], tasks: [], problems: [] });
+const noProgress = { notStarted: 0, inProgress: 0, built: 0, notRecorded: 0, laneClosed: 0, met: NOT_RECORDED } as const;
 
 const laneA: LaneLine = {
 	id: "lane-a",
 	title: "Alpha",
 	status: "open",
+	closed: null,
 	priority: 1,
 	lamp: {
 		color: "blue",
@@ -103,6 +104,7 @@ const laneB: LaneLine = {
 	id: "lane-b",
 	title: "Beta",
 	status: "open",
+	closed: null,
 	priority: 2,
 	lamp: {
 		color: "red",
@@ -141,6 +143,8 @@ const laneC: LaneLine = {
 	id: "lane-c",
 	title: "Gamma",
 	status: "closed",
+	// Closed, its charter gives no closed date.
+	closed: NOT_RECORDED,
 	priority: 3,
 	lamp: { color: "white", reasons: [] },
 	quiet: true,

@@ -5,6 +5,8 @@ import type { Amount } from "../model-proxy/policy";
 import type { TaskState } from "../orchestrator/state";
 import {
 	LAMP_WORDS,
+	criterionStatusWords,
+	laneClosedWords,
 	NOT_RECORDED,
 	OFF_THE_LINE,
 	type BudgetGauge,
@@ -84,7 +86,7 @@ const PULL_REQUEST_NUMBER = /\/pull\/(\d+)$/;
 /** Merged pull requests a criterion shows before the rest fold away. */
 const PULL_REQUESTS_SHOWN = 4;
 /** A criterion's status as its stamp says it, and the class that draws it. */
-const STATUS_CLASS: Readonly<Record<string, string>> = { built: "status-built", "in progress": "status-progress", "not started": "status-none" };
+const STATUS_CLASS: Readonly<Record<string, string>> = { built: "status-built", "in progress": "status-progress", "not started": "status-none", "lane closed": "status-none" };
 /** A verdict's value for a criterion or a gate, as its stamp says it. */
 const VERDICT_WORDS: Readonly<Record<string, string>> = { met: "met", not_met: "not met", not_checkable: "not checkable", passed: "passed", failed: "failed" };
 
@@ -109,7 +111,7 @@ export function visionPage(frame: Frame, vision: VisionProjection): Html {
 		${
 			vision.problems.length === 0
 				? undefined
-				: html`<h2 class="section-title">Links that don't resolve</h2><article class="card"><ul class="reasons">${vision.problems.map(problem => html`<li>${lampMark("amber")}<span><span class="mono">#${problem.pullRequest}</span> ${problem.problem}</span></li>`)}</ul></article>`
+				: html`<h2 class="section-title">Links that don't resolve</h2><article class="card"><ul class="reasons">${vision.problems.map(problem => html`<li>${lampMark("amber")}<span>${problem.pullRequest === 0 ? undefined : html`<span class="mono">#${problem.pullRequest}</span> `}${problem.problem}</span></li>`)}</ul></article>`
 		}`;
 	return layout(frame, "vision", "Vision", body, command(["vision"], frame.at), true);
 }
@@ -144,7 +146,7 @@ export function lanePage(frame: Frame, projection: LaneProjection): Html {
 				<h3>Goal</h3>
 				${charter.goal === NOT_RECORDED ? html`<p>${nr()}</p>` : html`<div class="md">${markdown(charter.goal)}</div>`}
 				<h3>Success criteria</h3>
-				${line.criteria.length === 0 ? html`<p>${nr()}</p>` : html`<ol class="vcriteria">${line.criteria.map(criterion => criterionBlock(frame, criterion, true))}</ol>`}
+				${line.criteria.length === 0 ? html`<p>${nr()}</p>` : html`<ol class="vcriteria">${line.criteria.map(criterion => criterionBlock(frame, line, criterion, true))}</ol>`}
 				<h3>Scope</h3>
 				${charter.scope === NOT_RECORDED ? html`<p>${nr()}</p>` : html`<div class="md">${markdown(charter.scope)}</div>`}
 			</article>
@@ -488,7 +490,7 @@ function visionLane(frame: Frame, line: LaneLine, withHead: boolean): Html {
 				: undefined
 		}
 		${progressStrip(line)}
-		${line.criteria.length === 0 ? html`<p class="faint">The charter numbers no success criteria: ${nr()}.</p>` : html`<ol class="vcriteria">${line.criteria.map(criterion => criterionBlock(frame, criterion, false))}</ol>`}
+		${line.criteria.length === 0 ? html`<p class="faint">The charter numbers no success criteria: ${nr()}.</p>` : html`<ol class="vcriteria">${line.criteria.map(criterion => criterionBlock(frame, line, criterion, false))}</ol>`}
 		${line.upkeep.length === 0 ? undefined : html`<p class="faint upkeep">Upkeep, serving no criterion: ${line.upkeep.map(id => html`<a class="mono" href="${href(roomPath("task", id), frame.at)}">${id}</a> `)}</p>`}
 		${line.servesNotRecorded.length === 0 ? undefined : html`<p class="faint upkeep">Serves ${nr()}, recorded before <code>serves</code>: ${line.servesNotRecorded.map(id => html`<a class="mono" href="${href(roomPath("task", id), frame.at)}">${id}</a> `)}</p>`}
 	</article>`;
@@ -504,7 +506,7 @@ function progressStrip(line: LaneLine): Html {
 	const { progress } = line;
 	const part = (count: number, word: string, kind: string): Fragment => (count === 0 ? undefined : html`<span class="tally ${kind}"><span class="tally-n">${count}</span> ${word}</span>`);
 	return html`<div class="progress-strip">
-		${part(progress.built, "built", "status-built")}${part(progress.inProgress, "in progress", "status-progress")}${part(progress.notStarted, "not started", "status-none")}${part(progress.notRecorded, NOT_RECORDED, "status-none")}
+		${part(progress.built, "built", "status-built")}${part(progress.inProgress, "in progress", "status-progress")}${part(progress.notStarted, "not started", "status-none")}${part(progress.notRecorded, NOT_RECORDED, "status-none")}${line.closed === null ? undefined : part(progress.laneClosed, laneClosedWords(line.closed), "status-none")}
 		<span class="tally status-met">met: ${progress.met} <span class="faint">· the approver attests it</span></span>
 	</div>`;
 }
@@ -516,14 +518,16 @@ function progressText(line: LaneLine): string {
 		[progress.inProgress, "in progress"],
 		[progress.notStarted, "not started"],
 		[progress.notRecorded, NOT_RECORDED],
+		[progress.laneClosed, line.closed === null ? "" : laneClosedWords(line.closed)],
 	] as const;
 	const counted = parts.filter(([count]) => count > 0).map(([count, word]) => `${count} ${word}`);
 	return `${line.criteria.length} criteria: ${counted.length === 0 ? "none" : counted.join(", ")}; met: ${progress.met}`;
 }
 
 /** One criterion: its number, title and stamps, and the evidence under it. On the Lane page, its whole text as well. */
-function criterionBlock(frame: Frame, criterion: CriterionProgress, whole: boolean): Html {
+function criterionBlock(frame: Frame, line: LaneLine, criterion: CriterionProgress, whole: boolean): Html {
 	const status = criterion.status;
+	const stamp = criterionStatusWords(line.closed, status);
 	const shownPrs = criterion.pullRequests.slice(0, PULL_REQUESTS_SHOWN);
 	const morePrs = criterion.pullRequests.slice(PULL_REQUESTS_SHOWN);
 	const prItem = (pr: CriterionProgress["pullRequests"][number]): Html =>
@@ -533,7 +537,7 @@ function criterionBlock(frame: Frame, criterion: CriterionProgress, whole: boole
 		<div class="vc-head">
 			<span class="vc-n">${criterion.number}</span>
 			<span class="vc-title">${whole ? html`<span class="md">${markdown(criterion.text)}</span>` : criterion.title}</span>
-			<span class="vc-stamps"><span class="stamp ${status === NOT_RECORDED ? "stamp-dashed" : (STATUS_CLASS[status] ?? "")}">${status}</span><span class="stamp stamp-dashed" title="No charter records a criterion as met: the approver attests it (L-0008 §4)">met: ${criterion.met}</span></span>
+			<span class="vc-stamps"><span class="stamp ${status === NOT_RECORDED ? "stamp-dashed" : (STATUS_CLASS[status] ?? "")}">${stamp}</span><span class="stamp stamp-dashed" title="No charter records a criterion as met: the approver attests it (L-0008 §4)">met: ${criterion.met}</span></span>
 		</div>
 		${
 			empty

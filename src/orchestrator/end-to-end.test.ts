@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { channelState, syncChannel } from "../approvals/channel";
@@ -16,6 +16,9 @@ import type { ScanSummary } from "../launcher/rescan";
 import type { LaneCharter } from "../model-proxy/budgets";
 import { loadPricePolicy, type Amount } from "../model-proxy/policy";
 import { ModelProxy } from "../model-proxy/proxy";
+import { loadCheckout } from "../read-model/checkout";
+import { stationsInTurn, taskAtEachEvent, writeCheckout, type TaskAtEvent } from "../read-model/test-support";
+import { OFF_THE_LINE } from "../read-model/types";
 import { loadTaxonomy } from "../tasks/taxonomy";
 import { isRecord } from "../util/guards";
 import { followTask, summary, type FollowResult } from "./follow";
@@ -110,14 +113,16 @@ describe.skipIf(!dockerAvailable)("tasks run by the orchestrator through the con
 	const raises: { task: string; add: Amount }[] = [];
 	let pullRequests = 0;
 	let verifier: VerifierPolicy;
-	/** The tasks whose heads GitHub Actions' secret-scan passes; every other head's check runs are still to come. */
+	/** The tasks whose heads GitHub Actions' secret-scan passes, or fails; every other head's check runs are still to come. */
 	const passing = new Set<string>();
+	const failing = new Set<string>();
 	/** The comments the factory's App posted on pull requests. */
 	const comments: { readonly pullRequest: string; readonly body: string }[] = [];
-	/** GitHub, as the orchestrator reads it: check runs of the heads of `passing` tasks, the pull request's text as the doer wrote it, and comments. */
+	/** GitHub, as the orchestrator reads it: check runs of the heads of `passing` and `failing` tasks, the pull request's text as the doer wrote it, and comments. */
 	const fakeGitHub: PullRequests = {
 		checkRuns: async head => {
 			const submitted = (id: string): boolean => (log ? [...log.readTask(id)] : []).some(event => event.type === "change.submitted" && isRecord(event.payload) && event.payload.commit === head);
+			if ([...failing].some(submitted)) return [{ id: 1, name: "secret-scan", status: "completed", conclusion: "failure" }];
 			return [...passing].some(submitted) ? [{ id: 1, name: "secret-scan", status: "completed", conclusion: "success" }] : [];
 		},
 		text: async () => SUBMISSION,
@@ -269,6 +274,26 @@ describe.skipIf(!dockerAvailable)("tasks run by the orchestrator through the con
 		if (result === undefined) throw new Error("the orchestrator stopped");
 		return result;
 	};
+	/** Waits until the task's state is `state`, as the orchestrator moves it: a real orchestrator, driving containers, so it is polled, not timed. */
+	const until = async (taskId: string, state: string): Promise<void> => {
+		for (let waited = 0; taskState(plane.log, plane.approvers, taskId)?.state !== state; waited += 200) {
+			if (waited > 300_000) throw new Error(`the task never reached ${state}: ${JSON.stringify(taskState(plane.log, plane.approvers, taskId))}`);
+			await Bun.sleep(200);
+		}
+	};
+	/**
+	 * The task as the console's read model shows it after each event the run recorded of it:
+	 * the log the orchestrator wrote, replayed to each of those events (decision 0005 step 3).
+	 */
+	const shown = async (taskId: string): Promise<TaskAtEvent[]> => {
+		const root = join(dir ?? tmpdir(), "checkout");
+		if (!existsSync(root)) writeCheckout(root);
+		// The roster the run's tasks were recorded under.
+		const checkout = { ...(await loadCheckout(root)), approvers: plane.approvers };
+		return taskAtEachEvent(join(dir ?? tmpdir(), "events.sqlite"), checkout, taskId);
+	};
+	/** A doer that commits the docs and submits them for its first session, and does nothing in its rework. */
+	const firstSessionOnly = committer(text => text.includes("## Acceptance criteria") && !text.includes("rework session"));
 
 	test("runs two recorded tasks at once, end to end: recorded, started, submitted through the shared clone, each step an event", async () => {
 		const ids = [`e2e-a-${process.pid}`, `e2e-b-${process.pid}`];
@@ -486,10 +511,7 @@ describe.skipIf(!dockerAvailable)("tasks run by the orchestrator through the con
 		passing.add(taskId);
 		const result = await run(taskId);
 		expect(result.outcome).toBe("submitted");
-		for (let waited = 0; taskState(plane.log, plane.approvers, taskId)?.state !== "done"; waited += 200) {
-			if (waited > 300_000) throw new Error(`the task was never done: ${JSON.stringify(taskState(plane.log, plane.approvers, taskId))}`);
-			await Bun.sleep(200);
-		}
+		await until(taskId, "done");
 		const head = sh(remote, ["rev-parse", `refs/heads/sf/${taskId}`]);
 		expect(recorded("gate.result", taskId)).toEqual([{ head, gate: "secret-scan", result: "passed", conclusion: "success" }]);
 		const [started] = recorded("verification.started", taskId);
@@ -516,5 +538,58 @@ describe.skipIf(!dockerAvailable)("tasks run by the orchestrator through the con
 		expect(recorded("task.verified", taskId)).toEqual([{ head, verification: 1 }]);
 		expect(recorded("verification.ended", taskId).map(payload => isRecord(payload) && payload.reason)).toEqual(["verdict"]);
 		for (const id of [taskId, `${taskId}--v1`, `${taskId}--v1--r1`]) expect(containers(id)).toBe("");
+		// The console shows the task at each station in turn, replaying the log the run recorded, and done only at the end.
+		const steps = await shown(taskId);
+		expect(stationsInTurn(steps)).toEqual(["Orders", "Cells", "Gates", "Assay", "Dock"]);
+		const verified = events(taskId).find(event => event.type === "task.verified")?.seq ?? 0;
+		expect(steps.filter(step => step.state === "done").map(step => step.seq)).toEqual(steps.filter(step => step.seq >= verified).map(step => step.seq));
+	}, 600_000);
+
+	test("a task whose gate failed is never shown done: at no event of its run is it at the Dock", async () => {
+		const taskId = `gate-fails-${process.pid}`;
+		script = firstSessionOnly;
+		failing.add(taskId);
+		expect((await run(taskId)).outcome).toBe("submitted");
+		await until(taskId, "closed");
+		// Its rework submitted nothing, so it closed: never done.
+		expect(taskState(plane.log, plane.approvers, taskId)).toEqual({ state: "closed", outcome: "not_done", reason: "no_submission" });
+		expect(recorded("gate.result", taskId).map(payload => isRecord(payload) && payload.result)).toEqual(["failed"]);
+		const steps = await shown(taskId);
+		expect(steps.filter(step => step.state === "done" || step.station === "Dock")).toEqual([]);
+		// To its gates, back to its cell for the rework, and off the line.
+		expect(stationsInTurn(steps).slice(0, 3)).toEqual(["Orders", "Cells", "Gates"]);
+		expect(stationsInTurn(steps).at(-1)).toBe(OFF_THE_LINE);
+		expect(containers(taskId)).toBe("");
+	}, 600_000);
+
+	test("a task whose verdict failed is never shown done: at no event of its run is it at the Dock", async () => {
+		const taskId = `verdict-fails-${process.pid}`;
+		const verifierAt = verifierModel(verifier, model);
+		script = (turn, request) => {
+			if (request.model !== verifierAt) return firstSessionOnly(turn);
+			if (turn.result?.tool === "submit_verdict") return { type: "text", text: turn.result.isError ? `Refused: ${turn.result.text}` : "Done." };
+			if (turn.text?.includes("## Acceptance criteria")) {
+				return {
+					type: "tool_use",
+					name: "submit_verdict",
+					input: {
+						criteria: [{ criterion: 1, value: "not_met", reasons: "docs/hand-run.md doesn't say how to run a task by hand.", evidence: "Read docs/hand-run.md." }],
+						gates: [{ gate: "independent-verifier", value: "passed", reasons: "Judged against the criterion.", evidence: "The file." }],
+					},
+				};
+			}
+			return { type: "text", text: "Nothing more." };
+		};
+		passing.add(taskId);
+		expect((await run(taskId)).outcome).toBe("submitted");
+		await until(taskId, "closed");
+		expect(taskState(plane.log, plane.approvers, taskId)).toEqual({ state: "closed", outcome: "not_done", reason: "no_submission" });
+		expect(recorded("verification.verdict", taskId).map(payload => isRecord(payload) && payload.outcome)).toEqual(["fail"]);
+		const steps = await shown(taskId);
+		expect(steps.filter(step => step.state === "done" || step.station === "Dock")).toEqual([]);
+		// Through its gates to the assay, back to its cell for the rework, and off the line.
+		expect(stationsInTurn(steps).slice(0, 4)).toEqual(["Orders", "Cells", "Gates", "Assay"]);
+		expect(stationsInTurn(steps).at(-1)).toBe(OFF_THE_LINE);
+		for (const id of [taskId, `${taskId}--v1`]) expect(containers(id)).toBe("");
 	}, 600_000);
 });

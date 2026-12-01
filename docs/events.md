@@ -443,7 +443,7 @@ Appended each time `submitWork` refuses a submission, whatever the reason; a ref
 - `headers`: a judged commit has a header other than tree, parent, author and committer.
 - `codeowners`: the base commit's `CODEOWNERS` can't be read exactly.
 - `workflows`: a judged commit or the net change touches a CI workflow or action.
-- `writes`: a judged commit or the net change touches a path outside what the task's kind may write.
+- `writes`: a judged commit or the net change touches a path outside what the task's kind may write, or `lanes/carried.toml`, the approver's record of how merged work links (decision 0005 §6), which no task may change.
 - `lockfile`: a changed package file still names the sandbox's gateway.
 - `secret`: the scanner found a secret or personal data in the commits' changes or file names, in their messages, identities or headers, or in the pull request's title or body.
 - `not_fast_forward`: the task's branch exists and is not an ancestor of the commit to push.

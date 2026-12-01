@@ -11,10 +11,10 @@ import { isRecord } from "../util/guards";
  * | queued    | `task.recorded` by an approver on the roster; and `task.session_ended` with no submission in that session, until the orchestrator starts the next session or records `task.closed` |
  * | held      | `task.held`, with its `code` |
  * | working   | `task.session_started` with `role: "doer"`, or, for an older hand run, which recorded no session, the task's `sandbox.started` while it is queued |
- * | submitted | `change.submitted` by the control plane, then `task.session_ended`; and, once done, a control-plane push that moves the branch's head (`change.pushed`, `change.submitted`, `change.synced`), whose new head awaits its gates |
+ * | submitted | `change.submitted` by the control plane, then `task.session_ended`; and, once done, a control-plane push that moves the branch's head (`change.pushed`, `change.submitted`, `change.synced`), whose new head awaits its gates, or a `gate.result` or `verification.verdict` on the verified head that didn't pass |
  * | gating    | a `gate.result` while submitted, or while held: a gate wait a halt held is read again once the halt is lifted (§6), and nothing records the lift |
  * | verifying | `verification.started` |
- * | done      | `task.verified` whose `head` is the branch's current head: the newest commit of the task's control-plane `change.pushed`, `change.submitted` or `change.synced` |
+ * | done      | `task.verified` whose `head` is the branch's current head: the newest commit of the task's control-plane `change.pushed`, `change.submitted` or `change.synced`; while no later `gate.result` or `verification.verdict` on that head failed |
  * | closed    | `task.closed`, with `outcome` `merged`, or `not_done` and a `reason` |
  *
  * The hand-run command, `src/launcher/run.ts` until the orchestrator replaced it, recorded
@@ -70,6 +70,9 @@ export function taskState(log: EventSource, approvers: ReadonlySet<string>, task
 			// Done holds for the head verified: a new head awaits its gates again.
 			if (state.state === "done") state = { state: "submitted" };
 		}
+		// Done holds only while every check on the head passes: a later failure on it is not done.
+		const failedOnHead = head !== undefined && payload.head === head && ((event.type === "gate.result" && payload.result !== "passed") || (event.type === "verification.verdict" && payload.outcome !== "pass"));
+		if (state.state === "done" && failedOnHead) state = { state: "submitted" };
 		switch (event.type) {
 			case "task.held":
 				if (typeof payload.code === "string" && HOLD_CODES.includes(payload.code)) state = { state: "held", code: payload.code as HoldCode };

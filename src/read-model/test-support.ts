@@ -1,6 +1,10 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { EventLog, type EventInput } from "../event-log/event-log";
+import type { Checkout } from "./checkout";
+import { readLog } from "./log";
+import { task } from "./projections";
+import { NOT_RECORDED } from "./types";
 
 /**
  * For tests: a checkout with three lanes, and a log recorded through `EventLog` with the
@@ -381,4 +385,30 @@ export function recordLog(path: string, events: readonly EventInput[] = EVENTS):
 	} finally {
 		log.close();
 	}
+}
+
+/** A task as the read model shows it once an event naming it, or its verifier's sessions and runs, is recorded. */
+export interface TaskAtEvent {
+	readonly seq: number;
+	readonly state: string;
+	readonly station: string;
+}
+
+/**
+ * The task `id`'s state and station after each event of the log at `path` that names it or
+ * a verifier session or run of it, replaying the log up to that event: what a surface shows
+ * at each step of a run, as the orchestrator recorded it.
+ */
+export function taskAtEachEvent(path: string, checkout: Checkout, id: string): TaskAtEvent[] {
+	return readLog(path)
+		.events.filter(event => event.task === id || event.task?.startsWith(`${id}--`))
+		.map(event => {
+			const view = task({ log: readLog(path, event.seq), checkout, asOf: new Date(event.ts) }, id);
+			return { seq: event.seq, state: view.state === NOT_RECORDED ? NOT_RECORDED : view.state.state, station: view.station };
+		});
+}
+
+/** The stations in the order a task reached them: each station once per arrival. */
+export function stationsInTurn(steps: readonly TaskAtEvent[]): string[] {
+	return steps.map(step => step.station).filter((station, index, all) => station !== all[index - 1]);
 }

@@ -142,7 +142,11 @@ export function vision(input: ReadModelInput): VisionProjection {
 		history: history === NOT_RECORDED ? NOT_RECORDED : { ref: history.ref, head: history.head, commits: history.commits, pullRequests: pullRequests.length },
 		lanes,
 		unlinked: pullRequests.filter(pr => !linked.has(pr.number)).map(pr => ({ number: pr.number, title: pr.title, date: pr.date })),
-		problems: [...pullRequests.flatMap(pr => linkProblems(checkout, pr).map(problem => ({ pullRequest: pr.number, problem }))), ...checkout.historyProblems],
+		problems: [
+			...pullRequests.flatMap(pr => linkProblems(checkout, pr).map(problem => ({ pullRequest: pr.number, problem }))),
+			...lanes.flatMap(line => line.criteria.flatMap(criterion => criterion.problems.map(problem => ({ pullRequest: 0, problem: `${line.id} criterion ${criterion.number}: ${problem}` })))),
+			...checkout.historyProblems,
+		],
 	};
 }
 
@@ -418,11 +422,13 @@ function laneLine(replay: Replay, charter: CharterFile): LaneLine {
 	];
 	const laneLamp = lamp(reasons);
 	const tags = views.map(view => view.tag);
-	const criteria = laneCriteria(replay.input.checkout, charter, tags);
+	const closed = front.status === "closed";
+	const criteria = laneCriteria(replay.input.checkout, charter, tags, closed);
 	return {
 		id: charter.id,
 		title: text(front.title),
 		status: text(front.status),
+		closed: closed ? text(front.closed) : null,
 		priority: typeof front.priority === "number" ? front.priority : NOT_RECORDED,
 		lamp: laneLamp,
 		quiet: laneLamp.color === "white" || laneLamp.color === "green",
@@ -442,13 +448,15 @@ function laneLine(replay: Replay, charter: CharterFile): LaneLine {
 /**
  * Each of the charter's criteria with the work linked to it: the merged pull requests whose
  * `Serves` lines name it or that build a step of a decision it names, and the tasks whose
- * records name it. Never `met`: only the approver attests that (L-0008 §4).
+ * records name it. Never `met`: only the approver attests that (L-0008 §4). A closed lane's
+ * criteria are `lane closed`: work linked or not, a status derived from it would say what
+ * the charter's closing doesn't.
  */
-function laneCriteria(checkout: Checkout, charter: CharterFile, tags: readonly TaskTag[]): CriterionProgress[] {
+function laneCriteria(checkout: Checkout, charter: CharterFile, tags: readonly TaskTag[], closed: boolean): CriterionProgress[] {
 	const history = checkout.history;
 	const pullRequests = history === NOT_RECORDED ? [] : history.pullRequests;
 	return charterCriteria(charter.text).map(criterion => {
-		const named = namedDecisions(criterion.text);
+		const { decisions: named, problems } = namedDecisions(criterion.text);
 		const decisions = [...named].map(([decision, cited]) => decisionProgress(checkout, decision, cited));
 		const cites = (decision: string, step: string): boolean => {
 			const cited = named.get(decision);
@@ -463,22 +471,24 @@ function laneCriteria(checkout: Checkout, charter: CharterFile, tags: readonly T
 		});
 		const tasks = tags.filter(tag => tag.serves !== NOT_RECORDED && tag.serves.includes(criterion.number));
 		const built = decisions.length > 0 && decisions.every(decision => decision.built);
+		const derived = built ? "built" : linked.length > 0 || tasks.length > 0 ? "in progress" : history === NOT_RECORDED ? NOT_RECORDED : "not started";
 		return {
 			number: criterion.number,
 			title: criterion.title,
 			text: criterion.text,
-			status: built ? "built" : linked.length > 0 || tasks.length > 0 ? "in progress" : history === NOT_RECORDED ? NOT_RECORDED : "not started",
+			status: closed ? "lane closed" : derived,
 			met: NOT_RECORDED,
 			decisions,
 			pullRequests: linked,
 			tasks,
+			problems,
 		};
 	});
 }
 
 function criteriaCount(criteria: readonly CriterionProgress[]): CriteriaCount {
 	const count = (status: CriterionProgress["status"]): number => criteria.filter(criterion => criterion.status === status).length;
-	return { notStarted: count("not started"), inProgress: count("in progress"), built: count("built"), notRecorded: count(NOT_RECORDED), met: NOT_RECORDED };
+	return { notStarted: count("not started"), inProgress: count("in progress"), built: count("built"), notRecorded: count(NOT_RECORDED), laneClosed: count("lane closed"), met: NOT_RECORDED };
 }
 
 export const EVERY_STEP = "every step";
@@ -487,10 +497,12 @@ export const EVERY_STEP = "every step";
  * The decisions a criterion's text names, each with the steps it cites, or `every step`.
  * When a sentence of the criterion starts `Built by`, only the links in such sentences name
  * what builds it, and its other links are context. Two links to one decision cite what
- * either cites; a section citation names nothing.
+ * either cites; a section citation names nothing. A reversed range, `steps 4–2`, cites no
+ * step, and is a problem to report: a decision cited with no step is never built.
  */
-export function namedDecisions(text: string): ReadonlyMap<string, typeof EVERY_STEP | readonly number[]> {
+export function namedDecisions(text: string): { readonly decisions: ReadonlyMap<string, typeof EVERY_STEP | readonly number[]>; readonly problems: readonly string[] } {
 	const named = new Map<string, typeof EVERY_STEP | number[]>();
+	const problems: string[] = [];
 	const builtBy = text
 		.split(/(?<=[.!?](?:\*\*)?)\s+|\n/)
 		.map(sentence => sentence.trim().replace(/^[-*+]\s+/, ""))
@@ -505,14 +517,16 @@ export function namedDecisions(text: string): ReadonlyMap<string, typeof EVERY_S
 			continue;
 		}
 		const steps = new Set(before ?? []);
-		for (const part of list.replaceAll("–", "-").split(/\s*(?:,\s*and|,|\band\b)\s*/)) {
-			const [from, to] = part.split(/\s*-\s*/).map(step => Number.parseInt(step, 10));
+		for (const part of list.split(/\s*(?:,\s*and|,|\band\b)\s*/)) {
+			const [from, to] = part.split(/\s*[-–]\s*/).map(step => Number.parseInt(step, 10));
 			if (from === undefined || Number.isNaN(from)) continue;
-			for (let step = from; step <= (to === undefined || Number.isNaN(to) ? from : to); step += 1) steps.add(step);
+			const last = to === undefined || Number.isNaN(to) ? from : to;
+			if (last < from) problems.push(`decision ${decision} steps ${part}: a reversed range cites no step`);
+			for (let step = from; step <= last; step += 1) steps.add(step);
 		}
 		named.set(decision, [...steps].sort((a, b) => a - b));
 	}
-	return named;
+	return { decisions: named, problems };
 }
 
 /**

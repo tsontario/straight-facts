@@ -82,10 +82,13 @@ export async function loadCheckout(root: string = CHECKOUT_ROOT): Promise<Checko
 /** main's history, with what `lanes/carried.toml` records, if the checkout has it. */
 async function historyWithCarried(root: string): Promise<Pick<Checkout, "history" | "historyProblems">> {
 	const file = Bun.file(join(root, CARRIED_FILE));
-	const carried: CarriedRecord = (await file.exists()) ? parseCarried(await file.text()) : { entries: [], titleLinksBefore: undefined, problems: [] };
+	const exists = await file.exists();
+	const carried: CarriedRecord = exists ? parseCarried(await file.text()) : { entries: [], titleLinksBefore: undefined, problems: [] };
 	const loaded = await loadHistory(root, carried.titleLinksBefore);
 	const problems = [...carried.problems, ...loaded.problems];
 	if (loaded.history === NOT_RECORDED) return { history: NOT_RECORDED, historyProblems: problems };
+	// Without the approver's record, no title links work: the history says why.
+	if (!exists) problems.push({ pullRequest: 0, problem: `${CARRIED_FILE} is missing, so it records no title_links_before, and no title links work` });
 	const applied = withCarried(loaded.history, carried.entries);
 	return { history: applied.history, historyProblems: [...problems, ...applied.problems] };
 }

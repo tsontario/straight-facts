@@ -2,6 +2,8 @@ import type { Amount } from "../model-proxy/policy";
 import type { TaskState } from "../orchestrator/state";
 import {
 	LAMP_WORDS,
+	criterionStatusWords,
+	laneClosedWords,
 	NOT_RECORDED,
 	type BudgetGauge,
 	type CriterionProgress,
@@ -38,7 +40,7 @@ export function visionText(vision: VisionProjection): string {
 		...vision.lanes.map(lane =>
 			lines(
 				`\n${lane.id} ${lane.title} [${lane.status}, priority ${lane.priority}]: ${lampText(lane.lamp)}; ${progressText(lane)}`,
-				...lane.criteria.map(criterion => criterionText(criterion, "  ")),
+				...lane.criteria.map(criterion => criterionText(lane, criterion, "  ")),
 				lane.upkeep.length === 0 ? undefined : `  upkeep, serving no criterion: ${lane.upkeep.join(", ")}`,
 				lane.servesNotRecorded.length === 0 ? undefined : `  serves ${NOT_RECORDED}, recorded before serves: ${lane.servesNotRecorded.join(", ")}`,
 			),
@@ -46,7 +48,7 @@ export function visionText(vision: VisionProjection): string {
 		`\nmerged, linked to no criterion: ${vision.unlinked.length}`,
 		...vision.unlinked.map(pr => `  #${pr.number} ${pr.date.slice(0, 10)} ${pr.title}`),
 		vision.problems.length === 0 ? undefined : `links that don't resolve: ${vision.problems.length}`,
-		...vision.problems.map(problem => `  #${problem.pullRequest}: ${problem.problem}`),
+		...vision.problems.map(problem => `  ${problem.pullRequest === 0 ? "" : `#${problem.pullRequest}: `}${problem.problem}`),
 	);
 }
 
@@ -73,7 +75,7 @@ export function laneProjectionText(projection: LaneProjection): string {
 		`sponsor: ${charter.sponsor}; opened: ${charter.opened}; closed: ${charter.closed}`,
 		`\n## Goal\n\n${charter.goal}`,
 		"\n## Success criteria\n",
-		...projection.lane.criteria.map(criterion => criterionText(criterion, "")),
+		...projection.lane.criteria.map(criterion => criterionText(projection.lane, criterion, "")),
 		`\n## Scope\n\n${charter.scope}`,
 	);
 }
@@ -202,7 +204,7 @@ function laneText(lane: LaneLine): string {
 		`  budget: ${budgetText(lane.budget)}`,
 		`  window: ${windowText(lane.window)}`,
 		`  progress: ${progressText(lane)}`,
-		...lane.criteria.map(criterion => `    ${criterion.number}. ${criterion.title}: ${criterion.status}`),
+		...lane.criteria.map(criterion => `    ${criterion.number}. ${criterion.title}: ${criterionStatusWords(lane.closed, criterion.status)}`),
 		`  breaker: ${lane.breaker}; recent defects: ${lane.recentDefects}; open decisions: ${lane.openDecisions}`,
 		`  tasks: ${lane.tasks.length}`,
 		...lane.tasks.map(task => `    ${task.id}  ${task.station}  ${stateText(task.state)}  ${lampText(task.lamp)}  ${task.title}`),
@@ -210,9 +212,9 @@ function laneText(lane: LaneLine): string {
 }
 
 /** A criterion with its status and the work linked to it. */
-function criterionText(criterion: CriterionProgress, indent: string): string {
+function criterionText(lane: LaneLine, criterion: CriterionProgress, indent: string): string {
 	return lines(
-		`${indent}${criterion.number}. ${criterion.title} — ${criterion.status}; met: ${criterion.met}`,
+		`${indent}${criterion.number}. ${criterion.title} — ${criterionStatusWords(lane.closed, criterion.status)}; met: ${criterion.met}`,
 		...criterion.decisions.map(
 			decision =>
 				`${indent}   decision ${decision.decision} (${decision.title}): ${
@@ -230,6 +232,8 @@ function criterionText(criterion: CriterionProgress, indent: string): string {
 
 function progressText(lane: LaneLine): string {
 	const { progress } = lane;
+	// A closed lane's criteria have no derived status: none is counted not started.
+	if (lane.closed !== null) return `${lane.criteria.length} criteria: ${laneClosedWords(lane.closed)}; met: ${progress.met}`;
 	return `${lane.criteria.length} criteria: ${progress.built} built, ${progress.inProgress} in progress, ${progress.notStarted} not started${progress.notRecorded > 0 ? `, ${progress.notRecorded} ${NOT_RECORDED}` : ""}; met: ${progress.met}`;
 }
 

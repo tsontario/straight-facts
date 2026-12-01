@@ -7,7 +7,7 @@ import { loadCheckout, type Checkout } from "./checkout";
 import { mergedPullRequests, parseCarried } from "./history";
 import { readLog } from "./log";
 import { flow, halt, lane, namedDecisions, ProjectionError, task, vision, type ReadModelInput } from "./projections";
-import { APPROVER, AS_OF, eventTime, recordLog, VISION_EVENTS, writeCheckout, writeVisionCheckout } from "./test-support";
+import { APPROVER, AS_OF, eventTime, recordLog, taskAtEachEvent, VISION_EVENTS, writeCheckout, writeVisionCheckout } from "./test-support";
 import { NOT_RECORDED, type CriterionProgress, type LaneLine, type MergedPullRequest } from "./types";
 
 let dir: string;
@@ -121,6 +121,22 @@ describe("main's history, as the checkout's git records it", () => {
 		if (elsewhere.history === NOT_RECORDED) throw new Error("the vision checkout is a git checkout");
 		expect(elsewhere.history.pullRequests.find(pr => pr.number === 2)?.builds).toEqual([]);
 		expect(elsewhere.historyProblems).toEqual([{ pullRequest: 0, problem: `lanes/carried.toml: title_links_before ${"0".repeat(40)} is not on main's first-parent line, so no title links work` }]);
+		// Without the record, or without the file, no title links work either, and the Vision says why.
+		writeFileSync(join(root, "lanes/carried.toml"), "");
+		const unrecorded = await loadCheckout(root);
+		expect(unrecorded.historyProblems).toEqual([{ pullRequest: 0, problem: "lanes/carried.toml records no title_links_before, so no title links work" }]);
+		expect(vision({ ...input(), checkout: unrecorded }).problems).toContainEqual({ pullRequest: 0, problem: "lanes/carried.toml records no title_links_before, so no title links work" });
+		rmSync(join(root, "lanes/carried.toml"));
+		const missing = await loadCheckout(root);
+		if (missing.history === NOT_RECORDED) throw new Error("the vision checkout is a git checkout");
+		expect([missing.history.pullRequests.find(pr => pr.number === 2)?.builds, missing.historyProblems]).toEqual([[], [{ pullRequest: 0, problem: "lanes/carried.toml is missing, so it records no title_links_before, and no title links work" }]]);
+	});
+
+	test("ignores link lines inside a fenced code block: a body quoting the convention links nothing", () => {
+		const body = ["What and why.", "", "```", "Serves: lane-0003 #2", "Builds: decision 0005 step 3", "```", "", "~~~~ text", "Serves: lane-0003 #5", "~~~", "Serves: lane-0003 #6", "~~~~", "", "Serves: lane-0003 #1", "Builds: decision 0005 step 2"].join("\n");
+		const [pr] = mergedPullRequests([{ commit: "c1", date: "2026-11-30T00:00:00.000Z", message: `Quote the convention (#70)\n\n${body}` }], undefined);
+		// A fence closes only with its own character, at least as many: `~~~` doesn't close `~~~~`.
+		expect([pr?.serves, pr?.builds, pr?.malformed]).toEqual([[{ lane: "lane-0003", criterion: 1 }], [{ decision: "0005", step: "2" }], []]);
 	});
 
 	test("is not recorded for a checkout that isn't a git checkout, even inside one", async () => {
@@ -151,7 +167,7 @@ describe("main's history, as the checkout's git records it", () => {
 
 describe("the decisions a criterion names", () => {
 	const link = (decision: string): string => `[decision ${decision}](../docs/decisions/${decision}-x.md)`;
-	const named = (text: string) => Object.fromEntries(namedDecisions(text));
+	const named = (text: string) => Object.fromEntries(namedDecisions(text).decisions);
 
 	test("are its linked decisions, whole, without a Built by sentence; a section citation names none", () => {
 		expect(named(`Uses ${link("0002")} §5 and ${link("0003")}, and [decision 0004 §1](../docs/decisions/0004-x.md).`)).toEqual({ "0003": "every step" });
@@ -167,6 +183,12 @@ describe("the decisions a criterion names", () => {
 		// Two citations of one decision cite what either cites; a whole link cites every step.
 		expect(named(`Built by ${link("0007")} step 3 and ${link("0007")} step 1.`)).toEqual({ "0007": [1, 3] });
 		expect(named(`Built by ${link("0007")} step 3 and ${link("0007")}.`)).toEqual({ "0007": "every step" });
+	});
+
+	test("report a reversed range, which cites no step, and keep the steps the rest of the list cites", () => {
+		expect(namedDecisions(`Built by ${link("0007")} steps 4–2.`)).toEqual({ decisions: new Map([["0007", []]]), problems: ["decision 0007 steps 4–2: a reversed range cites no step"] });
+		expect(namedDecisions(`Built by ${link("0007")} steps 1 and 5-3.`)).toEqual({ decisions: new Map([["0007", [1]]]), problems: ["decision 0007 steps 5-3: a reversed range cites no step"] });
+		expect(namedDecisions(`Built by ${link("0007")} steps 1–2.`).problems).toEqual([]);
 	});
 
 	test("read the charters' Built by sentences as #59 writes them", () => {
@@ -221,7 +243,7 @@ describe("each lane criterion, by the work linked to it", () => {
 			// A cited step the build order lacks is never built.
 			[7, "in progress", NOT_RECORDED],
 		]);
-		expect(laneV(read)?.progress).toEqual({ notStarted: 1, inProgress: 4, built: 2, notRecorded: 0, met: NOT_RECORDED });
+		expect(laneV(read)?.progress).toEqual({ notStarted: 1, inProgress: 4, built: 2, notRecorded: 0, laneClosed: 0, met: NOT_RECORDED });
 		// Nothing anywhere in the projection says met.
 		expect(JSON.stringify(vision(read))).not.toMatch(/"(status|met)":"met"/);
 	});
@@ -309,7 +331,7 @@ describe("each lane criterion, by the work linked to it", () => {
 		expect([criterion(unbuilt, 3)?.status, criterion(unbuilt, 3)?.decisions[0]?.steps]).toEqual(["in progress", [{ step: 1, title: "First", builtBy: [{ number: 2, step: "1" }], built: true }, { step: 2, title: "Second", builtBy: [], built: false }]]);
 	});
 
-	test("is built only when every decision it names is, and never by a decision without a build order", () => {
+	test("is built only when every decision it names is, never by a decision without a build order, and never by a citation of no step", () => {
 		const read = input();
 		const withCriterion7 = (text: string): ReadModelInput => ({
 			...read,
@@ -321,6 +343,26 @@ describe("each lane criterion, by the work linked to it", () => {
 		// Decision 0002 has no numbered build order: #3's Builds line links it, and it is never built.
 		const orderless = withCriterion7("**No build order.** Built by [decision 0002](../docs/decisions/0002-two.md).");
 		expect([criterion(orderless, 7)?.status, criterion(orderless, 7)?.decisions]).toEqual(["in progress", [{ decision: "0002", title: "The second decision", cited: "every step", steps: NOT_RECORDED, built: false }]]);
+		// A reversed range cites no step of decision 0003, which is built: that builds nothing, and is reported.
+		const reversed = withCriterion7("**Reversed.** Built by [decision 0003](../docs/decisions/0003-three.md) steps 2–1.");
+		expect([criterion(reversed, 7)?.status, criterion(reversed, 7)?.decisions[0]]).toEqual(["not started", { decision: "0003", title: "The third decision", cited: [], steps: [], built: false }]);
+		expect(vision(reversed).problems).toContainEqual({ pullRequest: 0, problem: "lane-v criterion 7: decision 0003 steps 2–1: a reversed range cites no step" });
+	});
+
+	test("is lane closed, with no status derived, when its lane's charter is closed", () => {
+		const read = input();
+		const closing = (closed: string | undefined): ReadModelInput => ({
+			...read,
+			checkout: { ...checkout, lanes: checkout.lanes.map(charter => (charter.id === "lane-v" ? { ...charter, front: { ...charter.front, status: "closed", closed } } : charter)) },
+		});
+		const closed = closing("2026-11-29");
+		expect(laneV(closed)?.closed).toBe("2026-11-29");
+		expect(laneV(closed)?.criteria.map(entry => entry.status)).toEqual(Array(7).fill("lane closed"));
+		expect(laneV(closed)?.progress).toEqual({ notStarted: 0, inProgress: 0, built: 0, notRecorded: 0, laneClosed: 7, met: NOT_RECORDED });
+		// The evidence stays: only the status isn't derived.
+		expect(criterion(closed, 2)?.pullRequests.map(pr => pr.number)).toEqual([3]);
+		expect(laneV(closing(undefined))?.closed).toBe(NOT_RECORDED);
+		expect(laneV(read)?.closed).toBeNull();
 	});
 
 	test("without main's history, is not recorded unless a task serves it, and never built", () => {
@@ -379,6 +421,27 @@ describe("a verifier's session and runs", () => {
 			["t-v1", "t-v1--v1--r1", 15],
 		]);
 		expect(task(running, "t-v1").lamp.reasons).toContainEqual({ color: "green", text: "t-v1--v1 session started; no stop recorded", seq: 12 });
+	});
+});
+
+describe("a task's stations, at each event", () => {
+	test("leave done and the Dock once a gate or a verdict on the verified head fails", () => {
+		const h2 = "2".repeat(40);
+		for (const failing of [
+			cp("gate.result", "t-v2", { head: h2, gate: "ci", result: "failed", conclusion: "failure" }),
+			cp("verification.verdict", "t-v2", { verification: 2, session: "t-v2--v2", head: h2, criteria: ["not_met"], gates: [], outcome: "fail", reasons_sha256: "j", comment: "https://github.com/owner/repo/pull/12#issuecomment-5", comment_id: 5, earlier: [] }),
+		]) {
+			input([...VISION_EVENTS, failing]);
+			const steps = taskAtEachEvent(logPath, checkout, "t-v2");
+			// Done at the Dock once verified (event 34), and not after the failure (event 41).
+			expect(steps.filter(step => step.seq === 34 || step.seq === 41).map(step => [step.seq, step.state, step.station])).toEqual([
+				[34, "done", "Dock"],
+				[41, failing.type === "gate.result" ? "gating" : "submitted", "Gates"],
+			]);
+		}
+		// A gate that passed again on the head leaves it done.
+		input([...VISION_EVENTS, cp("gate.result", "t-v2", { head: h2, gate: "ci", result: "passed", conclusion: "success" })]);
+		expect(taskAtEachEvent(logPath, checkout, "t-v2").at(-1)).toEqual({ seq: 41, state: "done", station: "Dock" });
 	});
 });
 

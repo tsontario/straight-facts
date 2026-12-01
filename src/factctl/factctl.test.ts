@@ -125,6 +125,8 @@ describe("factctl's rooms", () => {
 		// Tasks recorded before serves: what they serve is not recorded, and they aren't upkeep.
 		expect(visionLines).toContain("  serves not recorded, recorded before serves: t-1, t-2");
 		expect(visionLines.filter(line => line.includes("upkeep"))).toEqual([]);
+		// A closed lane's criteria have no derived status; its charter records no closed date, so it says where to look.
+		expect(visionLines.find(line => line.startsWith("lane-c "))).toEndWith("0 criteria: lane closed; its charter records no closed date: see the pull request that closed it in main's history; met: not recorded");
 		const taskLines = (await run("task", "t-2")).out.split("\n");
 		expect(taskLines).toContain("pull request: not recorded");
 		expect(taskLines).toContain("run ended: not recorded");

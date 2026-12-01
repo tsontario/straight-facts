@@ -231,6 +231,18 @@ test("refuses paths outside the kind's writes, judging the protected core by the
 	expect(await submit(kindOf(KINDS, "core"))).toMatchObject({ ok: false, code: "writes", detail: "a core task may not change: src/app.ts" });
 });
 
+test("refuses any change to lanes/carried.toml, the approver's link record, even for a kind that may write it", async () => {
+	commit({ "lanes/carried.toml": 'title_links_before = "0000000000000000000000000000000000000000"\n' });
+	const outcome = await submit(kindOf(KINDS, "feature"));
+	expect(outcome).toMatchObject({ ok: false, code: "writes" });
+	expect(outcome.ok ? "" : outcome.detail).toStartWith("no task may change lanes/carried.toml: it is the approver's record");
+	expect([pushed, pullRequests]).toEqual([[], []]);
+	// Another file under lanes/ is the kind's to write.
+	sh(work, ["reset", "--quiet", "--hard", base]);
+	commit({ "lanes/notes.md": "x\n" });
+	expect(await submit(kindOf(KINDS, "feature"))).toMatchObject({ ok: true });
+});
+
 test("refuses work that doesn't build on the base, or doesn't fast-forward the task's branch", async () => {
 	sh(work, ["checkout", "--quiet", "--orphan", "elsewhere"]);
 	commit({ "x.ts": "x\n" });

@@ -1,5 +1,5 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { connect } from "node:net";
 import { networkInterfaces, tmpdir } from "node:os";
 import { join } from "node:path";
@@ -504,6 +504,16 @@ describe("the console's rooms", () => {
 		expect(vision).toContain('recorded before <code>serves</code>: <a class="mono" href="/task/t-old">t-old</a>');
 		expect(vision).toContain('Upkeep, serving no criterion: <a class="mono" href="/task/t-v3">t-v3</a> </p>');
 		expect((await get(console, "/lane/lane-v")).body).toContain("recorded before <code>serves</code>: t-old</p>");
+	});
+
+	test("a closed lane's criteria say the lane closed, on its charter's date, and none is counted not started", async () => {
+		writeVisionCheckout(root);
+		const charter = join(root, "lanes/0004-vision.md");
+		writeFileSync(charter, readFileSync(charter, "utf8").replace("status: open", "status: closed\nclosed: 2026-11-29"));
+		const console = serve(VISION_EVENTS);
+		for (const path of ["/", "/lane/lane-v"]) expect([path, (await get(console, path)).body.includes('<span class="stamp status-none">lane closed 2026-11-29</span>')]).toEqual([path, true]);
+		expect((await get(console, "/lane/lane-v")).body).not.toContain('">not started</span>');
+		expect((await get(console, "/lane/lane-v")).body).toContain("7 criteria: 7 lane closed 2026-11-29; met: not recorded");
 	});
 
 	test("a lane's charter is drawn as Markdown: escaped, with its links as text and no address off the console", async () => {

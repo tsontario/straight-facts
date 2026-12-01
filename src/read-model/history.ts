@@ -18,13 +18,15 @@ import { NOT_RECORDED, type MainHistory, type MergedPullRequest, type Recorded }
  * only in the commit `lanes/carried.toml` names as `title_links_before`, and the commits
  * before it: an agent writes its task's pull request title, and only the approver's record
  * links a task's work. A line that starts `Serves:` or `Builds:` and doesn't parse is
- * ignored, and kept as malformed so a surface can say so. A commit without `(#<number>)` is
- * no pull request.
+ * ignored, and kept as malformed so a surface can say so; lines inside a fenced code block
+ * (``` or ~~~) are quoted, and link nothing. A commit without `(#<number>)` is no pull request.
  */
 
 /** The squash commit's title: the pull request's title, then its number. */
 const SQUASH_TITLE = /^(.*\S)\s+\(#(\d+)\)$/;
 const SERVES_LINE = /^Serves:\s*(\S+)\s+#(\d+)\s*$/;
+/** A Markdown code fence: three or more backticks or tildes, then perhaps an info string. */
+const FENCE = /^(`{3,}|~{3,})/;
 const BUILDS_LINE = /^Builds:\s*decision\s+(\d{4})\s+step\s+(\d+[a-z]?)\s*$/i;
 const LINK_LINE = /^(?:Serves|Builds):/i;
 /** What an old title names as built: `decision NNNN step N`, with or without a comma. */
@@ -117,8 +119,20 @@ export function mergedPullRequests(commits: readonly HistoryCommit[], titleLinks
 			for (const match of title.matchAll(TITLE_BUILDS)) build(match[1] as string, match[2] as string);
 			for (const match of title.matchAll(TITLE_SERVES)) serve(match[1] as string, Number(match[2]));
 		}
+		/** The fence of the code block the line is in, as it opened: a body quoting the convention's example links nothing. */
+		let fence: string | undefined;
 		for (const raw of body) {
 			const line = raw.trim();
+			const marker = FENCE.exec(line)?.[1];
+			if (fence === undefined && marker !== undefined) {
+				fence = marker;
+				continue;
+			}
+			if (fence !== undefined) {
+				// A fence closes with a run of its own character at least as long, and nothing after it.
+				if (marker !== undefined && marker[0] === fence[0] && marker.length >= fence.length && line === marker) fence = undefined;
+				continue;
+			}
 			if (!LINK_LINE.test(line)) continue;
 			const served = SERVES_LINE.exec(line);
 			const built = BUILDS_LINE.exec(line);
@@ -173,7 +187,8 @@ export function parseCarried(source: string): CarriedRecord {
 		.map(key => ({ pullRequest: 0, problem: `${CARRIED_FILE} has a key of its own, ${key}, which is ignored` }));
 	const cutoff = root.title_links_before;
 	const titleLinksBefore = typeof cutoff === "string" && FULL_COMMIT.test(cutoff) ? cutoff : undefined;
-	if (cutoff !== undefined && titleLinksBefore === undefined) problems.push({ pullRequest: 0, problem: `${CARRIED_FILE}: title_links_before must be a full commit hash, in lowercase, so no title links work` });
+	if (cutoff === undefined) problems.push({ pullRequest: 0, problem: `${CARRIED_FILE} records no title_links_before, so no title links work` });
+	else if (titleLinksBefore === undefined) problems.push({ pullRequest: 0, problem: `${CARRIED_FILE}: title_links_before must be a full commit hash, in lowercase, so no title links work` });
 	const tables = root.carried ?? [];
 	if (!Array.isArray(tables)) return { entries: [], titleLinksBefore, problems: [...problems, { pullRequest: 0, problem: `${CARRIED_FILE}: carried must be [[carried]] tables` }] };
 	const entries: CarriedEntry[] = [];

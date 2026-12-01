@@ -36,6 +36,19 @@ export const LAMP_WORDS: Readonly<Record<LampColor, string>> = {
 	red: "stopped",
 };
 
+/**
+ * How a closed lane's criteria are shown, both surfaces alike: closed on the charter's date,
+ * or, when the charter records none, closed, and where to look.
+ */
+export function laneClosedWords(closed: Recorded<string>): string {
+	return closed === NOT_RECORDED ? "lane closed; its charter records no closed date: see the pull request that closed it in main's history" : `lane closed ${closed}`;
+}
+
+/** A criterion's status as both surfaces word it: a closed lane's says the charter's closed date, when it records one. */
+export function criterionStatusWords(closed: Recorded<string> | null, status: Recorded<CriterionStatus>): string {
+	return status === "lane closed" && closed !== null && closed !== NOT_RECORDED ? `lane closed ${closed}` : status;
+}
+
 /** Lamps from least to most urgent; a lamp shows the most urgent of its reasons. */
 export const LAMP_ORDER: readonly LampColor[] = ["white", "green", "amber", "blue", "red"];
 
@@ -135,9 +148,10 @@ export interface MainHistory {
  * Where a criterion stands, from the work linked to it, and never `met` (L-0008 §4):
  * - `not started`: no merged pull request and no task is linked to it;
  * - `in progress`: some are;
- * - `built`: it names decisions, and every step of each one's build order has a merged pull request that builds it.
+ * - `built`: it names decisions, and every step of each one's build order has a merged pull request that builds it;
+ * - `lane closed`: its lane's charter is closed, which says where the lane ended; no status is derived (L-0003).
  */
-export type CriterionStatus = "not started" | "in progress" | "built";
+export type CriterionStatus = "not started" | "in progress" | "built" | "lane closed";
 
 /** A merged pull request linked to a criterion, and how: its `Serves` line, or the decision steps it builds that the criterion names. */
 export interface PullRequestEvidence {
@@ -184,6 +198,8 @@ export interface CriterionProgress {
 	/** Newest first. */
 	readonly pullRequests: readonly PullRequestEvidence[];
 	readonly tasks: readonly TaskTag[];
+	/** What its step citations get wrong, such as a reversed range, which cites no step. */
+	readonly problems: readonly string[];
 }
 
 /** How many of a lane's criteria stand where. */
@@ -192,6 +208,8 @@ export interface CriteriaCount {
 	readonly inProgress: number;
 	readonly built: number;
 	readonly notRecorded: number;
+	/** The criteria of a closed lane, which have no derived status. */
+	readonly laneClosed: number;
 	readonly met: NotRecorded;
 }
 
@@ -236,6 +254,8 @@ export interface LaneLine {
 	readonly title: Recorded<string>;
 	/** The charter's `status`, `open` or `closed`. */
 	readonly status: Recorded<string>;
+	/** The charter's `closed` date when its status is closed; not recorded when it gives none; null while the lane is not closed. */
+	readonly closed: Recorded<string> | null;
 	readonly priority: Recorded<number>;
 	readonly lamp: Lamp;
 	/** Nothing needs the approver and nothing is off normal or stopped: the lane folds to one line. */
