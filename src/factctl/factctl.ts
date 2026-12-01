@@ -16,7 +16,7 @@ import { deskText, flowText, haltText, laneProjectionText, ledgerText, rulesText
  * `factctl`, the control plane's command line (decision 0005 §2): one entry point with a
  * subcommand for each room. Each prints a projection of the read model, as JSON with
  * `--json` and as text otherwise, and computes no figure of its own. `--at <event>` shows
- * the factory as of that event; charters and laws are always as in the checkout.
+ * the factory as of that event; charters, laws, decisions and main's history are always as in the checkout.
  *
  * It reads the event log through a read-only connection. The one thing it writes is a
  * halt, through `raiseHaltAsApprover` in `src/halt/` (decision 0005 §3). It does not lift

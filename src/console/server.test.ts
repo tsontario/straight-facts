@@ -488,6 +488,24 @@ describe("the console's rooms", () => {
 		expect((await get(console, "/flow")).body).not.toContain("partly recorded");
 	});
 
+	test("in a replay, the Vision and a Lane say the checkout and main's history are as they are now", async () => {
+		writeVisionCheckout(root);
+		const console = serve(VISION_EVENTS);
+		const note = "Replay: charters, decisions and main's history are as in the checkout now, not as of event 10.";
+		for (const path of ["/?at=10", "/lane/lane-v?at=10"]) expect([path, (await get(console, path)).body.includes(note)]).toEqual([path, true]);
+		for (const path of ["/", "/lane/lane-v"]) expect([path, (await get(console, path)).body.includes("Replay: charters")]).toEqual([path, false]);
+	});
+
+	test("a task recorded before serves is shown apart from upkeep, its serves not recorded", async () => {
+		writeVisionCheckout(root);
+		const old = { type: "task.recorded", actor: APPROVER, lane: "lane-v", task: "t-old", payload: { repo: "Owner/Repo", kind: "docs", base: "c0ffee", model: "model-x", budget: { money_usd: 3, tokens: 3_000_000 }, deadline_minutes: 20, acceptance: ["done"], instructions: "Do t-old." } };
+		const console = serve([...VISION_EVENTS, old]);
+		const vision = (await get(console, "/")).body;
+		expect(vision).toContain('recorded before <code>serves</code>: <a class="mono" href="/task/t-old">t-old</a>');
+		expect(vision).toContain('Upkeep, serving no criterion: <a class="mono" href="/task/t-v3">t-v3</a> </p>');
+		expect((await get(console, "/lane/lane-v")).body).toContain("recorded before <code>serves</code>: t-old</p>");
+	});
+
 	test("a lane's charter is drawn as Markdown: escaped, with its links as text and no address off the console", async () => {
 		writeVisionCheckout(root);
 		const console = serve(VISION_EVENTS);

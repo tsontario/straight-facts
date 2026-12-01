@@ -142,7 +142,7 @@ export function vision(input: ReadModelInput): VisionProjection {
 		history: history === NOT_RECORDED ? NOT_RECORDED : { ref: history.ref, head: history.head, commits: history.commits, pullRequests: pullRequests.length },
 		lanes,
 		unlinked: pullRequests.filter(pr => !linked.has(pr.number)).map(pr => ({ number: pr.number, title: pr.title, date: pr.date })),
-		problems: [...pullRequests.flatMap(pr => linkProblems(checkout, pr).map(problem => ({ pullRequest: pr.number, problem }))), ...checkout.carriedProblems],
+		problems: [...pullRequests.flatMap(pr => linkProblems(checkout, pr).map(problem => ({ pullRequest: pr.number, problem }))), ...checkout.historyProblems],
 	};
 }
 
@@ -434,7 +434,8 @@ function laneLine(replay: Replay, charter: CharterFile): LaneLine {
 		recentDefects: NOT_RECORDED,
 		openDecisions: openRequests(replay.channel).filter(record => record.lane === charter.id).length,
 		tasks: tags,
-		upkeep: tags.filter(tag => tag.serves === NOT_RECORDED || tag.serves.length === 0).map(tag => tag.id),
+		upkeep: tags.filter(tag => tag.serves !== NOT_RECORDED && tag.serves.length === 0).map(tag => tag.id),
+		servesNotRecorded: tags.filter(tag => tag.serves === NOT_RECORDED).map(tag => tag.id),
 	};
 }
 

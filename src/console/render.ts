@@ -20,6 +20,7 @@ import {
 	type LaneLine,
 	type LaneProjection,
 	type LedgerProjection,
+	type LogPosition,
 	type Recorded,
 	type RulesProjection,
 	type SessionView,
@@ -95,7 +96,8 @@ export function visionPage(frame: Frame, vision: VisionProjection): Html {
 	const body = html`
 		<div class="room-title"><h1>Vision</h1><span class="sub">each lane by what its charter asks</span><span class="sub">as of ${time(vision.asOf)}</span></div>
 		<p class="lede">A criterion is <strong>in progress</strong> once work is linked to it: a merged pull request whose <code>Serves:</code> line names it, or that builds a decision step it cites, or a task whose record serves it. A criterion cites steps in a sentence such as <code>Built by [decision 0007](…) steps 1 and 2.</code>, or a whole decision by linking it. It is <strong>built</strong> once every step it cites is merged. Neither surface says <strong>met</strong>: the approver attests that (L-0008 §4).</p>
-		<p class="dim history">${history === NOT_RECORDED ? html`main's history: ${nr()}. The checkout is not a git checkout, so no merged pull request is known.` : html`Read from the checkout's <span class="mono">${history.ref}</span> at <span class="mono">${history.head.slice(0, 12)}</span>: ${history.commits} commits, ${history.pullRequests} merged pull requests. Never from GitHub.`}</p>
+		<p class="dim history">${history === NOT_RECORDED ? html`main's history: ${nr()}. The checkout is not a git checkout, or git can't read it, so no merged pull request is known.` : html`Read from the checkout's <span class="mono">${history.ref}</span> at <span class="mono">${history.head.slice(0, 12)}</span>: ${history.commits} commits, ${history.pullRequests} merged pull requests. Never from GitHub.`}</p>
+		${checkoutNow(vision.log)}
 		<section class="vision">${open.map(line => visionLane(frame, line, true))}</section>
 		${closed.length === 0 ? undefined : html`<h2 class="section-title">Closed lanes</h2><section class="vision">${closed.map(line => html`<details class="closed-lane"><summary>${lampWith(line.lamp.color)} <span class="mono">${line.id}</span> ${shown(line.title)} <span class="dim">· closed · ${progressText(line)}</span></summary>${visionLane(frame, line, false)}</details>`)}</section>`}
 		<h2 class="section-title">Merged, linked to no criterion</h2>
@@ -134,6 +136,7 @@ export function lanePage(frame: Frame, projection: LaneProjection): Html {
 	const { lane: line, charter } = projection;
 	const body = html`
 		<div class="room-title"><h1>${line.id} · ${shown(line.title)}</h1><span class="sub">${lampWith(line.lamp.color)}</span><span class="sub">${progressText(line)}</span></div>
+		${checkoutNow(projection.log)}
 		<section class="grid">
 			<article class="paper sheet span-8">
 				<h2>${shown(line.title)}</h2>
@@ -151,7 +154,8 @@ export function lanePage(frame: Frame, projection: LaneProjection): Html {
 				<article class="card"><h2>Wall-clock window</h2>${windowCard(line.window)}</article>
 				<article class="card"><h2>Status</h2>${laneFacts(line)}</article>
 				<article class="card"><h2>Tasks</h2>${line.tasks.length === 0 ? html`<p class="dim">None recorded.</p>` : html`<div class="tags">${line.tasks.map(tag => taskTag(frame, tag, true))}</div>`}
-					${line.upkeep.length === 0 ? undefined : html`<p class="dim upkeep">Upkeep, serving no criterion: ${line.upkeep.join(", ")}</p>`}</article>
+					${line.upkeep.length === 0 ? undefined : html`<p class="dim upkeep">Upkeep, serving no criterion: ${line.upkeep.join(", ")}</p>`}
+					${line.servesNotRecorded.length === 0 ? undefined : html`<p class="dim upkeep">Serves ${nr()}, recorded before <code>serves</code>: ${line.servesNotRecorded.join(", ")}</p>`}</article>
 			</div>
 		</section>`;
 	return layout(frame, "lane", line.id, body, command(["lane", line.id], frame.at), false);
@@ -486,7 +490,13 @@ function visionLane(frame: Frame, line: LaneLine, withHead: boolean): Html {
 		${progressStrip(line)}
 		${line.criteria.length === 0 ? html`<p class="faint">The charter numbers no success criteria: ${nr()}.</p>` : html`<ol class="vcriteria">${line.criteria.map(criterion => criterionBlock(frame, criterion, false))}</ol>`}
 		${line.upkeep.length === 0 ? undefined : html`<p class="faint upkeep">Upkeep, serving no criterion: ${line.upkeep.map(id => html`<a class="mono" href="${href(roomPath("task", id), frame.at)}">${id}</a> `)}</p>`}
+		${line.servesNotRecorded.length === 0 ? undefined : html`<p class="faint upkeep">Serves ${nr()}, recorded before <code>serves</code>: ${line.servesNotRecorded.map(id => html`<a class="mono" href="${href(roomPath("task", id), frame.at)}">${id}</a> `)}</p>`}
 	</article>`;
+}
+
+/** In a replay, what replay doesn't move (decision 0005 §1): the checkout's files and main's history are as they are now. */
+function checkoutNow(log: LogPosition): Html | undefined {
+	return log.at < log.head ? html`<p class="dim replay-note">Replay: charters, decisions and main's history are as in the checkout now, not as of event ${log.at}.</p>` : undefined;
 }
 
 /** The lane's criteria counted by status, as a strip of stamps; met is never counted. */

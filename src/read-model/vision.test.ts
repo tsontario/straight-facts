@@ -1,13 +1,13 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { EventInput } from "../event-log/event-log";
 import { loadCheckout, type Checkout } from "./checkout";
-import { mergedPullRequests } from "./history";
+import { mergedPullRequests, parseCarried } from "./history";
 import { readLog } from "./log";
 import { flow, halt, lane, namedDecisions, ProjectionError, task, vision, type ReadModelInput } from "./projections";
-import { AS_OF, eventTime, recordLog, VISION_EVENTS, writeCheckout, writeVisionCheckout } from "./test-support";
+import { APPROVER, AS_OF, eventTime, recordLog, VISION_EVENTS, writeCheckout, writeVisionCheckout } from "./test-support";
 import { NOT_RECORDED, type CriterionProgress, type LaneLine, type MergedPullRequest } from "./types";
 
 let dir: string;
@@ -40,9 +40,10 @@ describe("main's history, as the checkout's git records it", () => {
 	test("is main's first-parent line: a squash commit titled (#N) is a merged pull request, with its Serves and Builds lines", () => {
 		const history = checkout.history;
 		if (history === NOT_RECORDED) throw new Error("the vision checkout is a git checkout");
-		// Eight commits on the first-parent line: the side branch's own commit, #99, is not on it.
-		expect([history.ref, history.commits]).toEqual(["main", 8]);
+		// Nine commits on the first-parent line: the side branch's own commit, #99, is not on it.
+		expect([history.ref, history.commits]).toEqual(["main", 9]);
 		expect(history.pullRequests.map(pr => [pr.number, pr.title, pr.date])).toEqual([
+			[6, "Claim the last step (decision 0004 step 3; lane-0001, criterion 1)", "2026-11-26T12:00:00.000Z"],
 			[5, "Part of step two (decision 0004, step 2a)", "2026-11-25T12:00:00.000Z"],
 			[4, "Second step", "2026-11-24T12:00:00.000Z"],
 			[3, "Write the vision docs", "2026-11-23T12:00:00.000Z"],
@@ -69,30 +70,82 @@ describe("main's history, as the checkout's git records it", () => {
 			{ decision: "0004", step: "1", carries: 90 },
 		]);
 		expect(history.pullRequests.find(pr => pr.number === 5)?.builds).toEqual([{ decision: "0004", step: "2a" }]);
+		// #6 merged after title_links_before: its title's links are its author's words, and link nothing.
+		expect(history.pullRequests.find(pr => pr.number === 6)).toMatchObject({ serves: [], builds: [], malformed: [] });
 	});
 
-	test("reads the convention's lines and the older titles, and ignores what doesn't parse", () => {
-		const commit = (message: string) => ({ commit: "c", date: "2026-11-30T00:00:00.000Z", message });
-		const prs = mergedPullRequests([
-			commit("Run one recorded task by hand through the containment (lane-0002, criterion 1) (#28)"),
-			commit("Deliver main (decision 0003, step 2) (#26)\n\nBuilds: decision 0003 step 2\nServes: lane-0002 #4\n  Serves:   lane-0003 #1  "),
-			commit("Gate and verify (decision 0007 step 3) (#56)\n\nServes: lane-0002 #3, #2\nServes: #3\nBuilds: decision 7 step 3\nBuilds: decision 0007\nserves: lane-0002 #9"),
-			commit("Not a pull request"),
-			commit("Mentions (#12) mid-title, then more"),
-			commit(""),
-		]);
-		expect(prs.map(pr => [pr.number, pr.serves, pr.builds, pr.malformed])).toEqual([
+	test("reads the convention's lines, and the older titles up to title_links_before, and ignores what doesn't parse", () => {
+		const commit = (id: string, message: string) => ({ commit: id, date: "2026-11-30T00:00:00.000Z", message });
+		const commits = [
+			commit("c6", "Agent's title (lane-0002, criterion 2; decision 0007 step 4) (#60)\n\nBuilds: decision 0004 step 2b"),
+			commit("c5", "Run one recorded task by hand through the containment (lane-0002, criterion 1) (#28)"),
+			commit("c4", "Deliver main (decision 0003, step 2) (#26)\n\nBuilds: decision 0003 step 2\nServes: lane-0002 #4\n  Serves:   lane-0003 #1  "),
+			commit("c3", "Gate and verify (decision 0007 step 3) (#56)\n\nServes: lane-0002 #3, #2\nServes: #3\nBuilds: decision 7 step 3\nBuilds: decision 0007\nserves: lane-0002 #9"),
+			// A lone carriage return ends a line, as GitHub may read it.
+			commit("c2", "Not linked by title (#57)\n\nWhat and why.\rServes: lane-0003 #4\rBuilds: decision 0005 step 6A"),
+			commit("c1", "Not a pull request"),
+			commit("c0", "Mentions (#12) mid-title, then more"),
+			commit("cz", ""),
+		];
+		const links = (titleLinksBefore: string | undefined) => mergedPullRequests(commits, titleLinksBefore).map(pr => [pr.number, pr.serves, pr.builds, pr.malformed]);
+		expect(links("c5")).toEqual([
+			// Newer than title_links_before: only its Builds line links it, a step's part included.
+			[60, [], [{ decision: "0004", step: "2b" }], []],
 			[28, [{ lane: "lane-0002", criterion: 1 }], [], []],
 			[26, [{ lane: "lane-0002", criterion: 4 }, { lane: "lane-0003", criterion: 1 }], [{ decision: "0003", step: "2" }], []],
 			// Lines that start like a link and don't parse are ignored, and kept to be reported.
 			[56, [], [{ decision: "0007", step: "3" }], ["Serves: lane-0002 #3, #2", "Serves: #3", "Builds: decision 7 step 3", "Builds: decision 0007", "serves: lane-0002 #9"]],
+			[57, [{ lane: "lane-0003", criterion: 4 }], [{ decision: "0005", step: "6a" }], []],
 		]);
+		// Without title_links_before, or with one not among the commits, no title links work.
+		for (const none of [undefined, "c9"]) {
+			expect(links(none).map(([number, serves, builds]) => [number, serves, builds])).toEqual([
+				[60, [], [{ decision: "0004", step: "2b" }]],
+				[28, [], []],
+				[26, [{ lane: "lane-0002", criterion: 4 }, { lane: "lane-0003", criterion: 1 }], [{ decision: "0003", step: "2" }]],
+				[56, [], []],
+				[57, [{ lane: "lane-0003", criterion: 4 }], [{ decision: "0005", step: "6a" }]],
+			]);
+		}
+	});
+
+	test("takes title_links_before only as a full commit hash on main's first-parent line, and reports any other", async () => {
+		for (const value of ['"8b0ddd7"', `"${"A".repeat(40)}"`, "5", `["${"a".repeat(40)}"]`]) {
+			expect(parseCarried(`title_links_before = ${value}\n`)).toEqual({ entries: [], titleLinksBefore: undefined, problems: [{ pullRequest: 0, problem: "lanes/carried.toml: title_links_before must be a full commit hash, in lowercase, so no title links work" }] });
+		}
+		expect(parseCarried(`title_links_before = "${"a".repeat(40)}"\n`)).toEqual({ entries: [], titleLinksBefore: "a".repeat(40), problems: [] });
+		// A hash not on main: no title links, and the surfaces say why.
+		const root = join(dir, "checkout");
+		writeFileSync(join(root, "lanes/carried.toml"), `title_links_before = "${"0".repeat(40)}"\n`);
+		const elsewhere = await loadCheckout(root);
+		if (elsewhere.history === NOT_RECORDED) throw new Error("the vision checkout is a git checkout");
+		expect(elsewhere.history.pullRequests.find(pr => pr.number === 2)?.builds).toEqual([]);
+		expect(elsewhere.historyProblems).toEqual([{ pullRequest: 0, problem: `lanes/carried.toml: title_links_before ${"0".repeat(40)} is not on main's first-parent line, so no title links work` }]);
 	});
 
 	test("is not recorded for a checkout that isn't a git checkout, even inside one", async () => {
 		const plain = join(dir, "checkout", "nested");
 		writeCheckout(plain);
 		expect((await loadCheckout(plain)).history).toBe(NOT_RECORDED);
+	});
+
+	test("is not recorded when git can't read it, which is reported; the rest of the checkout still loads", async () => {
+		const path = process.env.PATH;
+		const empty = join(dir, "no-git");
+		mkdirSync(empty);
+		process.env.PATH = empty;
+		let without: Checkout;
+		try {
+			without = await loadCheckout(join(dir, "checkout"));
+		} finally {
+			process.env.PATH = path;
+		}
+		expect(without.history).toBe(NOT_RECORDED);
+		expect(without.lanes.map(lane => lane.id)).toEqual(checkout.lanes.map(lane => lane.id));
+		expect(without.historyProblems.at(-1)?.problem).toStartWith("main's history can't be read: ");
+		const read: ReadModelInput = { ...input(), checkout: without };
+		expect(vision(read).history).toBe(NOT_RECORDED);
+		expect(flow(read).lanes.map(line => line.id)).toContain("lane-v");
 	});
 });
 
@@ -211,12 +264,24 @@ describe("each lane criterion, by the work linked to it", () => {
 			["t-v2", "Dock", [{ verification: 1, outcome: "pass", seq: 32 }]],
 		]);
 		expect(laneV(read)?.upkeep).toEqual(["t-v3"]);
+		expect(laneV(read)?.servesNotRecorded).toEqual([]);
+	});
+
+	test("shows tasks recorded before serves apart, as not recorded, never as upkeep", () => {
+		const old: EventInput = { type: "task.recorded", actor: APPROVER, lane: "lane-v", task: "t-old", payload: { repo: "Owner/Repo", kind: "docs", base: "c0ffee", model: "model-x", budget: { money_usd: 3, tokens: 3_000_000 }, deadline_minutes: 20, acceptance: ["done"], instructions: "Do t-old." } };
+		const read = input([...VISION_EVENTS, old]);
+		expect([laneV(read)?.upkeep, laneV(read)?.servesNotRecorded]).toEqual([["t-v3"], ["t-old"]]);
+		const recorded = task(read, "t-old").recorded;
+		expect(recorded === NOT_RECORDED ? undefined : recorded.serves).toBe(NOT_RECORDED);
 	});
 
 	test("lists merged pull requests linked to no criterion, and reports links that name nothing, without failing", () => {
 		const read = input();
 		const projection = vision(read);
-		expect(projection.unlinked).toEqual([{ number: 1, title: "Open lane-v", date: "2026-11-21T12:00:00.000Z" }]);
+		expect(projection.unlinked).toEqual([
+			{ number: 6, title: "Claim the last step (decision 0004 step 3; lane-0001, criterion 1)", date: "2026-11-26T12:00:00.000Z" },
+			{ number: 1, title: "Open lane-v", date: "2026-11-21T12:00:00.000Z" },
+		]);
 		expect(projection.problems).toEqual([
 			{ pullRequest: 4, problem: "decision 0003 step 9: decision 0003 has no step 9" },
 			{ pullRequest: 3, problem: "Serves: lane-zz #1: no lane charter has the id lane-zz" },
@@ -229,7 +294,7 @@ describe("each lane criterion, by the work linked to it", () => {
 			{ pullRequest: 5, problem: 'lanes/carried.toml entry 4 is refused: builds must list steps written "decision NNNN step N"' },
 			{ pullRequest: 77, problem: "lanes/carried.toml: #77 is not a pull request merged on main, so the steps it carries for #76 are not credited" },
 		]);
-		expect(projection.history).toMatchObject({ ref: "main", commits: 8, pullRequests: 5 });
+		expect(projection.history).toMatchObject({ ref: "main", commits: 9, pullRequests: 6 });
 	});
 
 	test("is built only when it names decisions: a pull request serving it, however many, leaves it in progress", async () => {
@@ -244,10 +309,24 @@ describe("each lane criterion, by the work linked to it", () => {
 		expect([criterion(unbuilt, 3)?.status, criterion(unbuilt, 3)?.decisions[0]?.steps]).toEqual(["in progress", [{ step: 1, title: "First", builtBy: [{ number: 2, step: "1" }], built: true }, { step: 2, title: "Second", builtBy: [], built: false }]]);
 	});
 
+	test("is built only when every decision it names is, and never by a decision without a build order", () => {
+		const read = input();
+		const withCriterion7 = (text: string): ReadModelInput => ({
+			...read,
+			checkout: { ...checkout, lanes: checkout.lanes.map(charter => (charter.id === "lane-v" ? { ...charter, text: charter.text.replace(/^7\. [\s\S]*?(?=\n\n## Scope)/m, `7. ${text}`) } : charter)) },
+		});
+		// Decision 0003 is built, 0004's step 3 isn't: in progress.
+		const two = withCriterion7("**Two decisions.** Built by [decision 0003](../docs/decisions/0003-three.md) and [decision 0004](../docs/decisions/0004-four.md) step 3.");
+		expect([criterion(two, 7)?.status, criterion(two, 7)?.decisions.map(entry => [entry.decision, entry.built])]).toEqual(["in progress", [["0003", true], ["0004", false]]]);
+		// Decision 0002 has no numbered build order: #3's Builds line links it, and it is never built.
+		const orderless = withCriterion7("**No build order.** Built by [decision 0002](../docs/decisions/0002-two.md).");
+		expect([criterion(orderless, 7)?.status, criterion(orderless, 7)?.decisions]).toEqual(["in progress", [{ decision: "0002", title: "The second decision", cited: "every step", steps: NOT_RECORDED, built: false }]]);
+	});
+
 	test("without main's history, is not recorded unless a task serves it, and never built", () => {
 		const read: ReadModelInput = { ...input(), checkout: { ...checkout, history: NOT_RECORDED } };
 		expect(laneV(read)?.criteria.map(entry => entry.status)).toEqual([NOT_RECORDED, "in progress", NOT_RECORDED, NOT_RECORDED, "in progress", NOT_RECORDED, NOT_RECORDED]);
-		expect(vision(read)).toMatchObject({ history: NOT_RECORDED, unlinked: [], problems: checkout.carriedProblems });
+		expect(vision(read)).toMatchObject({ history: NOT_RECORDED, unlinked: [], problems: checkout.historyProblems });
 	});
 
 	test("is the same on the Lane page and the Flow as on the Vision", () => {
@@ -317,6 +396,17 @@ describe("the traveler", () => {
 		]);
 		const before = task({ ...read, log: readLog(logPath, 18) }, "t-v1").recorded;
 		expect(before === NOT_RECORDED ? [] : before.acceptance.map(entry => entry.verdict)).toEqual([NOT_RECORDED, NOT_RECORDED]);
+		// A second verification's verdict is the newest: its values are shown, not the first's.
+		const again = input([
+			...VISION_EVENTS,
+			cp("verification.started", "t-v1", { verification: 2, session: "t-v1--v2", head: "1".repeat(40), model: "model-y", runtime: "omp", auth: "api_key", minutes: 20, run_minutes: 30, budget: { money_usd: 1, tokens: 100_000 } }),
+			cp("verification.verdict", "t-v1", { verification: 2, session: "t-v1--v2", head: "1".repeat(40), criteria: ["not_checkable", "met"], gates: [], outcome: "criteria", reasons_sha256: "h", comment: "https://github.com/owner/repo/pull/11#issuecomment-3", comment_id: 3, earlier: [] }),
+		]);
+		const newest = task(again, "t-v1").recorded;
+		expect(newest === NOT_RECORDED ? [] : newest.acceptance.map(entry => (entry.verdict === NOT_RECORDED ? entry.verdict : [entry.verdict.value, entry.verdict.verification, entry.verdict.seq]))).toEqual([
+			["not_checkable", 2, 42],
+			["met", 2, 42],
+		]);
 	});
 
 	test("shows each doer session with its purpose, minutes, sandbox, end and spend; the gates; the verification; and the close", () => {
@@ -385,5 +475,25 @@ describe("amber", () => {
 		const moved = input([...VISION_EVENTS, ...extra, cp("change.pushed", "t-v1", { branch: "sf/t-v1", commit: "3".repeat(40) }), cp("change.pushed", "t-v2", { branch: "sf/t-v2", commit: "4".repeat(40) })]);
 		expect(task(moved, "t-v1").lamp.reasons.map(reason => reason.text)).not.toContain("verdict: fail");
 		expect(task(moved, "t-v2").lamp.reasons.map(reason => reason.text)).not.toContain("gate ci: failed");
+	});
+
+	test("lights for a verdict or gate that didn't pass, whatever the outcome, and for refusals under a verifier's id; a conflict clears only once synced, a failed kill never", () => {
+		const head = "5".repeat(40);
+		const open: EventInput[] = [
+			{ type: "task.recorded", actor: APPROVER, lane: "lane-v", task: "t-v5", payload: { repo: "Owner/Repo", kind: "docs", base: "c0ffee", model: "model-x", budget: { money_usd: 3, tokens: 3_000_000 }, deadline_minutes: 20, acceptance: ["done"], serves: [1], instructions: "Do t-v5." } },
+			cp("task.session_started", "t-v5", { role: "doer", session: 1, purpose: "work", minutes: 20 }),
+			cp("change.pushed", "t-v5", { branch: "sf/t-v5", commit: head }),
+			cp("gate.result", "t-v5", { head, gate: "ci", result: "timed_out", conclusion: null }),
+			cp("verification.verdict", "t-v5", { verification: 1, session: "t-v5--v1", head, criteria: ["not_checkable"], gates: [], outcome: "criteria", reasons_sha256: "i", comment: "https://github.com/owner/repo/pull/13#issuecomment-4", comment_id: 4, earlier: [] }),
+			cp("model.refused", "t-v5--v1", { code: "over_budget", count: 1 }),
+			cp("change.conflicted", "t-v5", { code: "merge" }),
+			cp("sandbox.kill_failed", "t-v5", { code: "docker" }),
+		];
+		const texts = (events: readonly EventInput[]): string[] => task(input([...VISION_EVENTS, ...events]), "t-v5").lamp.reasons.filter(reason => reason.color === "amber").map(reason => reason.text);
+		expect(texts(open).sort()).toEqual(["change.conflicted: merge", "gate ci: timed_out", "model.refused: over_budget", "sandbox.kill_failed: docker", "verdict: criteria"]);
+		// Synced, the conflict is past; the verifier's refusal and the failed kill are not.
+		expect(texts([...open, cp("change.synced", "t-v5", { commit: head })]).sort()).toEqual(["gate ci: timed_out", "model.refused: over_budget", "sandbox.kill_failed: docker", "verdict: criteria"]);
+		// Submitted again, every refusal is past, but a failed kill stays lit while the task is open.
+		expect(texts([...open, cp("change.submitted", "t-v5", { branch: "sf/t-v5", commit: head, pull_request: "https://github.com/owner/repo/pull/13" })]).sort()).toEqual(["gate ci: timed_out", "sandbox.kill_failed: docker", "verdict: criteria"]);
 	});
 });

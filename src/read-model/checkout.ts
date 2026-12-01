@@ -4,7 +4,7 @@ import { parseApprovers } from "../control-plane/roster";
 import { loadFactoryBudget, loadFactoryWindow, loadLaneCharters, type LaneCharter, type Window } from "../model-proxy/budgets";
 import type { Amount } from "../model-proxy/policy";
 import { isRecord } from "../util/guards";
-import { CARRIED_FILE, loadHistory, parseCarried, withCarried, type CarriedProblem } from "./history";
+import { CARRIED_FILE, loadHistory, parseCarried, withCarried, type CarriedRecord, type HistoryProblem } from "./history";
 import { NOT_RECORDED, type MainHistory, type Recorded } from "./types";
 
 /**
@@ -37,10 +37,10 @@ export interface Checkout {
 	readonly laws: readonly MarkdownFile[];
 	readonly amendments: readonly MarkdownFile[];
 	readonly decisions: readonly MarkdownFile[];
-	/** Not recorded when the checkout is not a git checkout. Its pull requests' builds include what `lanes/carried.toml` records they carried. */
+	/** Not recorded when the checkout is not a git checkout, or git can't read it. Its pull requests' builds include what `lanes/carried.toml` records they carried. */
 	readonly history: Recorded<MainHistory>;
-	/** What `lanes/carried.toml` holds that can't be credited: a malformed entry, or a pull request not merged on main. */
-	readonly carriedProblems: readonly CarriedProblem[];
+	/** What the history and `lanes/carried.toml` hold that can't be read or credited: git failing, a malformed entry, or a pull request or commit not on main. */
+	readonly historyProblems: readonly HistoryProblem[];
 }
 
 /** The checkout this file is in. */
@@ -80,14 +80,14 @@ export async function loadCheckout(root: string = CHECKOUT_ROOT): Promise<Checko
 }
 
 /** main's history, with what `lanes/carried.toml` records, if the checkout has it. */
-async function historyWithCarried(root: string): Promise<Pick<Checkout, "history" | "carriedProblems">> {
-	const history = await loadHistory(root);
+async function historyWithCarried(root: string): Promise<Pick<Checkout, "history" | "historyProblems">> {
 	const file = Bun.file(join(root, CARRIED_FILE));
-	if (!(await file.exists())) return { history, carriedProblems: [] };
-	const carried = parseCarried(await file.text());
-	if (history === NOT_RECORDED) return { history, carriedProblems: carried.problems };
-	const applied = withCarried(history, carried.entries);
-	return { history: applied.history, carriedProblems: [...carried.problems, ...applied.problems] };
+	const carried: CarriedRecord = (await file.exists()) ? parseCarried(await file.text()) : { entries: [], titleLinksBefore: undefined, problems: [] };
+	const loaded = await loadHistory(root, carried.titleLinksBefore);
+	const problems = [...carried.problems, ...loaded.problems];
+	if (loaded.history === NOT_RECORDED) return { history: NOT_RECORDED, historyProblems: problems };
+	const applied = withCarried(loaded.history, carried.entries);
+	return { history: applied.history, historyProblems: [...problems, ...applied.problems] };
 }
 
 async function markdownFiles(root: string, dir: string, include: (name: string) => boolean): Promise<MarkdownFile[]> {

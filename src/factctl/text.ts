@@ -40,6 +40,7 @@ export function visionText(vision: VisionProjection): string {
 				`\n${lane.id} ${lane.title} [${lane.status}, priority ${lane.priority}]: ${lampText(lane.lamp)}; ${progressText(lane)}`,
 				...lane.criteria.map(criterion => criterionText(criterion, "  ")),
 				lane.upkeep.length === 0 ? undefined : `  upkeep, serving no criterion: ${lane.upkeep.join(", ")}`,
+				lane.servesNotRecorded.length === 0 ? undefined : `  serves ${NOT_RECORDED}, recorded before serves: ${lane.servesNotRecorded.join(", ")}`,
 			),
 		),
 		`\nmerged, linked to no criterion: ${vision.unlinked.length}`,
@@ -233,7 +234,7 @@ function progressText(lane: LaneLine): string {
 }
 
 function positionText(log: LogPosition, asOf?: string): string {
-	const where = log.at < log.head ? `replay: event ${log.at} of ${log.head}; charters and laws as in the checkout` : `event ${log.at} of ${log.head}`;
+	const where = log.at < log.head ? `replay: event ${log.at} of ${log.head}; charters, laws, decisions and main's history are as in the checkout now, not as of event ${log.at}` : `event ${log.at} of ${log.head}`;
 	const chain = log.chain.ok ? `chain verified (${log.chain.count} events)` : `chain broken at event ${log.chain.seq}: ${log.chain.reason}`;
 	return `${where}; ${chain}${asOf === undefined ? "" : `; as of ${asOf}`}`;
 }

@@ -1,7 +1,15 @@
-# Steps a merged pull request carried for a closed stacked pull request, from before a
-# carrying pull request named both in its own Builds: lines (decision 0005 §6). The read
-# model credits each step to `pr`, once `pr` is merged on main.
+# The approver's record of main's history from before the Serves: and Builds: lines
+# (decision 0005 §6).
+#
+# title_links_before: the newest commit on main whose title links work. A title's
+# `decision NNNN step N` and `lane-NNNN, criterion N` count only in this commit and the
+# commits before it, which predate the convention; after it, work links only through its
+# Serves: and Builds: lines, since an agent writes its task's pull request title.
+title_links_before = "8b0ddd741b9538f23ee489ebcd093ffb5a5decb0"
 
+# Steps a merged pull request carried for a closed stacked pull request, from before a
+# carrying pull request named both in its own Builds: lines. The read model credits each
+# step to `pr`, once `pr` is merged on main.
 [[carried]]
 pr = 55
 carries = 53

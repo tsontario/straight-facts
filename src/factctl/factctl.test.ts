@@ -106,7 +106,7 @@ describe("factctl's rooms", () => {
 		expect(JSON.parse(result.out)).toEqual(flow(readModel(8)));
 		expect(JSON.parse((await run("vision", "--at", "8", "--json")).out)).toEqual(vision(readModel(8)));
 		const text = await run("ledger", "--at", "4");
-		expect(text.out.split("\n").slice(0, 2)).toEqual(["replay: event 4 of 21; charters and laws as in the checkout; chain verified (21 events)", "4 of 4 matching events"]);
+		expect(text.out.split("\n").slice(0, 2)).toEqual(["replay: event 4 of 21; charters, laws, decisions and main's history are as in the checkout now, not as of event 4; chain verified (21 events)", "4 of 4 matching events"]);
 		expect(text.out.split("\n").slice(2).map(line => Number(line.split("  ")[0]))).toEqual([1, 2, 3, 4]);
 		expect(await run("flow", "--at", "22")).toEqual({ code: 1, out: "", err: "factctl: the log holds 21 events, so there is no event 22" });
 	});
@@ -122,6 +122,9 @@ describe("factctl's rooms", () => {
 		const visionLines = (await run("vision")).out.split("\n");
 		expect(visionLines).toContain("main's history: not recorded");
 		expect(visionLines).toContain("  1. Alpha works. — not recorded; met: not recorded");
+		// Tasks recorded before serves: what they serve is not recorded, and they aren't upkeep.
+		expect(visionLines).toContain("  serves not recorded, recorded before serves: t-1, t-2");
+		expect(visionLines.filter(line => line.includes("upkeep"))).toEqual([]);
 		const taskLines = (await run("task", "t-2")).out.split("\n");
 		expect(taskLines).toContain("pull request: not recorded");
 		expect(taskLines).toContain("run ended: not recorded");
@@ -159,7 +162,7 @@ describe("factctl's rooms", () => {
 		// The log holds 21 events: only those before the break can be listed.
 		expect([result.code, lines[0], lines[1]]).toEqual([1, "event 21 of 21; chain broken at event 6: payload is not JSON the log accepts", "5 of 5 matching events"]);
 		const replay = await run("ledger", "--at", "12");
-		expect([replay.code, replay.out.split("\n")[0]]).toEqual([1, "replay: event 12 of 21; charters and laws as in the checkout; chain broken at event 6: payload is not JSON the log accepts"]);
+		expect([replay.code, replay.out.split("\n")[0]]).toEqual([1, "replay: event 12 of 21; charters, laws, decisions and main's history are as in the checkout now, not as of event 12; chain broken at event 6: payload is not JSON the log accepts"]);
 	});
 
 	test("supervision prints as lifted only when each of the five laws is in force, and says merges still need an approver", async () => {

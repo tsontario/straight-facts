@@ -107,7 +107,7 @@ export function submitWorkTool(context: Omit<SubmitContext, "exportBundle" | "ha
 		parameters: {
 			type: "object",
 			properties: {
-				title: { type: "string", description: "The pull request's title: one line, at most 200 characters." },
+				title: { type: "string", description: "The pull request's title: one line, at most 200 characters. It may not name a lane criterion or a decision step, as `lane-0003, criterion 2` or `decision 0005 step 4`: the control plane links the work to what the task serves." },
 				body: { type: "string", description: "The pull request's body: what changed and why." },
 			},
 			required: ["title", "body"],

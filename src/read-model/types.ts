@@ -253,6 +253,8 @@ export interface LaneLine {
 	readonly tasks: readonly TaskTag[];
 	/** Its tasks whose records name no criterion: upkeep. */
 	readonly upkeep: readonly string[];
+	/** Its tasks whose records are from before `serves`, so what they serve is not recorded: never upkeep. */
+	readonly servesNotRecorded: readonly string[];
 }
 
 /** Figures that hold for every room reading the log. */
@@ -297,12 +299,12 @@ export interface FlowProjection extends TimedRoom {
 
 /**
  * The Vision, the console's home: each lane by what its charter asks, each success criterion
- * with the work linked to it (decision 0005 §4). Work is linked by the lines on the work itself:
+ * with the work linked to it (decision 0005 §6). Work is linked by the lines on the work itself:
  * a task's `serves`, and a merged pull request's `Serves:` and `Builds:` lines.
  */
 export interface VisionProjection extends TimedRoom {
 	readonly room: "vision";
-	/** The history read, as of the checkout: not recorded when the checkout isn't a git checkout. */
+	/** The history read, as of the checkout: not recorded when the checkout isn't a git checkout, or git can't read it. */
 	readonly history: Recorded<{ readonly ref: string; readonly head: string; readonly commits: number; readonly pullRequests: number }>;
 	/** In priority order, then by id. */
 	readonly lanes: readonly LaneLine[];

@@ -6,6 +6,7 @@ import type { EventLog } from "../event-log/event-log";
 import { FACTORY_BOT } from "../control-plane/identity";
 import { CodeownersError, protectedCore } from "../control-plane/codeowners";
 import { HaltState } from "../halt/halt";
+import { titleLinks } from "../read-model/history";
 import { writesAllowed, type TaskKind } from "../tasks/taxonomy";
 import type { ControlClone } from "./clone";
 import { GitError, GitOutputLimit } from "./git";
@@ -52,8 +53,10 @@ import type { Scanner } from "./scan";
  * 6. scans, with the pinned scanner, the judged commits' changes and the net change
  *    (binary files, merges and file names included), the commits as stored, and the pull
  *    request's title and body. It refuses mentions of people and references to other
- *    repositories in the pull request and the commit messages (L-0006 §1.4), and images or
- *    other media in the pull request;
+ *    repositories in the pull request and the commit messages (L-0006 §1.4), images or
+ *    other media in the pull request, and a title that names a lane criterion or a
+ *    decision step as the read model reads old titles (`titleLinks`), since only the
+ *    task's record links its work (decision 0005 §6);
  * 7. checks that the push fast-forwards the task's own branch, then pushes it; hands any
  *    commit of its own back to the sandbox, so the agent's next submission still
  *    fast-forwards the branch; and opens or updates the branch's pull request, its body
@@ -166,6 +169,13 @@ export async function submitWork(context: SubmitContext, submission: Submission)
 	const { title, body } = submission;
 	if (title.trim() === "" || title.length > TITLE_LIMIT || /[\x00-\x1f\x7f]/.test(title)) {
 		return refuse("invalid", `the title must be one line of 1 to ${TITLE_LIMIT} characters, with no control characters`);
+	}
+	const links = titleLinks(title);
+	if (links.length > 0) {
+		return refuse(
+			"invalid",
+			`the title may not name a lane criterion or a decision step (${links.join(", ")}): the read model would read it as a link, and only the task's record links its work, through the Serves: lines the control plane adds to the body. Say what the work does instead`,
+		);
 	}
 	if (body.length > BODY_LIMIT || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(body)) {
 		return refuse("invalid", `the body must be at most ${BODY_LIMIT} characters, with no control characters but tabs and line breaks`);

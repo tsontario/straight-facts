@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AsFactoryError, asFactory, type TokenScope } from "../control-plane/as-factory";
 import { SOURCE_REPO } from "../images/images";
+import { LINE_BREAK } from "../read-model/history";
 import { isRecord } from "../util/guards";
 import type { ControlClone } from "./clone";
 import { safeConfig } from "./git";
@@ -36,13 +37,14 @@ const PUBLISH_SCOPE: TokenScope = { repo: SOURCE_REPO, permissions: { contents: 
 /**
  * A task's pull request body as the factory publishes it: the agent's body, less any line
  * of its own that starts `Serves:` or `Builds:`, then a `Serves: <lane> #<n>` line for each
- * criterion the task's record names (decision 0005 §4). Squash merges use the body as the
+ * criterion the task's record names (decision 0005 §6). Squash merges use the body as the
  * commit message, so the lines reach `main`, where the read model finds them. Only the
  * approver's record says what a task serves: an agent can't link its work to a criterion.
+ * A lone carriage return ends a line too, as the read model and GitHub may read it.
  */
 export function withServes(body: string, lane: string, serves: readonly number[]): string {
 	const own = body
-		.split("\n")
+		.split(LINE_BREAK)
 		.filter(line => !LINK_LINE.test(line))
 		.join("\n")
 		.trimEnd();

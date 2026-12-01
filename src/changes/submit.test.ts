@@ -184,10 +184,24 @@ test("pushes the factory bot's work to the task's branch and opens its pull requ
 
 test("ends the pull request's body with a Serves line for each criterion the task serves, and drops the agent's own", async () => {
 	commit({ "src/feature.ts": "export const x = 1;\n" });
-	const body = "What and why.\n\nServes: lane-0001 #9\n  builds: decision 0007 step 4\nServesNothing: stays\n";
+	// A lone carriage return ends a line, as GitHub may read it: the line after it is dropped too.
+	const body = "What and why.\rServes: lane-0003 #4\n\nServes: lane-0001 #9\n  builds: decision 0007 step 4\nServesNothing: stays\n";
 	const outcome = await submit(kindOf(KINDS, "feature"), { serves: [2, 4], submission: { title: "Do the thing", body } });
 	expect(outcome).toMatchObject({ ok: true });
 	expect(pullRequests.map(pr => pr.body)).toEqual(["What and why.\n\nServesNothing: stays\n\nServes: lane-0001 #2\nServes: lane-0001 #4\n"]);
+});
+
+test("refuses a title the read model would read as a link to a criterion or a step, telling the agent why", async () => {
+	commit({ "src/feature.ts": "export const x = 1;\n" });
+	const titles = ["Build it (decision 0005 step 4)", "Serve it (lane-0003, criterion 2)", "(lane-0003 criterion 2; decision 0005, step 4)", "Per Decision 0005, Step 6a"];
+	for (const title of titles) {
+		const outcome = await submit(kindOf(KINDS, "feature"), { serves: [2], submission: { title, body: "What and why." } });
+		expect(outcome).toMatchObject({ ok: false, code: "invalid" });
+		expect(outcome.ok ? "" : outcome.detail).toContain("the title may not name a lane criterion or a decision step");
+	}
+	expect([pullRequests, pushed, refusals()]).toEqual([[], [], titles.map(() => ({ code: "invalid" }))]);
+	// Naming a decision, or a section of one, links nothing: accepted.
+	expect(await submit(kindOf(KINDS, "feature"), { serves: [2], submission: { title: "Follow decision 0005 §6", body: "What and why." } })).toMatchObject({ ok: true });
 });
 
 test("refuses commits that anyone but the factory bot authored or committed", async () => {
@@ -288,6 +302,7 @@ test("refuses an empty submission and a malformed title or body, recording only 
 		{ title: "", body: "" },
 		{ title: "two\nlines", body: "" },
 		{ title: "a\u0000b", body: "" },
+		{ title: "a\rb", body: "" },
 		{ title: "x".repeat(201), body: "" },
 		{ title: "ok", body: "x".repeat(20_001) },
 		{ title: "ok", body: "a\u0000b" },

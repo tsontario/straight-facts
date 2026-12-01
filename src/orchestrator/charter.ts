@@ -6,7 +6,7 @@ import { frontMatter } from "../read-model/checkout";
 /**
  * A lane charter's body as `record` and the read model read it: its `## ` sections, and the
  * numbered success criteria (L-0008 §1). A task's `serves` names criteria by these numbers
- * (decision 0005 §4), so both read them with this one parser.
+ * (decision 0005 §6), so both read them with this one parser.
  */
 
 /** A success criterion as its charter writes it. */

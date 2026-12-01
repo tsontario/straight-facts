@@ -172,10 +172,14 @@ export const VISION_FILES: Readonly<Record<string, string>> = {
 	].join("\n"),
 };
 
-/** A commit of the Vision's history: its message, and whether it lands on a side branch merged into main with a merge commit. */
+/**
+ * A commit of the Vision's history: its message, whether it lands on a side branch merged
+ * into main with a merge commit, and whether it is the newest whose title links work.
+ */
 export interface HistoryEntry {
 	readonly message: string;
 	readonly side?: boolean;
+	readonly titleLinksBefore?: boolean;
 }
 
 /** Oldest first. */
@@ -198,25 +202,33 @@ export const HISTORY: readonly HistoryEntry[] = [
 		].join("\n"),
 	},
 	{ message: "Second step (#4)\n\nBuilds: decision 0003 step 2\r\nBuilds: decision 0003 step 9\r\n" },
-	{ message: "Part of step two (decision 0004, step 2a) (#5)" },
+	{ message: "Part of step two (decision 0004, step 2a) (#5)", titleLinksBefore: true },
+	// After the convention: a title's links are an agent's words, and link nothing.
+	{ message: "Claim the last step (decision 0004 step 3; lane-0001, criterion 1) (#6)" },
 	{ message: "Side work (#99)\n\nServes: lane-v #1", side: true },
 	{ message: "Tidy, pushed straight to main" },
 ];
 
-/** Writes the Vision's checkout at `root`, as a git checkout whose `main` has `HISTORY`, one day apart from 2026-11-20. */
-export function writeVisionCheckout(root: string): void {
+/**
+ * Writes the Vision's checkout at `root`, as a git checkout whose `main` has `HISTORY`, one
+ * day apart from 2026-11-20, and whose `lanes/carried.toml` names the commit `HISTORY` marks
+ * as `title_links_before`. Returns that commit.
+ */
+export function writeVisionCheckout(root: string): string {
 	for (const [path, text] of Object.entries(VISION_FILES)) {
 		mkdirSync(join(root, path, ".."), { recursive: true });
 		writeFileSync(join(root, path), text);
 	}
-	const git = (args: readonly string[], day = 20): void => {
+	const git = (args: readonly string[], day = 20): string => {
 		const date = `2026-11-${String(day).padStart(2, "0")}T12:00:00Z`;
 		const identity = { GIT_AUTHOR_NAME: "Someone", GIT_AUTHOR_EMAIL: "someone@example.com", GIT_COMMITTER_NAME: "Someone", GIT_COMMITTER_EMAIL: "someone@example.com", GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date };
 		const result = Bun.spawnSync(["git", "-c", "core.hooksPath=/dev/null", "-C", root, ...args], { env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", ...identity } });
 		if (result.exitCode !== 0) throw new Error(`git ${args.join(" ")}: ${result.stderr.toString()}`);
+		return result.stdout.toString().trim();
 	};
 	git(["init", "--quiet", "--initial-branch=main"]);
 	git(["add", "--all"]);
+	let cutoff = "";
 	HISTORY.forEach((entry, index) => {
 		const day = 20 + index;
 		if (entry.side) {
@@ -227,7 +239,11 @@ export function writeVisionCheckout(root: string): void {
 		} else {
 			git(["commit", "--quiet", "--allow-empty", "-m", entry.message], day);
 		}
+		if (entry.titleLinksBefore) cutoff = git(["rev-parse", "HEAD"]);
 	});
+	// The approver records the commit once it is on main: the file in the checkout names it.
+	writeFileSync(join(root, "lanes/carried.toml"), `title_links_before = "${cutoff}"\n\n${VISION_FILES["lanes/carried.toml"]}`);
+	return cutoff;
 }
 
 const H1 = "1".repeat(40);

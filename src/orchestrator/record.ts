@@ -25,7 +25,7 @@ import { taskBudget, type TaskFile } from "./task-file";
  * - a kind not declared in `tasks/taxonomy.toml` (`undeclared_kind`, L-0009 §1);
  * - a lane without an open charter in `lanes/` (`no_lane`, L-0008 §3);
  * - a `serves` naming a number that isn't one of the lane charter's numbered success
- *   criteria (`unknown_criterion`, decision 0005 §4);
+ *   criteria (`unknown_criterion`, decision 0005 §6);
  * - an id used before (`reused_id`: criteria can't change once work begins, L-0019 §4);
  * - a model outside the price policy (`unknown_model`);
  * - a halt covering its lane or repository (`halted`, L-0005);

@@ -94,7 +94,9 @@ const laneA: LaneLine = {
 	recentDefects: NOT_RECORDED,
 	openDecisions: 1,
 	tasks: [t1, t2],
-	upkeep: ["t-1", "t-2"],
+	// Recorded before `serves`: what they serve is not recorded, and they aren't upkeep.
+	upkeep: [],
+	servesNotRecorded: ["t-1", "t-2"],
 };
 
 const laneB: LaneLine = {
@@ -131,7 +133,8 @@ const laneB: LaneLine = {
 			pullRequest: NOT_RECORDED,
 		},
 	],
-	upkeep: ["t-3"],
+	upkeep: [],
+	servesNotRecorded: ["t-3"],
 };
 
 const laneC: LaneLine = {
@@ -150,6 +153,7 @@ const laneC: LaneLine = {
 	openDecisions: 0,
 	tasks: [],
 	upkeep: [],
+	servesNotRecorded: [],
 };
 
 describe("the read model, rebuilt from a recorded log", () => {

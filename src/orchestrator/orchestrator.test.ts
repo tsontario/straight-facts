@@ -267,6 +267,20 @@ describe("the orchestrator, with sessions of its own making", () => {
 		expect(started()).toEqual(["t-a"]);
 	});
 
+	test("launches a task's session with the criteria its record serves, for its pull request's Serves lines, and none for a record without them", async () => {
+		record("task.recorded", "t-serves", { repo: REPO, kind: "docs", base: BASE, model: "some-model", budget: { money_usd: 2, tokens: 2_000_000 }, deadline_minutes: 10, acceptance: ["it is done"], serves: [2, 4], instructions: "Do it.\n" }, "lane-0002", "@approver");
+		task("t-upkeep");
+		agents.set("t-serves", "submit");
+		agents.set("t-upkeep", "submit");
+		const o = orchestrator();
+		await pass(o, "t-serves", "t-upkeep");
+		await settle();
+		expect(launches.map(spec => [spec.taskId, spec.serves])).toEqual([
+			["t-serves", [2, 4]],
+			["t-upkeep", []],
+		]);
+	});
+
 	test("closes a task whose agent stops without submitting after one follow-up, or whose last call was refused over budget", async () => {
 		task("t-quiet");
 		task("t-broke");

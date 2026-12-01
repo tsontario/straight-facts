@@ -22,14 +22,14 @@ scripts/as-factory.sh git push -u origin my-branch
 scripts/as-factory.sh gh pr create --fill
 ```
 
-A pull request's body ends with what it serves and builds, one per line, so the console can show each lane criterion with the work linked to it ([decision 0005](docs/decisions/0005-console.md) §4):
+A pull request's body ends with what it serves and builds, one per line, so the console can show each lane criterion with the work linked to it ([decision 0005](docs/decisions/0005-console.md) §6):
 
 ```
 Serves: lane-0003 #2
 Builds: decision 0005 step 3
 ```
 
-`Serves:` names a lane and the number of one of its success criteria; `Builds:` a decision and a step of its build order, optional. Pull requests are squash-merged with their body as the commit message, so these lines land in `main`'s history, where the read model finds them. The control plane writes a task's `Serves:` lines itself, from its task file's `serves`.
+`Serves:` names a lane and the number of one of its success criteria; `Builds:` a decision and a step of its build order, optional. Pull requests are squash-merged with their body as the commit message, so these lines land in `main`'s history, where the read model finds them. A title no longer links work: only titles up to the commit `title_links_before` in `lanes/carried.toml` names are read that way. The control plane writes a task's `Serves:` lines itself, from its task file's `serves`, and refuses a task's pull request whose title names a criterion or a step.
 
 ## Running tasks
 
