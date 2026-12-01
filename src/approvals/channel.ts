@@ -1,5 +1,5 @@
 import type { JsonValue } from "../event-log/canonical-json";
-import type { EventLog } from "../event-log/event-log";
+import type { EventLog, EventSource } from "../event-log/event-log";
 import { outsideReferences } from "../changes/checks";
 import type { Scanner } from "../changes/scan";
 import { HaltState, liftHalt, type HaltOptions } from "../halt/halt";
@@ -66,7 +66,7 @@ export interface ChannelState {
 }
 
 /** Replays the channel's state from the log. Decisions count only under an approver's name. */
-export function channelState(log: EventLog, approvers: ReadonlySet<string>): ChannelState {
+export function channelState(log: EventSource, approvers: ReadonlySet<string>): ChannelState {
 	const requests = new Map<string, RequestRecord>();
 	const byIssue = new Map<number, RequestRecord>();
 	const haltIssues = new Map<number, { scope: string; raised: number; closed: boolean }>();

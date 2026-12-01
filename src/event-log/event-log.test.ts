@@ -1,10 +1,10 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { canonicalJson, type JsonValue } from "./canonical-json";
-import { EventLog, EventLogError, GENESIS_HASH, type EventInput, type LoggedEvent, type VerifyResult } from "./event-log";
+import { EventLog, EventLogError, EventLogReader, GENESIS_HASH, NoEventLogError, type EventInput, type LoggedEvent, type VerifyResult } from "./event-log";
 
 let dir: string;
 let path: string;
@@ -327,6 +327,133 @@ log.close();
 		const indexes = db.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'events' AND sql IS NOT NULL").all();
 		db.close();
 		expect(indexes.map(index => index.name)).toEqual(["events_task"]);
+	});
+});
+
+describe("EventLogReader.openReadOnly", () => {
+	/** The reader's own SQLite connection, as code that reached past its methods would use it. */
+	function connection(reader: EventLogReader): Database {
+		const db: unknown = Reflect.get(reader, "db");
+		if (!(db instanceof Database)) throw new Error("the reader keeps its connection as db");
+		return db;
+	}
+
+	test("refuses a path where no log exists, and creates nothing there", () => {
+		expect(() => EventLogReader.openReadOnly(path)).toThrow(new EventLogError(`no event log at ${path}`));
+		expect(readdirSync(dir)).toEqual([]);
+	});
+
+	test("refuses a file that isn't an SQLite database, an empty one included, and creates nothing beside it", () => {
+		for (const content of ["", "not a database at all"]) {
+			writeFileSync(path, content);
+			expect(() => EventLogReader.openReadOnly(path)).toThrow(new EventLogError(`not an event log: ${path} is not an SQLite database`));
+			expect(readdirSync(dir)).toEqual(["events.db"]);
+		}
+	});
+
+	test("refuses a database that holds no event log, and leaves the WAL file it made, which a writer may use", () => {
+		raw("CREATE TABLE other (a)");
+		rmSync(`${path}-wal`, { force: true });
+		rmSync(`${path}-shm`, { force: true });
+		expect(() => EventLogReader.openReadOnly(path)).toThrow(/^cannot read the event log at .*no such table: events/);
+		expect(existsSync(`${path}-wal`)).toBe(true);
+	});
+
+	test("says no log is there only when no file is", () => {
+		expect(() => EventLogReader.openReadOnly(path)).toThrow(NoEventLogError);
+		writeFileSync(path, "x");
+		const error = (() => {
+			try {
+				EventLogReader.openReadOnly(path);
+			} catch (thrown) {
+				return thrown;
+			}
+		})();
+		expect([error instanceof EventLogError, error instanceof NoEventLogError]).toEqual([true, false]);
+	});
+
+	test.skipIf(process.getuid?.() === 0)("reports a WAL file it may not create as an event log error", () => {
+		seeded();
+		raw("PRAGMA wal_checkpoint(TRUNCATE)");
+		rmSync(`${path}-wal`, { force: true });
+		rmSync(`${path}-shm`, { force: true });
+		chmodSync(dir, 0o500);
+		try {
+			expect(() => EventLogReader.openReadOnly(path)).toThrow(EventLogError);
+		} finally {
+			chmodSync(dir, 0o700);
+		}
+	});
+
+	test("its connection refuses every write, whatever the statement", () => {
+		const events = seeded();
+		const before = readFileSync(path);
+		const reader = EventLogReader.openReadOnly(path);
+		const db = connection(reader);
+		for (const statement of [
+			`INSERT INTO events (seq, id, ts, type, actor, lane, task, payload, prev_hash, hash) VALUES (4, 'x', 't', 'a.b', 'me', NULL, NULL, '{}', 'p', 'h')`,
+			"UPDATE events SET actor = 'me'",
+			"DELETE FROM events",
+			"DROP TRIGGER events_no_update",
+			"CREATE TABLE other (a)",
+			"PRAGMA user_version = 7",
+		]) {
+			expect(() => db.run(statement)).toThrow(/attempt to write a readonly database/);
+		}
+		expect("append" in reader).toBe(false);
+		reader.close();
+		expect(readFileSync(path)).toEqual(before);
+		const log = EventLog.open(path);
+		expect(log.verify()).toEqual({ ok: true, count: 3 });
+		expect([...log.read()]).toEqual(events);
+		log.close();
+	});
+
+	test("reads what EventLog writes while another connection appends, and holds one view inside snapshot", () => {
+		const events = seeded();
+		const reader = EventLogReader.openReadOnly(path);
+		expect([...reader.read()]).toEqual(events);
+		const writer = EventLog.open(path);
+		const fourth = writer.append({ type: "task.ended", actor: "agent-1", lane: "lane-0001", task: "task-1", payload: { ok: true } });
+		expect([...reader.read()]).toEqual([...events, fourth]);
+		expect([...reader.readTask("task-1")].map(event => event.seq)).toEqual([2, 3, 4]);
+		expect(reader.verify()).toEqual({ ok: true, count: 4 });
+		const seen = reader.snapshot(log => {
+			const first = [...log.read()].length;
+			writer.append({ type: "task.ended", actor: "agent-1", payload: {} });
+			return [first, [...log.read()].length, log.verify()];
+		});
+		expect(seen).toEqual([4, 4, { ok: true, count: 4 }]);
+		expect([...reader.read()].length).toBe(5);
+		writer.close();
+		reader.close();
+	});
+
+	test("opens a log whose WAL files the last writer's close removed, and leaves the log file as it was", () => {
+		const events = seeded();
+		raw("PRAGMA wal_checkpoint(TRUNCATE)");
+		// SQLite removes them when the last connection closes, unless the build keeps them, as macOS's does.
+		rmSync(`${path}-wal`, { force: true });
+		rmSync(`${path}-shm`, { force: true });
+		const before = readFileSync(path);
+		const reader = EventLogReader.openReadOnly(path);
+		expect([...reader.read()]).toEqual(events);
+		reader.close();
+		expect(readFileSync(path)).toEqual(before);
+	});
+
+	test("opening while a writer has events only in its WAL leaves them there, for both to read", () => {
+		const writer = EventLog.open(path);
+		const events = sample.map(input => writer.append(input));
+		expect(readFileSync(`${path}-wal`).length).toBeGreaterThan(0);
+		const reader = EventLogReader.openReadOnly(path);
+		expect([...reader.read()]).toEqual(events);
+		const fourth = writer.append({ type: "task.ended", actor: "agent-1", payload: {} });
+		expect([...reader.read()]).toEqual([...events, fourth]);
+		expect([...writer.read()]).toEqual([...events, fourth]);
+		expect(reader.verify()).toEqual({ ok: true, count: 4 });
+		reader.close();
+		writer.close();
 	});
 });
 
