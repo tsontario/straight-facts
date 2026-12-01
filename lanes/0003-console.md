@@ -4,7 +4,7 @@ title: Console
 status: open
 priority: 3
 sponsor: "@tsontario"
-opened: YYYY-MM-DD # the day the approver accepts this charter
+opened: 2026-11-30
 budget:
   money_usd: 150
   tokens: 15000000
