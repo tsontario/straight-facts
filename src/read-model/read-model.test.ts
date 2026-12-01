@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { EventLog, type EventInput } from "../event-log/event-log";
 import { CHECKOUT_ROOT, loadCheckout, type Checkout } from "./checkout";
 import { readLog, ReplayError } from "./log";
-import { desk, floor, halt, lane, ledger, ProjectionError, rules, STATIONS, SUPERVISING_LAWS, task, type ReadModelInput } from "./projections";
+import { desk, flow, halt, lane, ledger, ProjectionError, rules, STATIONS, SUPERVISING_LAWS, task, type ReadModelInput } from "./projections";
 import { APPROVER, AS_OF, EVENTS, eventTime, PULL_REQUEST, recordLog, writeCheckout } from "./test-support";
 import { NOT_RECORDED, type LaneLine, type TaskTag } from "./types";
 
@@ -41,13 +41,11 @@ const t1: TaskTag = {
 	repo: "Owner/Repo",
 	state: { state: "submitted" },
 	station: "Gates",
-	lamp: {
-		color: "blue",
-		reasons: [
-			{ color: "amber", text: "change.refused: empty", seq: 6 },
-			{ color: "blue", text: "approval requested on issue #41" },
-		],
-	},
+	// Its refused submission (event 6) no longer lights it: it submitted since (event 8).
+	lamp: { color: "blue", reasons: [{ color: "blue", text: "approval requested on issue #41" }] },
+	serves: NOT_RECORDED,
+	verdicts: [],
+	pullRequest: PULL_REQUEST,
 };
 
 const t2: TaskTag = {
@@ -64,17 +62,24 @@ const t2: TaskTag = {
 			{ color: "green", text: "session started; no stop recorded", seq: 13 },
 		],
 	},
+	serves: NOT_RECORDED,
+	verdicts: [],
+	pullRequest: NOT_RECORDED,
 };
+
+/** A criterion from a checkout with no git history: no pull request is known, and no task serves it. */
+const unknown = (number: number, title: string, text: string): LaneLine["criteria"][number] => ({ number, title, text, status: NOT_RECORDED, met: NOT_RECORDED, decisions: [], pullRequests: [], tasks: [], problems: [] });
+const noProgress = { notStarted: 0, inProgress: 0, built: 0, notRecorded: 0, laneClosed: 0, met: NOT_RECORDED } as const;
 
 const laneA: LaneLine = {
 	id: "lane-a",
 	title: "Alpha",
 	status: "open",
+	closed: null,
 	priority: 1,
 	lamp: {
 		color: "blue",
 		reasons: [
-			{ color: "amber", text: "t-1: change.refused: empty", seq: 6 },
 			{ color: "blue", text: "t-1: approval requested on issue #41" },
 			{ color: "green", text: "t-2: working", seq: 13 },
 			{ color: "green", text: "t-2: session started; no stop recorded", seq: 13 },
@@ -84,20 +89,22 @@ const laneA: LaneLine = {
 	// r1 settled at $0.12 and 600 tokens; r2 never settled, so it counts in full.
 	budget: { total: { nanoUsd: usd(10), tokens: 1_000_000 }, spent: { nanoUsd: usd(0.15), tokens: 700 }, remaining: { nanoUsd: usd(9.85), tokens: 999_300 } },
 	window: { start: "2026-11-01", weeks: 6, closes: "2026-12-13", daysLeft: 12, open: true },
-	criteria: [
-		{ number: 1, title: "Alpha works.", progress: NOT_RECORDED },
-		{ number: 2, title: "Alpha is documented.", progress: NOT_RECORDED },
-	],
+	criteria: [unknown(1, "Alpha works.", "**Alpha works.** It is shown by a test.\n   - A detail that is not a criterion."), unknown(2, "Alpha is documented.", "Alpha is documented. In the docs.")],
+	progress: { ...noProgress, notRecorded: 2 },
 	breaker: NOT_RECORDED,
 	recentDefects: NOT_RECORDED,
 	openDecisions: 1,
 	tasks: [t1, t2],
+	// Recorded before `serves`: what they serve is not recorded, and they aren't upkeep.
+	upkeep: [],
+	servesNotRecorded: ["t-1", "t-2"],
 };
 
 const laneB: LaneLine = {
 	id: "lane-b",
 	title: "Beta",
 	status: "open",
+	closed: null,
 	priority: 2,
 	lamp: {
 		color: "red",
@@ -110,6 +117,7 @@ const laneB: LaneLine = {
 	budget: { total: { nanoUsd: usd(5), tokens: 500_000 }, spent: { nanoUsd: 0, tokens: 0 }, remaining: { nanoUsd: usd(5), tokens: 500_000 } },
 	window: NOT_RECORDED,
 	criteria: [],
+	progress: noProgress,
 	breaker: NOT_RECORDED,
 	recentDefects: NOT_RECORDED,
 	openDecisions: 0,
@@ -122,31 +130,41 @@ const laneB: LaneLine = {
 			state: NOT_RECORDED,
 			station: NOT_RECORDED,
 			lamp: { color: "amber", reasons: [{ color: "amber", text: "recording refused: no_criteria", seq: 14 }] },
+			serves: NOT_RECORDED,
+			verdicts: [],
+			pullRequest: NOT_RECORDED,
 		},
 	],
+	upkeep: [],
+	servesNotRecorded: ["t-3"],
 };
 
 const laneC: LaneLine = {
 	id: "lane-c",
 	title: "Gamma",
 	status: "closed",
+	// Closed, its charter gives no closed date.
+	closed: NOT_RECORDED,
 	priority: 3,
 	lamp: { color: "white", reasons: [] },
 	quiet: true,
 	budget: { total: { nanoUsd: usd(1), tokens: 1000 }, spent: { nanoUsd: 0, tokens: 0 }, remaining: { nanoUsd: usd(1), tokens: 1000 } },
 	window: { start: "2026-10-01", weeks: 1, closes: "2026-10-08", daysLeft: 0, open: false },
 	criteria: [],
+	progress: noProgress,
 	breaker: NOT_RECORDED,
 	recentDefects: NOT_RECORDED,
 	openDecisions: 0,
 	tasks: [],
+	upkeep: [],
+	servesNotRecorded: [],
 };
 
 describe("the read model, rebuilt from a recorded log", () => {
-	test("the Floor: every lane's line, the factory's halt, budget, supervision and lamp", () => {
-		expect(floor(input())).toEqual({
-			version: 2,
-			room: "floor",
+	test("the Flow: every lane's line, the factory's halt, budget, supervision and lamp", () => {
+		expect(flow(input())).toEqual({
+			version: 3,
+			room: "flow",
 			log: { at: 21, head: 21, atTime: eventTime(21), chain: chain21 },
 			asOf: AS_OF.toISOString(),
 			lamp: {
@@ -182,7 +200,7 @@ describe("the read model, rebuilt from a recorded log", () => {
 	});
 
 	test("a replay shows the factory as of the event asked for, with the checkout as it is", () => {
-		const projection = floor({ ...input(8), asOf: new Date(eventTime(8)) });
+		const projection = flow({ ...input(8), asOf: new Date(eventTime(8)) });
 		expect(projection.log).toEqual({ at: 8, head: 21, atTime: eventTime(8), chain: chain21 });
 		expect(projection.halts).toEqual([]);
 		expect(projection.waitingOnYou).toBe(0);
@@ -193,9 +211,8 @@ describe("the read model, rebuilt from a recorded log", () => {
 				state: { state: "working" },
 				station: "Cells",
 				lamp: {
-					color: "amber",
+					color: "green",
 					reasons: [
-						{ color: "amber", text: "change.refused: empty", seq: 6 },
 						{ color: "green", text: "working", seq: 2 },
 						{ color: "green", text: "session started; no stop recorded", seq: 2 },
 					],
@@ -205,13 +222,13 @@ describe("the read model, rebuilt from a recorded log", () => {
 		expect(projection.lanes[0]?.budget.spent).toEqual({ nanoUsd: usd(0.15), tokens: 700 });
 		expect(projection.lanes[0]?.window).toEqual({ start: "2026-11-01", weeks: 6, closes: "2026-12-13", daysLeft: 12, open: true });
 		expect(projection.lanes[1]?.lamp.reasons).toEqual([{ color: "red", text: "the lane's wall-clock window is not given, so every task is refused" }]);
-		expect(floor({ ...input(0), asOf: AS_OF }).lanes.flatMap(line => line.tasks)).toEqual([]);
+		expect(flow({ ...input(0), asOf: AS_OF }).lanes.flatMap(line => line.tasks)).toEqual([]);
 	});
 
 	test("a lane's screen: its line and its charter as written", () => {
 		const projection = lane(input(), "lane-a");
 		expect(projection).toEqual({
-			version: 2,
+			version: 3,
 			room: "lane",
 			log: { at: 21, head: 21, atTime: eventTime(21), chain: chain21 },
 			asOf: AS_OF.toISOString(),
@@ -231,7 +248,7 @@ describe("the read model, rebuilt from a recorded log", () => {
 
 	test("a task's traveler: what was recorded, each state with its event, sessions, spend and pull request", () => {
 		expect(task(input(), "t-1")).toEqual({
-			version: 2,
+			version: 3,
 			room: "task",
 			log: { at: 21, head: 21, atTime: eventTime(21), chain: chain21 },
 			asOf: AS_OF.toISOString(),
@@ -249,9 +266,10 @@ describe("the read model, rebuilt from a recorded log", () => {
 				deadlineMinutes: 10,
 				deadline: NOT_RECORDED,
 				instructions: "\n  Write the alpha docs.  \nThen link them.",
+				serves: NOT_RECORDED,
 				acceptance: [
-					{ number: 1, text: "docs exist", shown: NOT_RECORDED },
-					{ number: 2, text: "docs are linked", shown: NOT_RECORDED },
+					{ number: 1, text: "docs exist", verdict: NOT_RECORDED },
+					{ number: 2, text: "docs are linked", verdict: NOT_RECORDED },
 				],
 			},
 			state: { state: "submitted" },
@@ -262,17 +280,52 @@ describe("the read model, rebuilt from a recorded log", () => {
 				{ state: { state: "working" }, station: "Cells", seq: 2, ts: eventTime(2) },
 				{ state: { state: "submitted" }, station: "Gates", seq: 11, ts: eventTime(11) },
 			],
-			sessions: [{ seq: 2, started: eventTime(2), model: "model-x", deadline: "2026-12-01T10:11:00.000Z", stop: { seq: 10, ts: eventTime(10), reason: "exited", exitCode: 0 }, elapsedMs: 480_000, spent: { nanoUsd: usd(0.15), tokens: 700 } }],
+			// A hand run recorded no session events: its sandbox is its session.
+			sessions: [
+				{
+					seq: 2,
+					started: eventTime(2),
+					number: NOT_RECORDED,
+					purpose: NOT_RECORDED,
+					minutes: NOT_RECORDED,
+					model: "model-x",
+					deadline: "2026-12-01T10:11:00.000Z",
+					sandbox: { seq: 2, ts: eventTime(2) },
+					stop: { seq: 10, ts: eventTime(10), reason: "exited", exitCode: 0 },
+					ended: NOT_RECORDED,
+					elapsedMs: 480_000,
+					spent: { nanoUsd: usd(0.15), tokens: 700 },
+				},
+			],
 			budget: { total: { nanoUsd: usd(2), tokens: 2_000_000 }, spent: { nanoUsd: usd(0.15), tokens: 700 }, remaining: { nanoUsd: usd(1.85), tokens: 1_999_300 } },
+			gates: [],
+			verifications: [],
+			verified: NOT_RECORDED,
+			closed: NOT_RECORDED,
 			pullRequest: PULL_REQUEST,
 			endReason: "submitted",
-			events: EVENTS.slice(0, 11).map((event, index) => ({ seq: index + 1, type: event.type, actor: event.actor })),
+			events: EVENTS.slice(0, 11).map((event, index) => ({ seq: index + 1, type: event.type, actor: event.actor, task: "t-1" })),
 		});
 	});
 
 	test("what the log lacks is not recorded: a stop, a pull request, an end, and everything of a task never recorded", () => {
 		const running = task(input(), "t-2");
-		expect(running.sessions).toEqual([{ seq: 13, started: eventTime(13), model: "model-x", deadline: "2026-12-01T10:22:00.000Z", stop: NOT_RECORDED, elapsedMs: AS_OF.getTime() - Date.parse(eventTime(13)), spent: { nanoUsd: 0, tokens: 0 } }]);
+		expect(running.sessions).toEqual([
+			{
+				seq: 13,
+				started: eventTime(13),
+				number: NOT_RECORDED,
+				purpose: NOT_RECORDED,
+				minutes: NOT_RECORDED,
+				model: "model-x",
+				deadline: "2026-12-01T10:22:00.000Z",
+				sandbox: { seq: 13, ts: eventTime(13) },
+				stop: NOT_RECORDED,
+				ended: NOT_RECORDED,
+				elapsedMs: AS_OF.getTime() - Date.parse(eventTime(13)),
+				spent: { nanoUsd: 0, tokens: 0 },
+			},
+		]);
 		expect([running.pullRequest, running.endReason]).toEqual([NOT_RECORDED, NOT_RECORDED]);
 		const refused = task(input(), "t-3");
 		expect([refused.recorded, refused.state, refused.station, refused.budget, refused.pullRequest, refused.endReason]).toEqual([NOT_RECORDED, NOT_RECORDED, NOT_RECORDED, NOT_RECORDED, NOT_RECORDED, NOT_RECORDED]);
@@ -287,7 +340,7 @@ describe("the read model, rebuilt from a recorded log", () => {
 			{ type: "approval.granted", actor: APPROVER, lane: "lane-a", task: "t-2", payload: { request: "req-2", comment: 900, until: "2026-12-05" } },
 		];
 		expect(desk(input(undefined, granted))).toEqual({
-			version: 2,
+			version: 3,
 			room: "desk",
 			log: { at: 23, head: 23, atTime: eventTime(23), chain: { ok: true, count: 23 } },
 			waitingOnYou: [
@@ -331,12 +384,12 @@ describe("the read model, rebuilt from a recorded log", () => {
 
 	test("the Stop room: the halts in force, the scopes, and the sessions a halt would stop", () => {
 		expect(halt(input())).toEqual({
-			version: 2,
+			version: 3,
 			room: "halt",
 			log: { at: 21, head: 21, atTime: eventTime(21), chain: chain21 },
 			inForce: [{ scope: "lane:lane-b", by: APPROVER, reason: "beta misbehaves", seq: 17, ts: eventTime(17) }],
 			scopes: ["factory", "lane:lane-a", "lane:lane-b", "lane:lane-c", "repo:owner/repo"],
-			sessions: [{ task: "t-2", lane: "lane-a", repo: "owner/repo", seq: 13, started: eventTime(13) }],
+			sessions: [{ task: "t-2", session: "t-2", lane: "lane-a", repo: "owner/repo", seq: 13, started: eventTime(13) }],
 		});
 		expect(halt(input(18)).inForce.map(entry => entry.scope)).toEqual(["factory", "lane:lane-b"]);
 	});
@@ -429,7 +482,7 @@ describe("the read model, rebuilt from a recorded log", () => {
 
 	test("every projection is plain JSON: what --json prints is the projection itself", () => {
 		const read = input();
-		for (const projection of [floor(read), lane(read, "lane-a"), task(read, "t-1"), desk(read), ledger(read.log), halt(read), rules(checkout)]) {
+		for (const projection of [flow(read), lane(read, "lane-a"), task(read, "t-1"), desk(read), ledger(read.log), halt(read), rules(checkout)]) {
 			expect(JSON.parse(JSON.stringify(projection))).toEqual(projection);
 		}
 	});
@@ -440,15 +493,15 @@ describe("lamps and stations", () => {
 
 	test("a task closed not done is off the line and amber, and no longer lights its lane", () => {
 		const read = input(undefined, [...base, { type: "task.run_ended", actor: "control-plane", lane: "lane-a", task: "t-1", payload: { reason: "deadline", pull_request: null, follow_ups: 0 } }]);
-		const tag = floor(read).lanes[0]?.tasks[0];
+		const tag = flow(read).lanes[0]?.tasks[0];
 		expect([tag?.station, tag?.state, tag?.lamp]).toEqual(["off the line", { state: "closed", outcome: "not_done", reason: "deadline" }, { color: "amber", reasons: [{ color: "amber", text: "closed, not done: deadline", seq: 2 }] }]);
-		expect(floor(read).lanes[0]?.lamp).toEqual({ color: "white", reasons: [] });
-		expect(floor(read).lanes[0]?.quiet).toBe(true);
+		expect(flow(read).lanes[0]?.lamp).toEqual({ color: "white", reasons: [] });
+		expect(flow(read).lanes[0]?.quiet).toBe(true);
 	});
 
 	test("a halt of a task's repository stops the task, and a queued task waits at Orders", () => {
 		const read = input(undefined, [...base, { type: "halt.raised", actor: APPROVER, payload: { scope: "repo:owner/repo", reason: "" } }]);
-		const line = floor(read).lanes[0];
+		const line = flow(read).lanes[0];
 		expect(line?.tasks[0]?.station).toBe("Orders");
 		expect(line?.tasks[0]?.lamp).toEqual({ color: "red", reasons: [{ color: "red", text: "halt in force: repo:owner/repo", seq: 2 }] });
 		expect(line?.lamp.color).toBe("red");
@@ -464,7 +517,7 @@ describe("lamps and stations", () => {
 			payload: { reservation: `r-${lane}`, model: "model-x", counted_input: 1, max_tokens: 1, reserved_nano_usd: nanoUsd, reserved_tokens: tokens },
 		});
 		const read = input(undefined, [reserve("lane-c", "t-9", 0, 1000), reserve("lane-a", "t-8", usd(100), 0)]);
-		const projection = floor(read);
+		const projection = flow(read);
 		expect(projection.lanes[2]?.lamp).toEqual({ color: "red", reasons: [{ color: "red", text: "the lane's token budget is spent" }] });
 		expect(projection.lanes[0]?.lamp.reasons).toEqual([{ color: "red", text: "the lane's money budget is spent" }]);
 		expect(projection.lamp.reasons.slice(0, 1)).toEqual([{ color: "red", text: "the factory's money budget is spent" }]);
@@ -473,12 +526,12 @@ describe("lamps and stations", () => {
 
 	test("a window is open until it closes, as record decides, and a closed one stops an open lane", () => {
 		const read = input(0);
-		const early = floor({ ...read, asOf: new Date("2026-10-15T00:00:00Z") }).lanes[0];
+		const early = flow({ ...read, asOf: new Date("2026-10-15T00:00:00Z") }).lanes[0];
 		expect(early?.window).toEqual({ start: "2026-11-01", weeks: 6, closes: "2026-12-13", daysLeft: 59, open: true });
 		expect(early?.lamp).toEqual({ color: "white", reasons: [] });
-		const later = floor({ ...read, asOf: new Date("2026-12-12T00:00:01Z") }).lanes[0];
+		const later = flow({ ...read, asOf: new Date("2026-12-12T00:00:01Z") }).lanes[0];
 		expect(later?.window).toEqual({ start: "2026-11-01", weeks: 6, closes: "2026-12-13", daysLeft: 1, open: true });
-		const closed = floor({ ...read, asOf: new Date("2026-12-13T00:00:00Z") }).lanes[0];
+		const closed = flow({ ...read, asOf: new Date("2026-12-13T00:00:00Z") }).lanes[0];
 		expect(closed?.window).toEqual({ start: "2026-11-01", weeks: 6, closes: "2026-12-13", daysLeft: 0, open: false });
 		expect(closed?.lamp).toEqual({ color: "red", reasons: [{ color: "red", text: "the lane's wall-clock window closed on 2026-12-13" }] });
 	});
@@ -506,13 +559,13 @@ describe("lamps and stations", () => {
 		]);
 		expect(task(read, "t-1").lamp).toEqual({ color: "white", reasons: [] });
 		for (const [at, station, color] of [[5, "Gates", "green"], [6, "Assay", "green"], [7, "Dock", "white"]] as const) {
-			const tag = floor({ ...read, log: readLog(logPath, at) }).lanes[0]?.tasks[0];
+			const tag = flow({ ...read, log: readLog(logPath, at) }).lanes[0]?.tasks[0];
 			expect([at, tag?.station, tag?.lamp.color]).toEqual([at, station, color]);
 		}
 	});
 
 	test("a lane whose only light is a task running is quiet", () => {
-		const line = floor(input(undefined, [...base, { actor: "control-plane", lane: "lane-a", task: "t-1", type: "sandbox.started", payload: {} }])).lanes[0];
+		const line = flow(input(undefined, [...base, { actor: "control-plane", lane: "lane-a", task: "t-1", type: "sandbox.started", payload: {} }])).lanes[0];
 		expect([line?.lamp.color, line?.quiet]).toEqual(["green", true]);
 	});
 
@@ -544,7 +597,7 @@ describe("lamps and stations", () => {
 		]);
 		expect(task(read, "t-1")).toMatchObject({ state: { state: "queued" }, station: "Orders", lamp: { color: "white", reasons: [] }, sessions: [] });
 		expect(task(read, "t-2")).toMatchObject({ recorded: NOT_RECORDED, state: NOT_RECORDED, station: NOT_RECORDED });
-		expect(floor(read).lanes[0]?.tasks.find(tag => tag.id === "t-2")).toMatchObject({ title: NOT_RECORDED, kind: NOT_RECORDED, repo: NOT_RECORDED });
+		expect(flow(read).lanes[0]?.tasks.find(tag => tag.id === "t-2")).toMatchObject({ title: NOT_RECORDED, kind: NOT_RECORDED, repo: NOT_RECORDED });
 	});
 });
 
@@ -563,11 +616,11 @@ describe("what the log lacks is not recorded, never a default", () => {
 		expect(projection.recorded).toMatchObject({ deadlineMinutes: NOT_RECORDED, deadline: "2026-12-01T10:10:00.000Z", kind: NOT_RECORDED });
 		expect(projection.sessions[0]?.stop).toEqual({ seq: 3, ts: eventTime(3), reason: NOT_RECORDED, exitCode: NOT_RECORDED });
 		expect(projection.sessions[0]?.model).toBe(NOT_RECORDED);
-		expect(floor(read).lanes[0]?.tasks[0]?.kind).toBe(NOT_RECORDED);
+		expect(flow(read).lanes[0]?.tasks[0]?.kind).toBe(NOT_RECORDED);
 	});
 
 	test("the time of event 0, which isn't an event", () => {
-		expect(floor(input(0)).log).toEqual({ at: 0, head: 21, atTime: NOT_RECORDED, chain: chain21 });
+		expect(flow(input(0)).log).toEqual({ at: 0, head: 21, atTime: NOT_RECORDED, chain: chain21 });
 	});
 });
 
@@ -589,7 +642,7 @@ describe("reading the log", () => {
 	test("the head is the newest event the log holds, even past a break, and a position past the readable events has no time", () => {
 		recordLog(logPath);
 		tamper("DROP TRIGGER events_no_update", "UPDATE events SET payload = 'not json' WHERE seq = 6");
-		const replay = floor({ ...input(12) });
+		const replay = flow({ ...input(12) });
 		expect(replay.log).toEqual({ at: 12, head: 21, atTime: NOT_RECORDED, chain: { ok: false, seq: 6, reason: "payload is not JSON the log accepts" } });
 		expect(input(12).log.events.map(event => event.seq)).toEqual([1, 2, 3, 4, 5]);
 		tamper("DROP TRIGGER events_append_only", "INSERT INTO events (seq, id, ts, type, actor, payload, prev_hash, hash) VALUES (30, 'x', 't', 'a.b', 'someone', '{}', 'p', 'h')");

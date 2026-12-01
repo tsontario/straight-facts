@@ -47,7 +47,7 @@ test("the recorded tasks are those an approver recorded first, in order, with wh
 	const payload = { repo: "o/r", kind: "docs", base: "a".repeat(40), model: "m", budget: { money_usd: 1.5, tokens: 10 }, deadline_minutes: 5, acceptance: ["x"], instructions: "y" };
 	record("task.recorded", "t-other", payload, "@someone");
 	record("task.recorded", "t-b", payload, "@approver");
-	record("task.recorded", "t-a", payload, "@approver");
+	record("task.recorded", "t-a", { ...payload, serves: [2, 4] }, "@approver");
 	record("task.recorded", "t-b", { ...payload, kind: "bugfix" }, "@approver");
 	const { deadline_minutes: _, ...older } = payload;
 	record("task.recorded", "t-old", { ...older, deadline: "2026-11-30T12:00:00.000Z" }, "@approver");
@@ -56,5 +56,7 @@ test("the recorded tasks are those an approver recorded first, in order, with wh
 		["t-b", "docs", 2],
 		["t-a", "docs", 3],
 	]);
-	expect(tasks[0]).toEqual({ id: "t-b", lane: "lane-0002", seq: 2, repo: "o/r", kind: "docs", base: "a".repeat(40), model: "m", budget: { nanoUsd: 1_500_000_000, tokens: 10 }, deadlineMinutes: 5, acceptance: ["x"], instructions: "y" });
+	// A record from before `serves` names no criterion.
+	expect(tasks[0]).toEqual({ id: "t-b", lane: "lane-0002", seq: 2, repo: "o/r", kind: "docs", base: "a".repeat(40), model: "m", budget: { nanoUsd: 1_500_000_000, tokens: 10 }, deadlineMinutes: 5, acceptance: ["x"], serves: [], instructions: "y" });
+	expect(tasks[1]?.serves).toEqual([2, 4]);
 });

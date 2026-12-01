@@ -6,10 +6,10 @@ import { raiseHaltAsApprover } from "../halt/halt";
 import { CheckoutError, loadCheckout } from "../read-model/checkout";
 import { readInput } from "../read-model/input";
 import { ReplayError } from "../read-model/log";
-import { desk, floor, halt, lane, ledger, ProjectionError, rules, task, type ReadModelInput } from "../read-model/projections";
+import { desk, flow, halt, lane, ledger, ProjectionError, rules, task, vision, type ReadModelInput } from "../read-model/projections";
 import type { LedgerFilter } from "../read-model/types";
 import type { Html } from "./html";
-import { deskPage, errorPage, faviconSvg, floorPage, lanePage, ledgerPage, missingLogPage, rulesPage, stopPage, taskPage, type FaultPart, type Frame, type HaltResult, type Room } from "./render";
+import { deskPage, errorPage, faviconSvg, flowPage, lanePage, ledgerPage, missingLogPage, rulesPage, stopPage, taskPage, visionPage, type FaultPart, type Frame, type HaltResult, type Room } from "./render";
 import { isRecord } from "../util/guards";
 
 /**
@@ -109,7 +109,7 @@ export function startConsole(options: ConsoleOptions): RunningConsole {
 		if (url.pathname === "/console.css") return new Response(stylesheet, { headers: { ...SECURITY_HEADERS, "content-type": "text/css; charset=utf-8" } });
 		if (url.pathname === "/favicon.svg") {
 			const state = await readState(at);
-			const color = state.kind === "read" ? floor(state.read).lamp.color : state.kind === "fault" ? "amber" : undefined;
+			const color = state.kind === "read" ? flow(state.read).lamp.color : state.kind === "fault" ? "amber" : undefined;
 			return new Response(faviconSvg(color), { headers: { ...SECURITY_HEADERS, "content-type": "image/svg+xml" } });
 		}
 		const api = /^\/api\/(.+)\.json$/.exec(url.pathname)?.[1];
@@ -126,9 +126,10 @@ export function startConsole(options: ConsoleOptions): RunningConsole {
 			if (room === "rules") return respond(200, rules(await loadCheckout(options.checkoutRoot)));
 			const single = parts.length === 1;
 			const named = parts.length === 2 && id !== undefined && id !== "";
-			if (!((single && ["floor", "desk", "halt", "ledger"].includes(kind ?? "")) || (named && (kind === "lane" || kind === "task")))) return respond(404, { error: "no such room" });
+			if (!((single && ["vision", "flow", "desk", "halt", "ledger"].includes(kind ?? "")) || (named && (kind === "lane" || kind === "task")))) return respond(404, { error: "no such room" });
 			const read = await readInput({ ...options, at });
-			if (kind === "floor") return respond(200, floor(read));
+			if (kind === "vision") return respond(200, vision(read));
+			if (kind === "flow") return respond(200, flow(read));
 			if (kind === "desk") return respond(200, desk(read));
 			if (kind === "halt") return respond(200, halt(read));
 			if (kind === "ledger") return respond(200, ledger(read.log, ledgerFilter(url, undefined)));
@@ -162,7 +163,8 @@ export function startConsole(options: ConsoleOptions): RunningConsole {
 		if (state.kind === "missing") return html(missingLogPage(frame, room));
 		const { read } = state;
 		try {
-			if (path === "/") return html(floorPage(frame, frame.floor ?? floor(read)));
+			if (path === "/") return html(visionPage(frame, vision(read)));
+			if (path === "/flow") return html(flowPage(frame, frame.flow ?? flow(read)));
 			if (path === "/desk") return html(deskPage(frame, desk(read)));
 			if (path === "/ledger") return html(ledgerPage(frame, ledger(read.log, ledgerFilter(url, LEDGER_PAGE))));
 			const id = decodeURIComponent(path.split("/")[2] ?? "");
@@ -187,12 +189,12 @@ export function startConsole(options: ConsoleOptions): RunningConsole {
 	}
 
 	function frameOf(state: State, at: number | undefined): Frame {
-		if (state.kind === "read") return { floor: floor(state.read), at };
-		return state.kind === "fault" ? { floor: undefined, at, fault: state.message } : { floor: undefined, at };
+		if (state.kind === "read") return { flow: flow(state.read), at };
+		return state.kind === "fault" ? { flow: undefined, at, fault: state.message } : { flow: undefined, at };
 	}
 
 	function faultPage(at: number | undefined, message: string): Html {
-		return errorPage({ floor: undefined, at, fault: message }, "The factory's state can't be read", `${message}. Nothing on this console shows the factory until it can be read. The Stop page says whether a halt can still be raised.`);
+		return errorPage({ flow: undefined, at, fault: message }, "The factory's state can't be read", `${message}. Nothing on this console shows the factory until it can be read. The Stop page says whether a halt can still be raised.`);
 	}
 
 	/**
@@ -212,9 +214,9 @@ export function startConsole(options: ConsoleOptions): RunningConsole {
 				read = { log: { events: [], at: 0, head: 0, chain: { ok: true, count: 0 } }, checkout: await loadCheckout(options.checkoutRoot), asOf: options.now() };
 			} catch (error) {
 				if (!(error instanceof CheckoutError)) throw error;
-				return html(stopPage({ floor: undefined, at, fault: error.message }, { part: "checkout", unread: error.message }, token, result), status);
+				return html(stopPage({ flow: undefined, at, fault: error.message }, { part: "checkout", unread: error.message }, token, result), status);
 			}
-			return html(stopPage({ floor: undefined, at }, halt(read), token, result), status);
+			return html(stopPage({ flow: undefined, at }, halt(read), token, result), status);
 		}
 		read = state.read;
 		const projection = halt(read);
@@ -296,7 +298,8 @@ function sameToken(given: string, token: string): boolean {
 }
 
 function roomOf(path: string): Room | undefined {
-	if (path === "/") return "floor";
+	if (path === "/") return "vision";
+	if (path === "/flow") return "flow";
 	if (path === "/desk") return "desk";
 	if (path === "/ledger") return "ledger";
 	if (/^\/lane\/[^/]+$/.test(path)) return "lane";

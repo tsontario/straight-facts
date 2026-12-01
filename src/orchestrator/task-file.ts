@@ -16,6 +16,7 @@ import { ID_PATTERN } from "../util/ids";
  *   acceptance = [               # at least one, each checkable (L-0019)
  *     "docs/x.md explains ...",
  *   ]
+ *   serves = [2, 4]              # optional: the numbers of the lane's success criteria it serves
  *   instructions = """
  *   What to do, for the agent.
  *   """
@@ -49,6 +50,12 @@ export interface TaskFile {
 	readonly budget: { readonly moneyUsd: number; readonly tokens: number };
 	/** Empty when the file gives none, which `checkTask` refuses. */
 	readonly acceptance: readonly string[];
+	/**
+	 * The numbers of the lane's success criteria the task serves, in its charter's
+	 * numbering; empty when the file gives none, and the task is upkeep. `checkTask`
+	 * refuses a number the charter doesn't have.
+	 */
+	readonly serves: readonly number[];
 	readonly instructions: string;
 	/** The file's text, for the scanner. */
 	readonly source: string;
@@ -63,7 +70,7 @@ export class TaskFileError extends Error {
 
 /** The longest task id: a verifier's run sandbox, `<task>--v<n>--r<m>`, must still fit `ID_PATTERN`'s 63. */
 export const MAX_TASK_ID = 50;
-const TASK_KEYS = ["id", "lane", "kind", "base", "model", "deadline_minutes", "budget", "acceptance", "instructions"];
+const TASK_KEYS = ["id", "lane", "kind", "base", "model", "deadline_minutes", "budget", "acceptance", "serves", "instructions"];
 const BUDGET_KEYS = ["money_usd", "tokens"];
 const SHA = /^[0-9a-f]{40}$/;
 /** The launcher refuses a deadline more than 24 days away. */
@@ -115,6 +122,10 @@ export function parseTaskFile(source: string): TaskFile {
 	if (!Array.isArray(acceptance) || !acceptance.every(criterion => typeof criterion === "string" && criterion.trim() !== "")) {
 		problems.push("acceptance must be a list of non-empty strings");
 	}
+	const serves = root.serves ?? [];
+	if (!Array.isArray(serves) || !serves.every(number => typeof number === "number" && Number.isInteger(number) && number >= 1) || new Set(serves).size !== serves.length) {
+		problems.push("serves must be a list of different whole numbers from 1: the lane's criteria the task serves");
+	}
 	if (problems.length > 0) throw new TaskFileError(problems);
 	return {
 		id,
@@ -125,6 +136,7 @@ export function parseTaskFile(source: string): TaskFile {
 		deadlineMinutes: deadline as number,
 		budget: { moneyUsd: moneyUsd as number, tokens: tokens as number },
 		acceptance: acceptance as string[],
+		serves: serves as number[],
 		instructions,
 		source,
 	};

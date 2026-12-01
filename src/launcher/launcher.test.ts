@@ -115,7 +115,7 @@ describe("refusing a task before anything starts", () => {
 				return report;
 			},
 			clone: async () => unused(),
-			publisher: { push: unused, pullRequest: unused },
+			publisher: { push: unused, pullRequest: unused, endedPullRequest: unused },
 			scanner: { commits: unused, text: unused },
 			approvals: { open: unused, commentsSince: unused, comment: unused, issue: unused, reply: unused, close: unused },
 		};
@@ -462,7 +462,7 @@ describe.skipIf(!dockerAvailable)("a session started by the launcher", () => {
 			images,
 			rescanReport: async () => report,
 			clone: repo => ControlClone.open(join(clones, `${repo}.git`), seeded.remote),
-			publisher: { push: unused, pullRequest: unused },
+			publisher: { push: unused, pullRequest: unused, endedPullRequest: unused },
 			scanner: { commits: unused, text: unused },
 			approvals: issues,
 		};
@@ -676,16 +676,18 @@ describe.skipIf(!dockerAvailable)("a session started by the launcher", () => {
 
 	test("takes the agent's work through submit_work, refusing what the decision refuses, and runs none of the workspace's git hooks or fsmonitor", async () => {
 		const taskId = `submit-${process.pid}`;
-		const task = spec(taskId);
-		const pullRequests: string[] = [];
+		// The criteria the task's record serves: its pull request's body ends with their Serves lines.
+		const task = { ...spec(taskId), serves: [2, 4] };
+		const pullRequests: { branch: string; body: string }[] = [];
 		const publisher: Publisher = {
 			async push(target, commit, branch) {
 				await target.run(["push", "--quiet", target.remote, `${commit}:refs/heads/${branch}`]);
 			},
-			async pullRequest(branch) {
-				pullRequests.push(branch);
+			async pullRequest(branch, _title, body) {
+				pullRequests.push({ branch, body });
 				return "https://example.invalid/pull/1";
 			},
+			endedPullRequest: async () => undefined,
 		};
 		const session = await launchTask({ ...plane, publisher, scanner: await betterleaks() }, task);
 		const published = (): string => sh(remote, ["rev-parse", `refs/heads/sf/${taskId}`]);
@@ -734,7 +736,10 @@ describe.skipIf(!dockerAvailable)("a session started by the launcher", () => {
 		expect(readdirSync(task.workspace).filter(name => name.endsWith("-ran"))).toEqual([]);
 		expect(recorded("change.refused", taskId)).toEqual([{ code: "empty" }, { code: "author" }, { code: "writes" }, { code: "not_fast_forward", workspace: "fetched" }]);
 		expect(recorded("change.submitted", taskId)).toHaveLength(2);
-		expect(pullRequests).toEqual([`sf/${taskId}`, `sf/${taskId}`]);
+		expect(pullRequests).toEqual([
+			{ branch: `sf/${taskId}`, body: "What changed, and why.\n\nServes: lane-0001 #2\nServes: lane-0001 #4\n" },
+			{ branch: `sf/${taskId}`, body: "What changed, and why.\n\nServes: lane-0001 #2\nServes: lane-0001 #4\n" },
+		]);
 	}, 300_000);
 
 	test("delivers main through update_from_main, which the agent merges and submits, running none of the workspace's git hooks or fsmonitor", async () => {
@@ -746,6 +751,7 @@ describe.skipIf(!dockerAvailable)("a session started by the launcher", () => {
 				await target.run(["push", "--quiet", target.remote, `${commit}:refs/heads/${branch}`]);
 			},
 			pullRequest: async () => "https://example.invalid/pull/2",
+			endedPullRequest: async () => undefined,
 		};
 		const session = await launchTask({ ...plane, publisher, scanner: await betterleaks() }, task);
 		const published = (): string => sh(remote, ["rev-parse", `refs/heads/sf/${taskId}`]);

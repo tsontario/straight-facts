@@ -272,7 +272,7 @@ describe.skipIf(!dockerAvailable)("a verifier session started by the launcher", 
 			images,
 			rescanReport: async () => report,
 			clone: repo => ControlClone.open(join(clones, `${repo}.git`), seeded.remote),
-			publisher: { push: unused, pullRequest: unused },
+			publisher: { push: unused, pullRequest: unused, endedPullRequest: unused },
 			scanner: { commits: unused, text: unused },
 			approvals: { open: unused, commentsSince: unused, comment: unused, issue: unused, reply: unused, close: unused },
 		};

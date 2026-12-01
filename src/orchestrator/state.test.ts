@@ -141,6 +141,55 @@ describe("a task's state, rebuilt from its recorded events", () => {
 		expect(after("sandbox.started", {})).toEqual({ state: "gating" });
 	});
 
+	test("queues a done or submitted task whose head a catch-up found conflicted, and a session's submission found so while it ran", () => {
+		recorded();
+		session(1);
+		submit(HEAD_A);
+		after("task.session_ended", { reason: "submitted" });
+		after("verification.started", { head: HEAD_A });
+		after("task.verified", { head: HEAD_A });
+		// A conflict on a head the branch isn't at, or someone else's claim of one, changes nothing.
+		expect(after("change.conflicted", { head: HEAD_B, main: "c".repeat(40), reason: "conflict" })).toEqual({ state: "done" });
+		expect(after("change.conflicted", { head: HEAD_A, main: "c".repeat(40), reason: "conflict" }, "@someone")).toEqual({ state: "done" });
+		expect(after("change.conflicted", { head: HEAD_A, main: "c".repeat(40), reason: "conflict" })).toEqual({ state: "queued" });
+		// The conflict session's submission awaits its gates.
+		session(2);
+		submit(HEAD_B);
+		expect(after("task.session_ended", { reason: "submitted" })).toEqual({ state: "submitted" });
+		// A catch-up while a session runs: its submission, found conflicted, queues another.
+		session(3);
+		submit(HEAD_A);
+		expect(after("change.conflicted", { head: HEAD_A, main: "d".repeat(40), reason: "writes" })).toEqual({ state: "working" });
+		expect(after("task.session_ended", { reason: "submitted" })).toEqual({ state: "queued" });
+	});
+
+	test("forgets a conflict once the head moves: a session that submits again after a catch-up found its submission conflicted awaits its gates", () => {
+		recorded();
+		session(1);
+		submit(HEAD_A);
+		expect(after("change.conflicted", { head: HEAD_A, main: "c".repeat(40), reason: "conflict" })).toEqual({ state: "working" });
+		// The agent merges main and submits its resolution, in the same session.
+		submit(HEAD_B);
+		expect(after("task.session_ended", { reason: "submitted" })).toEqual({ state: "submitted" });
+	});
+
+	test("closes a task whose pull request was merged, or closed without merging, unless it was closed already", () => {
+		recorded();
+		session(1);
+		submit(HEAD_A);
+		after("task.session_ended", { reason: "submitted" });
+		expect(after("change.merged", { pull_request: "https://example.invalid/pull/1", merge_commit: null }, "@someone")).toEqual({ state: "submitted" });
+		expect(after("change.merged", { pull_request: "https://example.invalid/pull/1", merge_commit: null })).toEqual({ state: "closed", outcome: "merged" });
+		expect(after("task.closed", { outcome: "merged" })).toEqual({ state: "closed", outcome: "merged" });
+		const other = (type: string): TaskState | undefined => {
+			log.append({ type, actor: "control-plane", task: "t-other", lane: "lane-0002", payload: { pull_request: "https://example.invalid/pull/2" } });
+			return taskState(log, APPROVERS, "t-other");
+		};
+		log.append({ type: "task.recorded", actor: "@approver", task: "t-other", lane: "lane-0002", payload: {} });
+		expect(other("change.closed")).toEqual({ state: "closed", outcome: "not_done", reason: "closed" });
+		expect(other("change.merged")).toEqual({ state: "closed", outcome: "not_done", reason: "closed" });
+	});
+
 	test("is done only for the branch's current head: a later head awaits its gates again", () => {
 		recorded();
 		session(1);
@@ -162,6 +211,28 @@ describe("a task's state, rebuilt from its recorded events", () => {
 		// Someone else's claim of a push doesn't move the branch.
 		after("task.verified", { head: HEAD_B });
 		expect(after("change.synced", { commit: HEAD_A }, "@someone")).toEqual({ state: "done" });
+	});
+
+	test("leaves done for a failing check on the verified head: gating for a gate, submitted for a verdict; a check on another head leaves it done", () => {
+		const verifiedOn = (head: string): void => {
+			session(1);
+			submit(head);
+			after("task.session_ended", { reason: "submitted" });
+			after("verification.started", { head });
+			expect(after("task.verified", { head })).toEqual({ state: "done" });
+		};
+		recorded();
+		verifiedOn(HEAD_A);
+		// Checks on a head the branch isn't at, and passing checks on its own, leave it done.
+		expect(after("gate.result", { gate: "checks", head: HEAD_B, result: "failed", conclusion: "failure" })).toEqual({ state: "done" });
+		expect(after("verification.verdict", { verification: 2, head: HEAD_B, outcome: "fail" })).toEqual({ state: "done" });
+		expect(after("gate.result", { gate: "checks", head: HEAD_A, result: "passed", conclusion: "success" })).toEqual({ state: "done" });
+		expect(after("verification.verdict", { verification: 2, head: HEAD_A, outcome: "pass" })).toEqual({ state: "done" });
+		// Someone else's claim of a failure counts for nothing.
+		expect(after("gate.result", { gate: "checks", head: HEAD_A, result: "failed", conclusion: "failure" }, "@someone")).toEqual({ state: "done" });
+		expect(after("gate.result", { gate: "checks", head: HEAD_A, result: "timed_out", conclusion: null })).toEqual({ state: "gating" });
+		verifiedOn(HEAD_B);
+		expect(after("verification.verdict", { verification: 3, head: HEAD_B, outcome: "criteria" })).toEqual({ state: "submitted" });
 	});
 
 	describe("of a task run by hand, which records no sessions", () => {

@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { channelState, syncChannel } from "../approvals/channel";
@@ -16,6 +16,9 @@ import type { ScanSummary } from "../launcher/rescan";
 import type { LaneCharter } from "../model-proxy/budgets";
 import { loadPricePolicy, type Amount } from "../model-proxy/policy";
 import { ModelProxy } from "../model-proxy/proxy";
+import { loadCheckout } from "../read-model/checkout";
+import { stationsInTurn, taskAtEachEvent, writeCheckout, type TaskAtEvent } from "../read-model/test-support";
+import { OFF_THE_LINE } from "../read-model/types";
 import { loadTaxonomy } from "../tasks/taxonomy";
 import { isRecord } from "../util/guards";
 import { followTask, summary, type FollowResult } from "./follow";
@@ -108,19 +111,23 @@ describe.skipIf(!dockerAvailable)("tasks run by the orchestrator through the con
 	const requests: ScriptedRequest[] = [];
 	const issues = new FakeIssues();
 	const raises: { task: string; add: Amount }[] = [];
-	let pullRequests = 0;
+	/** Each task branch's pull request, opened at its first submission and updated at the next. */
+	const pullRequests = new Map<string, string>();
 	let verifier: VerifierPolicy;
-	/** The tasks whose heads GitHub Actions' secret-scan passes; every other head's check runs are still to come. */
+	/** The tasks whose heads GitHub Actions' secret-scan passes, or fails; every other head's check runs are still to come. */
 	const passing = new Set<string>();
+	const failing = new Set<string>();
 	/** The comments the factory's App posted on pull requests. */
 	const comments: { readonly pullRequest: string; readonly body: string }[] = [];
-	/** GitHub, as the orchestrator reads it: check runs of the heads of `passing` tasks, the pull request's text as the doer wrote it, and comments. */
+	/** GitHub, as the orchestrator reads it: check runs of the heads of `passing` and `failing` tasks, the pull request's text as the doer wrote it, every pull request open, and comments. */
 	const fakeGitHub: PullRequests = {
 		checkRuns: async head => {
 			const submitted = (id: string): boolean => (log ? [...log.readTask(id)] : []).some(event => event.type === "change.submitted" && isRecord(event.payload) && event.payload.commit === head);
+			if ([...failing].some(submitted)) return [{ id: 1, name: "secret-scan", status: "completed", conclusion: "failure" }];
 			return [...passing].some(submitted) ? [{ id: 1, name: "secret-scan", status: "completed", conclusion: "success" }] : [];
 		},
 		text: async () => SUBMISSION,
+		state: async () => ({ state: "open" }),
 		comment: async (pullRequest, body) => {
 			comments.push({ pullRequest, body });
 			return { id: comments.length, url: `https://example.invalid/comment/${comments.length}` };
@@ -187,7 +194,11 @@ describe.skipIf(!dockerAvailable)("tasks run by the orchestrator through the con
 			async push(target, commit, branch) {
 				await target.run(["push", "--quiet", target.remote, `${commit}:refs/heads/${branch}`]);
 			},
-			pullRequest: async () => `https://example.invalid/pull/${(pullRequests += 1)}`,
+			pullRequest: async branch => {
+				if (!pullRequests.has(branch)) pullRequests.set(branch, `https://example.invalid/pull/${pullRequests.size + 1}`);
+				return pullRequests.get(branch) ?? "";
+			},
+			endedPullRequest: async () => undefined,
 		};
 		const scanner = await betterleaks();
 		const taxonomy = await loadTaxonomy();
@@ -212,7 +223,7 @@ describe.skipIf(!dockerAvailable)("tasks run by the orchestrator through the con
 			scanner,
 			approvals: issues,
 		};
-		checks = { by: "@approver", repo: REPO, taxonomy, lanes: LANES, factory: { budget: UNREACHED, window: OPEN_WINDOW }, models: new Set(policy.models.keys()) };
+		checks = { by: "@approver", repo: REPO, taxonomy, lanes: LANES, criteria: new Map([["lane-0002", [1, 2, 3]]]), factory: { budget: UNREACHED, window: OPEN_WINDOW }, models: new Set(policy.models.keys()) };
 		const channelLog = log;
 		const pass = (): Promise<void> =>
 			syncChannel({
@@ -238,6 +249,7 @@ describe.skipIf(!dockerAvailable)("tasks run by the orchestrator through the con
 			approvalsMs: 200,
 			pollMs: 200,
 			sessionPollMs: 200,
+			mainPollMs: 200,
 		});
 		running = orchestrator.run();
 	}, 600_000);
@@ -269,6 +281,26 @@ describe.skipIf(!dockerAvailable)("tasks run by the orchestrator through the con
 		if (result === undefined) throw new Error("the orchestrator stopped");
 		return result;
 	};
+	/** Waits until the task's state is `state`, as the orchestrator moves it: a real orchestrator, driving containers, so it is polled, not timed. */
+	const until = async (taskId: string, state: string): Promise<void> => {
+		for (let waited = 0; taskState(plane.log, plane.approvers, taskId)?.state !== state; waited += 200) {
+			if (waited > 300_000) throw new Error(`the task never reached ${state}: ${JSON.stringify(taskState(plane.log, plane.approvers, taskId))}`);
+			await Bun.sleep(200);
+		}
+	};
+	/**
+	 * The task as the console's read model shows it after each event the run recorded of it:
+	 * the log the orchestrator wrote, replayed to each of those events (decision 0005 step 3).
+	 */
+	const shown = async (taskId: string): Promise<TaskAtEvent[]> => {
+		const root = join(dir ?? tmpdir(), "checkout");
+		if (!existsSync(root)) writeCheckout(root);
+		// The roster the run's tasks were recorded under.
+		const checkout = { ...(await loadCheckout(root)), approvers: plane.approvers };
+		return taskAtEachEvent(join(dir ?? tmpdir(), "events.sqlite"), checkout, taskId);
+	};
+	/** A doer that commits the docs and submits them for its first session, and does nothing in its rework. */
+	const firstSessionOnly = committer(text => text.includes("## Acceptance criteria") && !text.includes("rework session"));
 
 	test("runs two recorded tasks at once, end to end: recorded, started, submitted through the shared clone, each step an event", async () => {
 		const ids = [`e2e-a-${process.pid}`, `e2e-b-${process.pid}`];
@@ -486,10 +518,7 @@ describe.skipIf(!dockerAvailable)("tasks run by the orchestrator through the con
 		passing.add(taskId);
 		const result = await run(taskId);
 		expect(result.outcome).toBe("submitted");
-		for (let waited = 0; taskState(plane.log, plane.approvers, taskId)?.state !== "done"; waited += 200) {
-			if (waited > 300_000) throw new Error(`the task was never done: ${JSON.stringify(taskState(plane.log, plane.approvers, taskId))}`);
-			await Bun.sleep(200);
-		}
+		await until(taskId, "done");
 		const head = sh(remote, ["rev-parse", `refs/heads/sf/${taskId}`]);
 		expect(recorded("gate.result", taskId)).toEqual([{ head, gate: "secret-scan", result: "passed", conclusion: "success" }]);
 		const [started] = recorded("verification.started", taskId);
@@ -516,5 +545,128 @@ describe.skipIf(!dockerAvailable)("tasks run by the orchestrator through the con
 		expect(recorded("task.verified", taskId)).toEqual([{ head, verification: 1 }]);
 		expect(recorded("verification.ended", taskId).map(payload => isRecord(payload) && payload.reason)).toEqual(["verdict"]);
 		for (const id of [taskId, `${taskId}--v1`, `${taskId}--v1--r1`]) expect(containers(id)).toBe("");
+		// The console shows the task at each station in turn, replaying the log the run recorded, and done only at the end.
+		const steps = await shown(taskId);
+		expect(stationsInTurn(steps)).toEqual(["Orders", "Cells", "Gates", "Assay", "Dock"]);
+		const verified = events(taskId).find(event => event.type === "task.verified")?.seq ?? 0;
+		expect(steps.filter(step => step.state === "done").map(step => step.seq)).toEqual(steps.filter(step => step.seq >= verified).map(step => step.seq));
+	}, 600_000);
+
+	test("a task whose gate failed is never shown done: at no event of its run is it at the Dock", async () => {
+		const taskId = `gate-fails-${process.pid}`;
+		script = firstSessionOnly;
+		failing.add(taskId);
+		expect((await run(taskId)).outcome).toBe("submitted");
+		await until(taskId, "closed");
+		// Its rework submitted nothing, so it closed: never done.
+		expect(taskState(plane.log, plane.approvers, taskId)).toEqual({ state: "closed", outcome: "not_done", reason: "no_submission" });
+		expect(recorded("gate.result", taskId).map(payload => isRecord(payload) && payload.result)).toEqual(["failed"]);
+		const steps = await shown(taskId);
+		expect(steps.filter(step => step.state === "done" || step.station === "Dock")).toEqual([]);
+		// To its gates, back to its cell for the rework, and off the line.
+		expect(stationsInTurn(steps).slice(0, 3)).toEqual(["Orders", "Cells", "Gates"]);
+		expect(stationsInTurn(steps).at(-1)).toBe(OFF_THE_LINE);
+		expect(containers(taskId)).toBe("");
+	}, 600_000);
+
+	test("a task whose verdict failed is never shown done: at no event of its run is it at the Dock", async () => {
+		const taskId = `verdict-fails-${process.pid}`;
+		const verifierAt = verifierModel(verifier, model);
+		script = (turn, request) => {
+			if (request.model !== verifierAt) return firstSessionOnly(turn);
+			if (turn.result?.tool === "submit_verdict") return { type: "text", text: turn.result.isError ? `Refused: ${turn.result.text}` : "Done." };
+			if (turn.text?.includes("## Acceptance criteria")) {
+				return {
+					type: "tool_use",
+					name: "submit_verdict",
+					input: {
+						criteria: [{ criterion: 1, value: "not_met", reasons: "docs/hand-run.md doesn't say how to run a task by hand.", evidence: "Read docs/hand-run.md." }],
+						gates: [{ gate: "independent-verifier", value: "passed", reasons: "Judged against the criterion.", evidence: "The file." }],
+					},
+				};
+			}
+			return { type: "text", text: "Nothing more." };
+		};
+		passing.add(taskId);
+		expect((await run(taskId)).outcome).toBe("submitted");
+		await until(taskId, "closed");
+		expect(taskState(plane.log, plane.approvers, taskId)).toEqual({ state: "closed", outcome: "not_done", reason: "no_submission" });
+		expect(recorded("verification.verdict", taskId).map(payload => isRecord(payload) && payload.outcome)).toEqual(["fail"]);
+		const steps = await shown(taskId);
+		expect(steps.filter(step => step.state === "done" || step.station === "Dock")).toEqual([]);
+		// Through its gates to the assay, back to its cell for the rework, and off the line.
+		expect(stationsInTurn(steps).slice(0, 4)).toEqual(["Orders", "Cells", "Gates", "Assay"]);
+		expect(stationsInTurn(steps).at(-1)).toBe(OFF_THE_LINE);
+		for (const id of [taskId, `${taskId}--v1`]) expect(containers(id)).toBe("");
+	}, 600_000);
+
+	test("a branch that conflicts with main gets a conflict session from its head, with main at refs/sf/main, whose agent merges main and submits to the same pull request", async () => {
+		const taskId = `conflict-${process.pid}`;
+		const branch = `sf/${taskId}`;
+		/**
+		 * main, as another task's merged pull request moves it while this task's first session
+		 * runs: a page of the same name, with other words. No other task here writes it, so
+		 * their branches catch up cleanly.
+		 */
+		let theirs = "";
+		const moveMain = (): string => {
+			const other = mkdtempSync(join(dir ?? tmpdir(), "main-"));
+			sh(dir ?? tmpdir(), ["clone", "--quiet", remote, other]);
+			mkdirSync(join(other, "docs"), { recursive: true });
+			writeFileSync(join(other, "docs/conflict.md"), "main's own page.\n");
+			sh(other, ["add", "--all"]);
+			sh(other, ["commit", "--quiet", "-m", "Another task's page"]);
+			sh(other, ["push", "--quiet", "origin", "HEAD:main"]);
+			return sh(other, ["rev-parse", "HEAD"]);
+		};
+		const COMMIT = "cd /workspace && mkdir -p docs && printf 'The task page.\\n' > docs/conflict.md && git add -A && git commit -qm 'Add docs/conflict.md'";
+		const RESOLVE = "cd /workspace && git merge refs/sf/main; printf 'The task page, after main.\\n' > docs/conflict.md && git add -A && git commit -qm 'Merge main'";
+		const submission = { title: "Add docs/conflict.md", body: "Adds the page." };
+		let phase: "work" | "conflict" = "work";
+		script = async turn => {
+			if (turn.text?.includes("a conflict session")) phase = "conflict";
+			if (phase === "work") {
+				if (turn.result?.tool === "bash") {
+					theirs = moveMain();
+					return { type: "tool_use", name: "submit_work", input: submission };
+				}
+				if (turn.result?.tool === "submit_work") {
+					// The orchestrator fetches main every 200 ms; fetch it now, so the catch-up after this submission finds it moved.
+					await orchestrator?.watch();
+					return { type: "text", text: turn.result.isError ? "Refused." : "Submitted." };
+				}
+				if (turn.text?.includes("## Acceptance criteria")) return { type: "tool_use", name: "bash", input: { command: COMMIT } };
+				return { type: "text", text: "Nothing to do." };
+			}
+			if (turn.text?.includes("## Acceptance criteria")) return { type: "tool_use", name: "update_from_main", input: {} };
+			if (turn.result?.tool === "update_from_main") return { type: "tool_use", name: "bash", input: { command: RESOLVE } };
+			if (turn.result?.tool === "bash") return { type: "tool_use", name: "submit_work", input: { title: "Add docs/conflict.md", body: "Adds the page, merged with main." } };
+			if (turn.result?.tool === "submit_work") return { type: "text", text: turn.result.isError ? `Refused: ${turn.result.text}` : "Submitted." };
+			return { type: "text", text: "Nothing more." };
+		};
+		const result = await run(taskId);
+		expect(result.outcome).toBe("submitted");
+		// The first session's head: the conflict session may already be under way.
+		const [first] = recorded("change.submitted", taskId);
+		const head = isRecord(first) && typeof first.commit === "string" ? first.commit : "";
+		for (let waited = 0; recorded("task.session_ended", taskId).length < 2; waited += 200) {
+			if (waited > 300_000) throw new Error(`the conflict session never ended: ${JSON.stringify(taskState(plane.log, plane.approvers, taskId))}`);
+			await Bun.sleep(200);
+		}
+		expect(recorded("change.conflicted", taskId)).toEqual([{ branch, head, main: theirs, reason: "conflict" }]);
+		expect(recorded("task.session_started", taskId).map(payload => isRecord(payload) && payload.purpose)).toEqual(["work", "conflict"]);
+		expect(recorded("task.session_ended", taskId).map(payload => isRecord(payload) && payload.reason)).toEqual(["submitted", "submitted"]);
+		expect(recorded("sandbox.started", taskId).map(payload => isRecord(payload) && payload.purpose)).toEqual(["work", "conflict"]);
+		// Filled from the branch's head, with main at refs/sf/main, and told why.
+		const prompt = told.find(text => text.includes("a conflict session") && text.includes(branch)) ?? "";
+		expect(prompt).toContain(`/workspace is the repository ${REPO}, on the branch ${branch}, at ${head}, as an earlier session of this task pushed it.`);
+		expect(prompt).toContain(`main has moved to ${theirs}, and the control plane couldn't bring this task's branch, at ${head}, up to date with it`);
+		// The agent's merge of main, resolved, is the branch's head, in the same pull request.
+		const resolved = sh(remote, ["rev-parse", `refs/heads/${branch}`]);
+		expect(sh(remote, ["rev-list", "--parents", "-n", "1", resolved]).split(" ")).toEqual([resolved, head, theirs]);
+		expect(sh(remote, ["show", `${resolved}:docs/conflict.md`])).toBe("The task page, after main.");
+		const submitted = recorded("change.submitted", taskId).map(payload => isRecord(payload) && payload.pull_request);
+		expect(submitted).toEqual([result.pullRequest, result.pullRequest]);
+		expect(containers(taskId)).toBe("");
 	}, 600_000);
 });

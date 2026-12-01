@@ -36,8 +36,8 @@ test("refuses arguments that aren't a title and a body, both strings, before the
 		writes: ["**"],
 	};
 	const clone = await ControlClone.open(join(root, "clone.git"), join(root, "remote.git"));
-	const task = { taskId: "t-1", laneId: "lane-0001", repo: "o/r", base: "a".repeat(40), kind };
-	const tool = submitWorkTool({ log, approvers: new Set(), task, clone, publisher: { push: unused, pullRequest: unused }, scanner: { commits: unused, text: unused } }, taskQueue());
+	const task = { taskId: "t-1", laneId: "lane-0001", repo: "o/r", base: "a".repeat(40), kind, serves: [] };
+	const tool = submitWorkTool({ log, approvers: new Set(), task, clone, publisher: { push: unused, pullRequest: unused, endedPullRequest: unused }, scanner: { commits: unused, text: unused } }, taskQueue());
 	for (const args of [undefined, null, "a title", { title: "t" }, { title: 1, body: "b" }, { title: "t", body: ["b"] }]) {
 		const error = await tool.run(args, new AbortController().signal).catch((caught: unknown) => caught);
 		expect(error).toBeInstanceOf(HostToolError);
@@ -127,11 +127,11 @@ test("submit_work and update_from_main skip a call whose caller went while it wa
 		writes: ["**"],
 	};
 	const clone = await ControlClone.open(join(root, "clone.git"), join(root, "remote.git"));
-	const task = { taskId: "t-1", laneId: "lane-0001", repo: "o/r", base: "a".repeat(40), kind };
+	const task = { taskId: "t-1", laneId: "lane-0001", repo: "o/r", base: "a".repeat(40), kind, serves: [] };
 	const queue = taskQueue();
 	const gate = Promise.withResolvers<void>();
 	const holding = queue(() => gate.promise);
-	const submit = submitWorkTool({ log, approvers: new Set(), task, clone, publisher: { push: unused, pullRequest: unused }, scanner: { commits: unused, text: unused } }, queue);
+	const submit = submitWorkTool({ log, approvers: new Set(), task, clone, publisher: { push: unused, pullRequest: unused, endedPullRequest: unused }, scanner: { commits: unused, text: unused } }, queue);
 	const update = updateFromMainTool({ log, approvers: new Set(), task, clone }, queue);
 	const calls = [submit.run({ title: "t", body: "b" }, AbortSignal.abort()), update.run({}, AbortSignal.abort())].map(call => call.catch((error: unknown) => error));
 	gate.resolve();

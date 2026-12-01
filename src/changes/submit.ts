@@ -6,7 +6,9 @@ import type { EventLog } from "../event-log/event-log";
 import { FACTORY_BOT } from "../control-plane/identity";
 import { CodeownersError, protectedCore } from "../control-plane/codeowners";
 import { HaltState } from "../halt/halt";
+import { CARRIED_FILE, titleLinks } from "../read-model/history";
 import { writesAllowed, type TaskKind } from "../tasks/taxonomy";
+import { isRecord } from "../util/guards";
 import type { ControlClone } from "./clone";
 import { GitError, GitOutputLimit } from "./git";
 import {
@@ -25,7 +27,7 @@ import {
 	rewriteLockfile,
 	unexpectedHeaders,
 } from "./checks";
-import type { Publisher } from "./publish";
+import { PullRequestEnded, withServes, type Publisher } from "./publish";
 import type { Scanner } from "./scan";
 
 /**
@@ -43,7 +45,8 @@ import type { Scanner } from "./scan";
  *    the protected core from the base commit, so a task can't widen it by editing
  *    `CODEOWNERS`. A merge's change is measured from its parent on `main`, else its parent
  *    on the task's branch, else its first parent. No task may change CI workflows or
- *    actions, which run on its pull request before anyone reviews it;
+ *    actions, which run on its pull request before anyone reviews it, nor
+ *    `lanes/carried.toml`, the approver's record of how merged work links;
  * 4. empties every lockfile tarball URL on the gateway's npm endpoint, as bun records a
  *    package from the default registry, in a commit of its own, and refuses a package file
  *    that still names the gateway;
@@ -52,15 +55,23 @@ import type { Scanner } from "./scan";
  * 6. scans, with the pinned scanner, the judged commits' changes and the net change
  *    (binary files, merges and file names included), the commits as stored, and the pull
  *    request's title and body. It refuses mentions of people and references to other
- *    repositories in the pull request and the commit messages (L-0006 §1.4), and images or
- *    other media in the pull request;
+ *    repositories in the pull request and the commit messages (L-0006 §1.4), images or
+ *    other media in the pull request, and a title that names a lane criterion or a
+ *    decision step as the read model reads old titles (`titleLinks`), since only the
+ *    task's record links its work (decision 0005 §6);
  * 7. checks that the push fast-forwards the task's own branch, then pushes it; hands any
  *    commit of its own back to the sandbox, so the agent's next submission still
- *    fast-forwards the branch; and opens or updates the branch's pull request. If the
+ *    fast-forwards the branch; and opens or updates the branch's pull request, its body
+ *    ending with the control plane's `Serves:` lines for the task (`withServes`). If the
  *    work doesn't fast-forward the branch, say because it has moved on GitHub, it hands
  *    the branch's head back instead, for the agent to merge, and refuses the work. Either
  *    way, if neither the work nor the branch contains `main`, it says so, pointing the
- *    agent to `update_from_main` (decision 0003 §3).
+ *    agent to `update_from_main` (decision 0003 §3);
+ * 8. refuses the work if the task's pull request was merged or closed: a task has one pull
+ *    request, and the factory opens no second (decision 0007 §5). It checks what the log
+ *    records before it exports the work, and asks the publisher what GitHub shows before
+ *    the push, since a merged pull request's branch is deleted and a push would bring it
+ *    back with no pull request; the publisher finds an end that comes even later.
  *
  * A halt covering the task stops it before it starts, before the push, and before the
  * pull request (decision 0002 §4). Every outcome is recorded with a fixed code; nothing
@@ -74,6 +85,8 @@ export interface SubmitTask {
 	/** The commit the task's workspace started from. */
 	readonly base: string;
 	readonly kind: TaskKind;
+	/** The numbers of its lane's criteria the task serves: its pull request's body ends with a `Serves:` line for each (`withServes`). */
+	readonly serves: readonly number[];
 }
 
 export type ExportResult = "ok" | "empty" | "too_large" | "failed";
@@ -124,7 +137,8 @@ export type SubmitRefusal =
 	| "writes"
 	| "lockfile"
 	| "secret"
-	| "not_fast_forward";
+	| "not_fast_forward"
+	| "pull_request_ended";
 
 /** `behindMain`: the fetched `main` isn't in what was pushed, and the pull request can't merge until it is. */
 export type SubmitOutcome =
@@ -150,6 +164,20 @@ export function taskBranch(taskId: string): string {
 	return `sf/${taskId}`;
 }
 
+/** The task's pull request, if the control plane has recorded it merged or closed, from the log. */
+function endedPullRequest(log: EventLog, taskId: string): { readonly url: string; readonly state: "merged" | "closed" } | undefined {
+	for (const event of log.readTask(taskId)) {
+		if ((event.type !== "change.merged" && event.type !== "change.closed") || event.actor !== "control-plane" || !isRecord(event.payload) || typeof event.payload.pull_request !== "string") continue;
+		return { url: event.payload.pull_request, state: event.type === "change.merged" ? "merged" : "closed" };
+	}
+	return undefined;
+}
+
+/** What the agent is told when its task's pull request has ended. */
+function noSecondPullRequest(url: string, state: "merged" | "closed"): string {
+	return `this task's pull request, ${url}, was ${state}, and the factory doesn't open a second pull request for a task: the task is over, so stop here.`;
+}
+
 export async function submitWork(context: SubmitContext, submission: Submission): Promise<SubmitOutcome> {
 	const { task, clone, log } = context;
 	const record = (type: string, payload: JsonValue): void => {
@@ -164,6 +192,13 @@ export async function submitWork(context: SubmitContext, submission: Submission)
 	if (title.trim() === "" || title.length > TITLE_LIMIT || /[\x00-\x1f\x7f]/.test(title)) {
 		return refuse("invalid", `the title must be one line of 1 to ${TITLE_LIMIT} characters, with no control characters`);
 	}
+	const links = titleLinks(title);
+	if (links.length > 0) {
+		return refuse(
+			"invalid",
+			`the title may not name a lane criterion or a decision step (${links.join(", ")}): the read model would read it as a link, and only the task's record links its work, through the Serves: lines the control plane adds to the body. Say what the work does instead`,
+		);
+	}
 	if (body.length > BODY_LIMIT || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(body)) {
 		return refuse("invalid", `the body must be at most ${BODY_LIMIT} characters, with no control characters but tabs and line breaks`);
 	}
@@ -172,6 +207,8 @@ export async function submitWork(context: SubmitContext, submission: Submission)
 	const media = [...embeddedMedia(title), ...embeddedMedia(body)];
 	if (media.length > 0) return refuse("media", `the pull request may not show images or other media, which GitHub would fetch: ${media.join(", ")}`);
 	if (halted()) return refuse("halted", "a halt covers this task");
+	const ended = endedPullRequest(log, task.taskId);
+	if (ended !== undefined) return refuse("pull_request_ended", noSecondPullRequest(ended.url, ended.state));
 
 	const dir = await mkdtemp(join(tmpdir(), "sf-submit-"));
 	try {
@@ -224,6 +261,7 @@ export async function submitWork(context: SubmitContext, submission: Submission)
 		const paths = await changedPaths(clone, changes, netBase, incoming);
 		const forbidden = forbiddenPaths(task.kind, paths, isProtected);
 		if (forbidden?.code === "workflows") return refuse("workflows", `no task may change CI workflows or actions: ${forbidden.paths.join(", ")}`);
+		if (forbidden?.paths.includes(CARRIED_FILE)) return refuse("writes", `no task may change ${CARRIED_FILE}: it is the approver's record of how merged work links to criteria and steps (decision 0005 §6)`);
 		if (forbidden) return refuse("writes", `a ${task.kind.name} task may not change: ${forbidden.paths.join(", ")}`);
 
 		const changed = new Set(paths);
@@ -271,6 +309,8 @@ export async function submitWork(context: SubmitContext, submission: Submission)
 			return refuse("not_fast_forward", detail, { workspace });
 		}
 		const behindMain = !(await clone.isAncestor(main, head));
+		const gone = await context.publisher.endedPullRequest(branch);
+		if (gone !== undefined) return refuse("pull_request_ended", noSecondPullRequest(gone.url, gone.state));
 		if (halted()) return refuse("halted", "a halt covers this task");
 		await context.publisher.push(clone, head, branch);
 		record("change.pushed", { branch, commit: head });
@@ -279,7 +319,13 @@ export async function submitWork(context: SubmitContext, submission: Submission)
 		// The commit the control plane added must reach the sandbox before anything else can fail.
 		const workspace = head === incoming ? "unchanged" : await handBack(context, incoming, head, dir);
 		if (halted()) return refuse("halted", pushedOnly);
-		const pullRequest = await context.publisher.pullRequest(branch, title, body);
+		let pullRequest: string;
+		try {
+			pullRequest = await context.publisher.pullRequest(branch, title, withServes(body, task.laneId, task.serves));
+		} catch (error) {
+			if (error instanceof PullRequestEnded) return refuse("pull_request_ended", `${noSecondPullRequest(error.url, error.state)} The work is on ${branch}, but no pull request was opened.`);
+			throw error;
+		}
 		const lockfileRewritten = head !== incoming;
 		record("change.submitted", { branch, commit: head, commits: commits.length, paths: paths.length, lockfile_rewritten: lockfileRewritten, workspace, pull_request: pullRequest });
 		return { ok: true, pullRequest, commit: head, lockfileRewritten, workspace, behindMain };
@@ -303,12 +349,14 @@ export async function protectedCoreAt(clone: ControlClone, base: string): Promis
 
 /**
  * The paths of a change that a task of `kind` may not make: any CI workflow or action,
- * which no task may change, else any outside the kind's `writes`; undefined if there are none.
+ * which no task may change, else any outside the kind's `writes`, and `lanes/carried.toml`,
+ * the approver's record of how merged work links, which no task may change either;
+ * undefined if there are none.
  */
 export function forbiddenPaths(kind: TaskKind, paths: readonly string[], isProtected: (path: string) => boolean): { readonly code: "workflows" | "writes"; readonly paths: string[] } | undefined {
 	const workflows = paths.filter(isWorkflowPath);
 	if (workflows.length > 0) return { code: "workflows", paths: workflows };
-	const outside = paths.filter(path => !writesAllowed(kind, [path], isProtected));
+	const outside = paths.filter(path => path === CARRIED_FILE || !writesAllowed(kind, [path], isProtected));
 	return outside.length > 0 ? { code: "writes", paths: outside } : undefined;
 }
 
@@ -459,7 +507,7 @@ async function rewriteLockfiles(context: SubmitContext, incoming: string, change
  * `incoming`, or the task branch's head once it has moved on. The sandbox fast-forwards to
  * it only if its HEAD is still `incoming` and `head` descends from it.
  */
-export async function handBack(context: Pick<SubmitContext, "clone" | "task" | "handBack">, incoming: string, head: string, dir: string): Promise<HandBackResult> {
+export async function handBack(context: Pick<SubmitContext, "clone" | "handBack"> & { readonly task: Pick<SubmitTask, "taskId"> }, incoming: string, head: string, dir: string): Promise<HandBackResult> {
 	const ref = `refs/sf/published/${context.task.taskId}`;
 	const file = join(dir, "published.bundle");
 	await context.clone.run(["update-ref", ref, head]);

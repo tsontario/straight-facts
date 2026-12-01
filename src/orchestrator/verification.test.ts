@@ -103,4 +103,80 @@ describe("the next step after a task's submission, from the log", () => {
 		gate(HEAD_2, "secret-scan", "passed");
 		expect(next(HEAD_2)).toEqual({ step: "verify", head: HEAD_2, number: 1 });
 	});
+
+	// Branch sync (decision 0007 §5).
+
+	const HEAD_3 = "3".repeat(40);
+	const HEAD_4 = "4".repeat(40);
+	const MAIN = "d".repeat(40);
+	/** Verification `number` of `head`, ended with a verdict whose outcome is `outcome`. */
+	function judged(number: number, head: string, outcome: "pass" | "fail"): void {
+		const session = `${TASK}--v${number}`;
+		record("verification.started", { verification: number, session, head, model: "m" });
+		const comment = { comment: `https://example.invalid/comment/${number}`, comment_id: number };
+		record("verification.verdict", { verification: number, session, head, criteria: [outcome === "pass" ? "met" : "not_met"], gates: [], outcome, reasons_sha256: "0".repeat(64), ...comment, earlier: [] });
+		record("verification.ended", { verification: number, session, reason: "verdict", minutes: 1, run_minutes: 0, runs: 0 });
+	}
+	const synced = (commit: string, head: string): void => record("change.synced", { branch: `sf/${TASK}`, commit, main: MAIN, head });
+
+	test("a passing verdict carries to the clean catch-up of the head it passed, once the merge's gates pass, along a chain of catch-ups, and to nothing else", () => {
+		submitted(1, "work", HEAD_1);
+		gate(HEAD_1, "checks", "passed");
+		judged(1, HEAD_1, "pass");
+		expect(next()).toEqual({ step: "verified", head: HEAD_1, verification: 1 });
+		record("task.verified", { head: HEAD_1, verification: 1 });
+		expect(next()).toEqual({ step: "none" });
+		// The merge awaits its gates, then is verified on the first verdict.
+		synced(HEAD_2, HEAD_1);
+		expect(next(HEAD_1)).toEqual({ step: "gates", head: HEAD_2 });
+		gate(HEAD_2, "checks", "passed");
+		expect(next(HEAD_2)).toEqual({ step: "verified", head: HEAD_2, verification: 1 });
+		record("task.verified", { head: HEAD_2, verification: 1 });
+		// The catch-up of that merge carries it on.
+		synced(HEAD_3, HEAD_2);
+		gate(HEAD_3, "checks", "passed");
+		expect(next(HEAD_3)).toEqual({ step: "verified", head: HEAD_3, verification: 1 });
+		record("task.verified", { head: HEAD_3, verification: 1 });
+		// A merge recorded as of a head the control plane didn't push last carries nothing: it is verified anew.
+		synced(HEAD_4, "9".repeat(40));
+		gate(HEAD_4, "checks", "passed");
+		expect(next(HEAD_4)).toEqual({ step: "verify", head: HEAD_4, number: 2 });
+	});
+
+	test("a failing gate on a catch-up's merge fails the task's gates, and a failing verdict carries to the merge as a passing one does", () => {
+		submitted(1, "work", HEAD_1);
+		gate(HEAD_1, "checks", "passed");
+		judged(1, HEAD_1, "pass");
+		record("task.verified", { head: HEAD_1, verification: 1 });
+		synced(HEAD_2, HEAD_1);
+		gate(HEAD_2, "checks", "failed");
+		expect(next(HEAD_2)).toEqual({ step: "session", purpose: "rework", failure: { kind: "gates", gates: [{ gate: "checks", result: "failed", conclusion: "failure" }] } });
+		// The rework's head fails its verdict; a catch-up of it doesn't earn the same work another verification.
+		submitted(2, "rework", HEAD_3);
+		gate(HEAD_3, "checks", "passed");
+		judged(2, HEAD_3, "fail");
+		synced(HEAD_4, HEAD_3);
+		gate(HEAD_4, "checks", "passed");
+		expect(next(HEAD_4)).toEqual({ step: "close", reason: "verdict" });
+	});
+
+	test("a conflict on the head gets a conflict session, a retry of it carries the conflict, and its resolution is gated and verified anew", () => {
+		submitted(1, "work", HEAD_1);
+		gate(HEAD_1, "checks", "passed");
+		judged(1, HEAD_1, "pass");
+		record("task.verified", { head: HEAD_1, verification: 1 });
+		// A conflict on a head the branch isn't at isn't the task's.
+		record("change.conflicted", { branch: `sf/${TASK}`, head: HEAD_2, main: MAIN, reason: "conflict" });
+		expect(next()).toEqual({ step: "none" });
+		const conflict = { head: HEAD_1, main: MAIN, reason: "conflict" };
+		record("change.conflicted", { branch: `sf/${TASK}`, ...conflict });
+		expect(next()).toEqual({ step: "session", purpose: "conflict", conflict });
+		record("task.session_started", { role: "doer", session: 2, purpose: "conflict", minutes: 10 });
+		record("task.session_ended", { role: "doer", session: 2, reason: "failed", pull_request: PR, minutes: 1, follow_ups: 0 });
+		expect(next()).toEqual({ step: "session", purpose: "retry", conflict });
+		submitted(3, "retry", HEAD_2);
+		expect(next()).toEqual({ step: "gates", head: HEAD_2 });
+		gate(HEAD_2, "checks", "passed");
+		expect(next(HEAD_2)).toEqual({ step: "verify", head: HEAD_2, number: 2 });
+	});
 });

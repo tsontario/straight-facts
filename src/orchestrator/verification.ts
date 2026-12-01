@@ -48,6 +48,13 @@ export interface VerificationRecord {
 	readonly verdict?: VerdictRecord;
 }
 
+/** A `change.conflicted` the control plane recorded: the branch's head, the `main` it was tried against, and why it can't be caught up cleanly. */
+export interface ConflictRecord {
+	readonly head: string;
+	readonly main: string;
+	readonly reason: string;
+}
+
 /** A task's progress past its submission. */
 export interface Progress {
 	/** The branch's head, as the control plane last pushed it. */
@@ -59,6 +66,13 @@ export interface Progress {
 	readonly verifications: readonly VerificationRecord[];
 	/** The heads `task.verified` was recorded for. */
 	readonly verified: ReadonlySet<string>;
+	/**
+	 * Each clean catch-up's merge, by commit, with the head it caught up: only a merge whose
+	 * recorded `head` was the branch's head as the control plane last pushed it.
+	 */
+	readonly caughtUp: ReadonlyMap<string, string>;
+	/** The latest `change.conflicted`, if there is one: it is the task's only while its `head` is the branch's head. */
+	readonly conflict: ConflictRecord | undefined;
 }
 
 const GATE_OUTCOMES: readonly string[] = ["passed", "failed", "timed_out"];
@@ -73,6 +87,8 @@ export function taskProgress(log: EventLog, taskId: string, before = Number.POSI
 	const results: { readonly head: string; readonly record: GateRecord }[] = [];
 	const verifications: VerificationRecord[] = [];
 	const verified = new Set<string>();
+	const caughtUp = new Map<string, string>();
+	let conflict: ConflictRecord | undefined;
 	const update = (number: unknown, change: (record: VerificationRecord) => VerificationRecord): void => {
 		const index = verifications.findIndex(record => record.number === number);
 		const record = verifications[index];
@@ -82,10 +98,18 @@ export function taskProgress(log: EventLog, taskId: string, before = Number.POSI
 		if (event.seq >= before) break;
 		if (event.actor !== "control-plane" || !isRecord(event.payload)) continue;
 		const payload = event.payload;
+		const prior = head;
 		if (HEAD_MOVES.includes(event.type) && typeof payload.commit === "string") head = payload.commit;
 		switch (event.type) {
 			case "task.session_started":
 				if (payload.role === "doer") submitted = false;
+				break;
+			case "change.synced":
+				// Only the catch-up of the head the control plane last pushed carries what was judged of it (§5).
+				if (typeof payload.commit === "string" && prior !== undefined && payload.head === prior) caughtUp.set(payload.commit, prior);
+				break;
+			case "change.conflicted":
+				if (typeof payload.head === "string" && typeof payload.main === "string" && typeof payload.reason === "string") conflict = { head: payload.head, main: payload.main, reason: payload.reason };
 				break;
 			case "change.submitted":
 				submitted = true;
@@ -119,7 +143,7 @@ export function taskProgress(log: EventLog, taskId: string, before = Number.POSI
 	}
 	const gates = new Map<string, GateRecord>();
 	for (const result of results) if (result.head === head) gates.set(result.record.gate, result.record);
-	return { head, submitted, gates, verifications, verified };
+	return { head, submitted, gates, verifications, verified, caughtUp, conflict };
 }
 
 function readVerdict(payload: Record<string, unknown>): VerdictRecord | undefined {
@@ -148,9 +172,28 @@ export function verdictsOf(progress: Progress): VerdictRecord[] {
 /** What a failing gate or verdict hands the rework session: the failing gates, or the verdict. */
 export type Failure = { readonly kind: "gates"; readonly gates: readonly GateRecord[] } | { readonly kind: "verdict"; readonly verdict: VerdictRecord };
 
-/** What failed on the progress's head: its latest verdict there, if it failed, or else its failing or timed-out `ci` gates. */
+/**
+ * The latest verdict judging `head`: one on it, or else, for a clean catch-up's merge of a
+ * head the control plane last pushed, the verdict judging that head, along the chain of
+ * such catch-ups (decision 0007 §5). `carried` says whether it came along the chain.
+ */
+function verdictOn(progress: Progress, head: string | undefined): { readonly verdict: VerdictRecord; readonly carried: boolean } | undefined {
+	const seen = new Set<string>();
+	for (let at = head, carried = false; at !== undefined && !seen.has(at); at = progress.caughtUp.get(at), carried = true) {
+		seen.add(at);
+		const verdict = progress.verifications.findLast(record => record.head === at && record.verdict !== undefined)?.verdict;
+		if (verdict !== undefined) return { verdict, carried };
+	}
+	return undefined;
+}
+
+/**
+ * What failed on the progress's head: the latest verdict judging it, if that failed, or
+ * else its failing or timed-out `ci` gates. A failing verdict carries across a clean
+ * catch-up as a passing one does: it stands until an agent changes the work (L-0020 §6).
+ */
 function failureOn(progress: Progress): Failure | undefined {
-	const verdict = progress.verifications.findLast(record => record.head === progress.head && record.verdict !== undefined)?.verdict;
+	const verdict = verdictOn(progress, progress.head)?.verdict;
 	if (verdict?.outcome === "fail") return { kind: "verdict", verdict };
 	const gates = [...progress.gates.values()].filter(record => record.result !== "passed");
 	return gates.length > 0 ? { kind: "gates", gates } : undefined;
@@ -159,8 +202,11 @@ function failureOn(progress: Progress): Failure | undefined {
 /** The orchestrator's next step for a task (decision 0007 §3, §4). */
 export type NextStep =
 	| { readonly step: "none" }
-	/** Start a doer session, with this purpose; a rework session, and a retry of one, carries what failed. */
-	| { readonly step: "session"; readonly purpose: SessionPurpose; readonly failure?: Failure }
+	/**
+	 * Start a doer session, with this purpose. A rework session, and a retry of one, carries
+	 * what failed; a conflict session, and a retry of one, the conflict.
+	 */
+	| { readonly step: "session"; readonly purpose: SessionPurpose; readonly failure?: Failure; readonly conflict?: ConflictRecord }
 	/** Read the `ci` gates on the head. */
 	| { readonly step: "gates"; readonly head: string }
 	/**
@@ -193,9 +239,14 @@ const VERIFIER_ENDS: Readonly<Record<string, "again" | "retry" | string>> = {
  *
  * - before a submission, a queued or held task gets its first session, `work`, or a
  *   `retry` after one that failed or was lost; a retry of a rework session, which counts
- *   as that rework, carries what the rework was started for;
+ *   as that rework, carries what the rework was started for, and a retry of a conflict
+ *   session the conflict;
  * - after its latest doer session submitted, on the branch's head:
- *   - a passing verdict, with every `ci` gate passed, is `verified`, once;
+ *   - a `change.conflicted` on the head gets a `conflict` session (decision 0007 §5);
+ *   - a passing verdict, with every `ci` gate passed, is `verified`, once. A clean
+ *     catch-up's merge of a head the control plane last pushed is judged by that head's
+ *     verdict, along a chain of such catch-ups: a passing one is `verified` for the merge
+ *     once its `ci` gates, read again, all passed (§5);
  *   - a verdict with a `not_checkable` criterion closes the task, `criteria`;
  *   - a failing verdict, or a failing or timed-out `ci` gate, gets one `rework` session,
  *     the task's first; after a rework, the task closes, `verdict` or `gates`;
@@ -215,21 +266,27 @@ export function nextStep(log: EventLog, approvers: ReadonlySet<string>, taskId: 
 	if (!progress.submitted || history.sessions.length === 0) {
 		if (state !== "queued" && state !== "held") return { step: "none" };
 		if (history.sessions.length === 0) return { step: "session", purpose: "work" };
-		// A retry of the rework is the rework: it is told what failed, on the head the rework was started for.
+		// A retry of the rework is the rework: it is told what failed, on the head the rework was started for. A retry of a conflict session is told the conflict.
 		const retried = history.sessions.findLast(session => session.purpose !== "retry");
-		const failed = retried?.purpose === "rework" ? failureOn(taskProgress(log, taskId, retried.seq)) : undefined;
-		return { step: "session", purpose: "retry", ...(failed === undefined ? {} : { failure: failed }) };
+		const before = retried === undefined ? undefined : taskProgress(log, taskId, retried.seq);
+		const failed = retried?.purpose === "rework" && before !== undefined ? failureOn(before) : undefined;
+		const conflict = retried?.purpose === "conflict" ? before?.conflict : undefined;
+		return { step: "session", purpose: "retry", ...(failed === undefined ? {} : { failure: failed }), ...(conflict === undefined ? {} : { conflict }) };
 	}
 	const head = progress.head;
-	if (head === undefined || progress.verified.has(head)) return { step: "none" };
+	if (head === undefined) return { step: "none" };
+	if (progress.conflict?.head === head) return { step: "session", purpose: "conflict", conflict: progress.conflict };
+	if (progress.verified.has(head)) return { step: "none" };
 	const failure = (failed: Failure): NextStep =>
 		history.sessions.some(session => session.purpose === "rework") ? { step: "close", reason: failed.kind } : { step: "session", purpose: "rework", failure: failed };
 	const onHead = progress.verifications.filter(record => record.head === head);
-	const verdict = onHead.findLast(record => record.verdict !== undefined)?.verdict;
+	const judged = verdictOn(progress, head);
+	const verdict = judged?.verdict;
 	if (verdict?.outcome === "criteria") return { step: "close", reason: "criteria" };
 	const failed = failureOn(progress);
 	if (failed !== undefined) return failure(failed);
-	if (verdict?.outcome === "pass") return { step: "verified", head, verification: verdict.verification };
+	// A verdict on the head was given once its gates passed; one carried to a catch-up's merge waits for the merge's gates.
+	if (verdict?.outcome === "pass") return judged?.carried !== true || gated === head ? { step: "verified", head, verification: verdict.verification } : { step: "gates", head };
 	if (onHead.some(record => record.ended === undefined)) return { step: "none" };
 	const lost = progress.verifications.filter(record => record.ended?.reason === "failed" || record.ended?.reason === "lost");
 	const last = onHead.at(-1);
@@ -325,4 +382,27 @@ export function reworkNote(failure: Failure, verdict: Verdict | undefined, retry
 					.map(({ label, item }) => `${label}: ${item.value}. Reasons:\n${verbatim(item.reasons)}`)
 					.join("\n\n");
 	return `${heading}\n\n${body}\n\nFix what fails, commit it, and call submit_work. ${only}`;
+}
+
+/** Why the control plane couldn't catch a branch up, by `change.conflicted` reason, in the conflict session's note. */
+const CONFLICT_REASONS: Readonly<Record<string, string>> = {
+	conflict: "merging main into it conflicts",
+	writes: "merging main into it would change a path this task's kind may not write",
+	workflows: "merging main into it would change a CI workflow or action",
+	codeowners: "the CODEOWNERS file of the task's base commit can't be read exactly",
+	media: "merging main into it would make a Markdown file show an image from outside the repository",
+};
+
+/**
+ * What a conflict session's note says (decision 0007 §5): which branch head and `main`
+ * commit conflict, and why, and that the agent runs `update_from_main`, merges, resolves
+ * and calls `submit_work`, which updates the same pull request.
+ */
+export function conflictNote(conflict: ConflictRecord, retry = false): string {
+	const why = CONFLICT_REASONS[conflict.reason] ?? "it can't be brought up to date with main cleanly";
+	const again = retry ? " This session retries the conflict session, which ended before it submitted." : "";
+	return [
+		`main has moved to ${conflict.main}, and the control plane couldn't bring this task's branch, at ${conflict.head}, up to date with it: ${why}. The pull request can't merge until the branch contains main.${again}`,
+		"Call update_from_main: it puts the latest main at refs/sf/main and the branch as last pushed at refs/sf/published. If the branch has commits your workspace lacks, merge refs/sf/published first. Then merge refs/sf/main with `git merge refs/sf/main`, resolve the conflicts so the work still meets every acceptance criterion, commit the merge, and call submit_work. It updates the task's pull request; the work is gated and verified again.",
+	].join("\n\n");
 }

@@ -6,7 +6,7 @@ import { FACTORY_BOT } from "../control-plane/identity";
 import { EventLog } from "../event-log/event-log";
 import { kindOf, parseTaxonomy, type TaskKind } from "../tasks/taxonomy";
 import { ControlClone } from "./clone";
-import type { Publisher } from "./publish";
+import { PullRequestEnded, type EndedPullRequest, type Publisher } from "./publish";
 import { betterleaks, type Scanner } from "./scan";
 import { submitWork, taskBranch, type ExportResult, type HandBackResult, type Submission, type SubmitContext } from "./submit";
 
@@ -63,6 +63,8 @@ let remote: string;
 let work: string;
 let base: string;
 let pushed: string[];
+/** The branches the publisher was asked about before a push. */
+let asked: string[];
 let pullRequests: { branch: string; title: string; body: string }[];
 
 beforeAll(async () => {
@@ -88,6 +90,7 @@ beforeEach(() => {
 	base = sh(work, ["rev-parse", "HEAD"]);
 	sh(work, ["checkout", "--quiet", "-b", "task"]);
 	pushed = [];
+	asked = [];
 	pullRequests = [];
 });
 
@@ -119,6 +122,12 @@ interface Options {
 	readonly onExport?: () => void;
 	/** Runs when the control plane hands a commit back to the sandbox. */
 	readonly onHandBack?: () => void;
+	/** The lane criteria the task serves. */
+	readonly serves?: readonly number[];
+	/** The branch's pull request GitHub shows merged or closed when asked before the push. */
+	readonly endedBefore?: EndedPullRequest;
+	/** The branch's pull request GitHub shows merged or closed only after the push: the publisher opens no second. */
+	readonly ended?: PullRequestEnded;
 }
 
 /** Submits the work repository's commits. */
@@ -132,8 +141,13 @@ async function submit(kind: TaskKind, options: Options = {}) {
 			options.afterPush?.();
 		},
 		async pullRequest(branch, title, body) {
+			if (options.ended !== undefined) throw options.ended;
 			pullRequests.push({ branch, title, body });
 			return `https://example.invalid/pull/${pullRequests.length}`;
+		},
+		async endedPullRequest(branch) {
+			asked.push(branch);
+			return options.endedBefore;
 		},
 	};
 	// The sandbox's side, played by the work repository: its commits since the base, as a bundle.
@@ -163,7 +177,7 @@ async function submit(kind: TaskKind, options: Options = {}) {
 			return scanner.text(text);
 		},
 	};
-	const task = { taskId: "t-1", laneId: "lane-0001", repo: "o/r", base, kind };
+	const task = { taskId: "t-1", laneId: "lane-0001", repo: "o/r", base, kind, serves: options.serves ?? [] };
 	const context: SubmitContext = { log, approvers: new Set(["@approver"]), task, clone, publisher, scanner: scanning, exportBundle, handBack };
 	return submitWork(context, options.submission ?? { title: "Do the thing", body: "What and why." });
 }
@@ -178,6 +192,28 @@ test("pushes the factory bot's work to the task's branch and opens its pull requ
 	expect(pullRequests).toEqual([{ branch: "sf/t-1", title: "Do the thing", body: "What and why." }]);
 	const submitted = [...log.read()].filter(event => event.type === "change.submitted").map(event => event.payload);
 	expect(submitted).toEqual([{ branch: "sf/t-1", commit: head, commits: 1, paths: 1, lockfile_rewritten: false, workspace: "unchanged", pull_request: "https://example.invalid/pull/1" }]);
+});
+
+test("ends the pull request's body with a Serves line for each criterion the task serves, and drops the agent's own", async () => {
+	commit({ "src/feature.ts": "export const x = 1;\n" });
+	// A lone carriage return ends a line, as GitHub may read it: the line after it is dropped too.
+	const body = "What and why.\rServes: lane-0003 #4\n\nServes: lane-0001 #9\n  builds: decision 0007 step 4\nServesNothing: stays\n";
+	const outcome = await submit(kindOf(KINDS, "feature"), { serves: [2, 4], submission: { title: "Do the thing", body } });
+	expect(outcome).toMatchObject({ ok: true });
+	expect(pullRequests.map(pr => pr.body)).toEqual(["What and why.\n\nServesNothing: stays\n\nServes: lane-0001 #2\nServes: lane-0001 #4\n"]);
+});
+
+test("refuses a title the read model would read as a link to a criterion or a step, telling the agent why", async () => {
+	commit({ "src/feature.ts": "export const x = 1;\n" });
+	const titles = ["Build it (decision 0005 step 4)", "Serve it (lane-0003, criterion 2)", "(lane-0003 criterion 2; decision 0005, step 4)", "Per Decision 0005, Step 6a"];
+	for (const title of titles) {
+		const outcome = await submit(kindOf(KINDS, "feature"), { serves: [2], submission: { title, body: "What and why." } });
+		expect(outcome).toMatchObject({ ok: false, code: "invalid" });
+		expect(outcome.ok ? "" : outcome.detail).toContain("the title may not name a lane criterion or a decision step");
+	}
+	expect([pullRequests, pushed, refusals()]).toEqual([[], [], titles.map(() => ({ code: "invalid" }))]);
+	// Naming a decision, or a section of one, links nothing: accepted.
+	expect(await submit(kindOf(KINDS, "feature"), { serves: [2], submission: { title: "Follow decision 0005 §6", body: "What and why." } })).toMatchObject({ ok: true });
 });
 
 test("refuses commits that anyone but the factory bot authored or committed", async () => {
@@ -205,6 +241,18 @@ test("refuses paths outside the kind's writes, judging the protected core by the
 	expect(await submit(kindOf(KINDS, "core"))).toMatchObject({ ok: true });
 	commit({ ".github/CODEOWNERS": "/protected/ @approver\n/.github/ @approver\n/src/ @approver\n", "src/app.ts": "x\n" });
 	expect(await submit(kindOf(KINDS, "core"))).toMatchObject({ ok: false, code: "writes", detail: "a core task may not change: src/app.ts" });
+});
+
+test("refuses any change to lanes/carried.toml, the approver's link record, even for a kind that may write it", async () => {
+	commit({ "lanes/carried.toml": 'title_links_before = "0000000000000000000000000000000000000000"\n' });
+	const outcome = await submit(kindOf(KINDS, "feature"));
+	expect(outcome).toMatchObject({ ok: false, code: "writes" });
+	expect(outcome.ok ? "" : outcome.detail).toStartWith("no task may change lanes/carried.toml: it is the approver's record");
+	expect([pushed, pullRequests]).toEqual([[], []]);
+	// Another file under lanes/ is the kind's to write.
+	sh(work, ["reset", "--quiet", "--hard", base]);
+	commit({ "lanes/notes.md": "x\n" });
+	expect(await submit(kindOf(KINDS, "feature"))).toMatchObject({ ok: true });
 });
 
 test("refuses work that doesn't build on the base, or doesn't fast-forward the task's branch", async () => {
@@ -278,6 +326,7 @@ test("refuses an empty submission and a malformed title or body, recording only 
 		{ title: "", body: "" },
 		{ title: "two\nlines", body: "" },
 		{ title: "a\u0000b", body: "" },
+		{ title: "a\rb", body: "" },
 		{ title: "x".repeat(201), body: "" },
 		{ title: "ok", body: "x".repeat(20_001) },
 		{ title: "ok", body: "a\u0000b" },
@@ -536,6 +585,49 @@ test("a halt raised just after the push stops the hand-back and the pull request
 	let handedBack = false;
 	expect(await submit(kindOf(KINDS, "feature"), { afterPush: halt, onHandBack: () => (handedBack = true) })).toMatchObject({ ok: false, code: "halted" });
 	expect([handedBack, pushed.length, pullRequests]).toEqual([false, 1, []]);
+});
+
+test("refuses a submission to a task whose pull request the control plane recorded merged or closed, before it asks the sandbox for anything", async () => {
+	commit({ "a.ts": "1\n" });
+	// Anyone else's claim, and another task's pull request, count for nothing.
+	log.append({ type: "change.closed", actor: "@someone", task: "t-1", lane: "lane-0001", payload: { pull_request: "https://example.invalid/pull/9" } });
+	log.append({ type: "change.merged", actor: "control-plane", task: "t-other", lane: "lane-0001", payload: { pull_request: "https://example.invalid/pull/8" } });
+	expect((await submit(kindOf(KINDS, "feature"))).ok).toBe(true);
+	log.append({ type: "change.merged", actor: "control-plane", task: "t-1", lane: "lane-0001", payload: { pull_request: "https://example.invalid/pull/1" } });
+	let exported = false;
+	expect(await submit(kindOf(KINDS, "feature"), { onExport: () => (exported = true) })).toEqual({
+		ok: false,
+		code: "pull_request_ended",
+		detail: "this task's pull request, https://example.invalid/pull/1, was merged, and the factory doesn't open a second pull request for a task: the task is over, so stop here.",
+	});
+	expect([exported, pushed.length, pullRequests.length]).toEqual([false, 1, 1]);
+	expect(refusals()).toEqual([{ code: "pull_request_ended" }]);
+});
+
+test("refuses a submission whose branch's pull request the publisher finds merged before the push, pushing nothing, which would bring back the merged pull request's deleted branch", async () => {
+	commit({ "a.ts": "1\n" });
+	expect(await submit(kindOf(KINDS, "feature"), { endedBefore: { url: "https://example.invalid/pull/1", state: "merged" } })).toEqual({
+		ok: false,
+		code: "pull_request_ended",
+		detail: "this task's pull request, https://example.invalid/pull/1, was merged, and the factory doesn't open a second pull request for a task: the task is over, so stop here.",
+	});
+	expect([asked, pushed, pullRequests]).toEqual([["sf/t-1"], [], []]);
+	expect([...log.read()].filter(event => event.type.startsWith("change.")).map(event => [event.type, event.payload])).toEqual([["change.refused", { code: "pull_request_ended" }]]);
+});
+
+test("refuses a submission whose branch's pull request the publisher finds closed on GitHub only after the push, opening no second", async () => {
+	const head = commit({ "a.ts": "1\n" });
+	expect(await submit(kindOf(KINDS, "feature"), { ended: new PullRequestEnded("https://example.invalid/pull/1", "closed") })).toEqual({
+		ok: false,
+		code: "pull_request_ended",
+		detail: "this task's pull request, https://example.invalid/pull/1, was closed, and the factory doesn't open a second pull request for a task: the task is over, so stop here. The work is on sf/t-1, but no pull request was opened.",
+	});
+	expect([pushed, pullRequests]).toEqual([[head], []]);
+	const recorded = [...log.read()].filter(event => event.type.startsWith("change.")).map(event => [event.type, event.payload]);
+	expect(recorded).toEqual([
+		["change.pushed", { branch: "sf/t-1", commit: head }],
+		["change.refused", { code: "pull_request_ended" }],
+	]);
 });
 
 const PERSON = { GIT_AUTHOR_NAME: "A Person", GIT_AUTHOR_EMAIL: "person@example.com", GIT_COMMITTER_NAME: "A Person", GIT_COMMITTER_EMAIL: "person@example.com" };

@@ -50,6 +50,13 @@ function charters(lane: Partial<LaneCharter> = {}): ReadonlyMap<string, LaneChar
 	]);
 }
 
+/** The lanes' numbered criteria, as `loadCriterionNumbers` reads them: lane-0003's charter numbers none. */
+const CRITERIA: ReadonlyMap<string, readonly number[]> = new Map([
+	["lane-0001", [1, 2]],
+	["lane-0002", [1, 2, 3, 4, 5, 6]],
+	["lane-0003", []],
+]);
+
 describe("recording a task", () => {
 	let dir: string;
 	let log: EventLog;
@@ -62,7 +69,7 @@ describe("recording a task", () => {
 		log = EventLog.open(join(dir, "events.sqlite"));
 		seeded = seedRemote(dir);
 		plane = { log, approvers: new Set(["@approver"]), scanner, clone: () => ControlClone.open(join(dir, "clone.git"), seeded.remote) };
-		options = { by: "@approver", repo: REPO, taxonomy, lanes: charters(), factory: { budget: FACTORY_BUDGET, window: FACTORY_WINDOW }, models, now: NOW };
+		options = { by: "@approver", repo: REPO, taxonomy, lanes: charters(), criteria: CRITERIA, factory: { budget: FACTORY_BUDGET, window: FACTORY_WINDOW }, models, now: NOW };
 	});
 
 	afterEach(() => {
@@ -100,6 +107,10 @@ describe("recording a task", () => {
 			// A closed lane's charter, and no charter at all.
 			["no_lane", { lane: "lane-0001" }, {}],
 			["no_lane", { lane: "lane-9999" }, {}],
+			// A criterion its lane's charter doesn't number, alone or beside one it does.
+			["unknown_criterion", { serves: [7] }, {}],
+			["unknown_criterion", { serves: [1, 7] }, {}],
+			["unknown_criterion", { lane: "lane-0003", serves: [1] }, {}],
 			["unknown_model", { model: "no-such-model" }, {}],
 			["lane_window", {}, { now: LANE_CLOSES }],
 			// A draft charter's `opened` isn't a date: its window can't be shown to be open.
@@ -152,12 +163,16 @@ describe("recording a task", () => {
 					// The minutes its sessions may run (decision 0007 §2), not a date: it may run long after it is recorded.
 					deadline_minutes: 10,
 					acceptance: ["one", "two"],
+					// Upkeep: the task file names no criterion.
+					serves: [],
 					instructions: "Write docs/hand-run.md.\n",
 				},
 			],
 		]);
 		// A base given as a commit on main is kept.
 		expect((await attempt(taskToml({ id: "t-docs-0002", base: seeded.main }))).added[0]?.[4]).toMatchObject({ base: seeded.main });
+		// The criteria it serves, in the lane charter's numbering, are recorded as the file gives them.
+		expect((await attempt(taskToml({ id: "t-docs-0003", serves: [6, 2] }))).added[0]?.[4]).toMatchObject({ serves: [6, 2] });
 	});
 
 	test("checks without recording, and records only once the id is still unused", async () => {

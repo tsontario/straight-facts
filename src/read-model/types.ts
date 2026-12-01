@@ -12,8 +12,12 @@ import type { TaskState } from "../orchestrator/state";
  * `"not recorded"`, never 0 and never a guess (L-0003 §5).
  */
 
-/** 2: the task projection's `recorded.deadline`, and each lit lane's own first reason on the Floor's lamp. */
-export const PROJECTION_VERSION = 2;
+/**
+ * 2: the task projection's `recorded.deadline`, and each lit lane's own first reason on the Floor's lamp.
+ * 3: the Vision; each lane's criteria with their status and evidence; the Floor renamed the Flow; a task's
+ * verifier sessions and runs folded into it; its doer sessions, gates, verifications, verdicts and close.
+ */
+export const PROJECTION_VERSION = 3;
 
 export const NOT_RECORDED = "not recorded";
 export type NotRecorded = typeof NOT_RECORDED;
@@ -31,6 +35,19 @@ export const LAMP_WORDS: Readonly<Record<LampColor, string>> = {
 	amber: "off normal",
 	red: "stopped",
 };
+
+/**
+ * How a closed lane's criteria are shown, both surfaces alike: closed on the charter's date,
+ * or, when the charter records none, closed, and where to look.
+ */
+export function laneClosedWords(closed: Recorded<string>): string {
+	return closed === NOT_RECORDED ? "lane closed; its charter records no closed date: see the pull request that closed it in main's history" : `lane closed ${closed}`;
+}
+
+/** A criterion's status as both surfaces word it: a closed lane's says the charter's closed date, when it records one. */
+export function criterionStatusWords(closed: Recorded<string> | null, status: Recorded<CriterionStatus>): string {
+	return status === "lane closed" && closed !== null && closed !== NOT_RECORDED ? `lane closed ${closed}` : status;
+}
 
 /** Lamps from least to most urgent; a lamp shows the most urgent of its reasons. */
 export const LAMP_ORDER: readonly LampColor[] = ["white", "green", "amber", "blue", "red"];
@@ -99,12 +116,108 @@ export interface StationColumn {
 	readonly recorded: "yes" | "partly" | "no";
 }
 
-/** A lane criterion, from its charter. No event records a criterion as shown yet (decision 0005, open question 5). */
+/** A pull request merged into main, from its squash commit in the checkout's history (`history.ts`). */
+export interface MergedPullRequest {
+	readonly number: number;
+	readonly title: string;
+	readonly commit: string;
+	/** When it reached main: the commit's committer date. */
+	readonly date: string;
+	/** Its `Serves:` lines, and old titles' `lane-NNNN, criterion N`. */
+	readonly serves: readonly { readonly lane: string; readonly criterion: number }[];
+	/**
+	 * Its `Builds:` lines, and old titles' `decision NNNN step N`; a step as written, `6a` included. With `carries`:
+	 * a step it carried for a closed stacked pull request, as `lanes/carried.toml` records it.
+	 */
+	readonly builds: readonly { readonly decision: string; readonly step: string; readonly carries?: number }[];
+	/** Lines that start `Serves:` or `Builds:` and don't parse: ignored. */
+	readonly malformed: readonly string[];
+}
+
+/** main's first-parent history in the checkout: the branch read, its head, and the pull requests merged. */
+export interface MainHistory {
+	/** `main`, or `HEAD` when the checkout has no `main` branch. */
+	readonly ref: string;
+	readonly head: string;
+	readonly commits: number;
+	/** Newest first. */
+	readonly pullRequests: readonly MergedPullRequest[];
+}
+
+/**
+ * Where a criterion stands, from the work linked to it, and never `met` (L-0008 §4):
+ * - `not started`: no merged pull request and no task is linked to it;
+ * - `in progress`: some are;
+ * - `built`: it names decisions, and every step of each one's build order has a merged pull request that builds it;
+ * - `lane closed`: its lane's charter is closed, which says where the lane ended; no status is derived (L-0003).
+ */
+export type CriterionStatus = "not started" | "in progress" | "built" | "lane closed";
+
+/** A merged pull request linked to a criterion, and how: its `Serves` line, or the decision steps it builds that the criterion names. */
+export interface PullRequestEvidence {
+	readonly number: number;
+	readonly title: string;
+	readonly date: string;
+	readonly via: readonly string[];
+}
+
+/** One step of a decision's build order, and the merged pull requests that build it. */
+export interface StepProgress {
+	readonly step: number;
+	/** Not recorded for a cited step the decision's build order doesn't have, which is never built. */
+	readonly title: Recorded<string>;
+	/** Each pull request, with the step as it names it: `6a` builds step 6. */
+	readonly builtBy: readonly { readonly number: number; readonly step: string; readonly carries?: number }[];
+	readonly built: boolean;
+}
+
+/** A decision a criterion names, with the steps of its build order the criterion cites, or all of them. */
+export interface DecisionProgress {
+	readonly decision: string;
+	readonly title: Recorded<string>;
+	/** The steps the criterion cites (`Built by [decision 0007](…) steps 1 and 2.`), or `every step` when it links the decision whole. */
+	readonly cited: "every step" | readonly number[];
+	/** The cited steps; not recorded when the checkout has no such decision, or it has no numbered build order. */
+	readonly steps: Recorded<readonly StepProgress[]>;
+	/** Every cited step has a merged pull request that builds it; false when its steps aren't recorded. */
+	readonly built: boolean;
+}
+
+/** A lane criterion, from its charter, with the work linked to it. */
 export interface CriterionProgress {
 	readonly number: number;
 	/** The criterion's bold lead, or its first sentence. */
 	readonly title: string;
-	readonly progress: NotRecorded;
+	/** The whole criterion as its charter writes it, in Markdown. */
+	readonly text: string;
+	/** Not recorded when the checkout's history can't be read and no task serves it. */
+	readonly status: Recorded<CriterionStatus>;
+	/** No charter records a criterion as met yet: the approver attests it. */
+	readonly met: NotRecorded;
+	readonly decisions: readonly DecisionProgress[];
+	/** Newest first. */
+	readonly pullRequests: readonly PullRequestEvidence[];
+	readonly tasks: readonly TaskTag[];
+	/** What its step citations get wrong, such as a reversed range, which cites no step. */
+	readonly problems: readonly string[];
+}
+
+/** How many of a lane's criteria stand where. */
+export interface CriteriaCount {
+	readonly notStarted: number;
+	readonly inProgress: number;
+	readonly built: number;
+	readonly notRecorded: number;
+	/** The criteria of a closed lane, which have no derived status. */
+	readonly laneClosed: number;
+	readonly met: NotRecorded;
+}
+
+/** A verdict as a tag shows it. */
+export interface VerdictMark {
+	readonly verification: number;
+	readonly outcome: Recorded<string>;
+	readonly seq: number;
 }
 
 /** A task as it hangs on its lane's line. */
@@ -118,6 +231,12 @@ export interface TaskTag {
 	readonly state: Recorded<TaskState>;
 	readonly station: Recorded<TaskStation>;
 	readonly lamp: Lamp;
+	/** The numbers of its lane's criteria its record names; not recorded in records from before `serves`. */
+	readonly serves: Recorded<readonly number[]>;
+	/** Each verdict on it, oldest first. */
+	readonly verdicts: readonly VerdictMark[];
+	/** The newest control-plane `change.submitted`'s pull request. */
+	readonly pullRequest: Recorded<string>;
 }
 
 /** A halt in force, with the newest `halt.raised` of its scope. */
@@ -129,12 +248,14 @@ export interface HaltInForce {
 	readonly ts: string;
 }
 
-/** A lane as the Floor shows it: the five things L-0032 §1 names, its budget, window and tasks. */
+/** A lane as the Vision and the Flow show it: the five things L-0032 §1 names, its criteria, budget, window and tasks. */
 export interface LaneLine {
 	readonly id: string;
 	readonly title: Recorded<string>;
 	/** The charter's `status`, `open` or `closed`. */
 	readonly status: Recorded<string>;
+	/** The charter's `closed` date when its status is closed; not recorded when it gives none; null while the lane is not closed. */
+	readonly closed: Recorded<string> | null;
 	readonly priority: Recorded<number>;
 	readonly lamp: Lamp;
 	/** Nothing needs the approver and nothing is off normal or stopped: the lane folds to one line. */
@@ -142,12 +263,18 @@ export interface LaneLine {
 	readonly budget: BudgetGauge;
 	/** Not recorded when the charter gives no valid `opened` date. */
 	readonly window: Recorded<WindowGauge>;
+	/** Each success criterion of its charter, with its status and evidence. */
 	readonly criteria: readonly CriterionProgress[];
+	readonly progress: CriteriaCount;
 	readonly breaker: NotRecorded;
 	readonly recentDefects: NotRecorded;
 	/** Approval requests of the lane's tasks waiting on an approver's decision. */
 	readonly openDecisions: number;
 	readonly tasks: readonly TaskTag[];
+	/** Its tasks whose records name no criterion: upkeep. */
+	readonly upkeep: readonly string[];
+	/** Its tasks whose records are from before `serves`, so what they serve is not recorded: never upkeep. */
+	readonly servesNotRecorded: readonly string[];
 }
 
 /** Figures that hold for every room reading the log. */
@@ -174,9 +301,9 @@ interface TimedRoom extends LogRoom {
 	readonly asOf: string;
 }
 
-/** The Floor: every lane as a line, and the factory's halt, budget and supervision. */
-export interface FloorProjection extends TimedRoom {
-	readonly room: "floor";
+/** The Flow: every lane as a line of stations, and the factory's halt, budget and supervision. */
+export interface FlowProjection extends TimedRoom {
+	readonly room: "flow";
 	/** The worst lamp lit anywhere: the factory's own reasons, and each lane's lamp. */
 	readonly lamp: Lamp;
 	readonly halts: readonly HaltInForce[];
@@ -190,7 +317,24 @@ export interface FloorProjection extends TimedRoom {
 	readonly interruptions: InterruptionCount;
 }
 
-/** A lane's own screen: its charter as written, and its line. */
+/**
+ * The Vision, the console's home: each lane by what its charter asks, each success criterion
+ * with the work linked to it (decision 0005 §6). Work is linked by the lines on the work itself:
+ * a task's `serves`, and a merged pull request's `Serves:` and `Builds:` lines.
+ */
+export interface VisionProjection extends TimedRoom {
+	readonly room: "vision";
+	/** The history read, as of the checkout: not recorded when the checkout isn't a git checkout, or git can't read it. */
+	readonly history: Recorded<{ readonly ref: string; readonly head: string; readonly commits: number; readonly pullRequests: number }>;
+	/** In priority order, then by id. */
+	readonly lanes: readonly LaneLine[];
+	/** Merged pull requests linked to no lane's criterion, newest first. */
+	readonly unlinked: readonly { readonly number: number; readonly title: string; readonly date: string }[];
+	/** Links that name no lane, criterion, decision or step the checkout has, and link lines that don't parse. */
+	readonly problems: readonly { readonly pullRequest: number; readonly problem: string }[];
+}
+
+/** A lane's own screen: its charter as written, and its line with its criteria. */
 export interface LaneProjection extends TimedRoom {
 	readonly room: "lane";
 	readonly lane: LaneLine;
@@ -198,7 +342,7 @@ export interface LaneProjection extends TimedRoom {
 		readonly sponsor: Recorded<string>;
 		readonly opened: Recorded<string>;
 		readonly closed: Recorded<string>;
-		/** The body's sections, as written in the checkout. */
+		/** The body's sections, as written in the checkout, in Markdown. */
 		readonly goal: Recorded<string>;
 		readonly successCriteria: Recorded<string>;
 		readonly scope: Recorded<string>;
@@ -213,17 +357,68 @@ export interface StationStamp {
 	readonly ts: string;
 }
 
-/** One sandbox session of a task: a `sandbox.started`, and its `sandbox.stopped` if recorded. */
+/**
+ * One doer session of a task: its `task.session_started`, with its sandbox's `sandbox.started`
+ * and `sandbox.stopped`, and its `task.session_ended`. A hand run recorded no session events:
+ * each of its sandboxes is a session, whose number, purpose, minutes and end are not recorded.
+ */
 export interface SessionView {
+	/** Its `task.session_started`, or for a hand run its `sandbox.started`. */
 	readonly seq: number;
 	readonly started: string;
+	readonly number: Recorded<number>;
+	readonly purpose: Recorded<string>;
+	/** The minutes it may run. */
+	readonly minutes: Recorded<number>;
 	readonly model: Recorded<string>;
 	readonly deadline: Recorded<string>;
+	/** Its sandbox's start; not recorded when its launch was refused or failed. */
+	readonly sandbox: Recorded<{ readonly seq: number; readonly ts: string }>;
 	readonly stop: Recorded<{ readonly seq: number; readonly ts: string; readonly reason: Recorded<string>; readonly exitCode: Recorded<number> }>;
-	/** From start to stop; with no stop recorded, from start to `asOf`. */
+	readonly ended: Recorded<{ readonly seq: number; readonly ts: string; readonly reason: Recorded<string>; readonly minutes: Recorded<number> }>;
+	/** Its sandbox's start to stop; with no stop recorded, to `asOf`; 0 with no sandbox. */
 	readonly elapsedMs: number;
-	/** Model spend recorded between its start and its stop (or `at`). */
+	/** The task's model spend recorded from its start to its end (or `at`). */
 	readonly spent: Amount;
+}
+
+/** One `gate.result`. */
+export interface GateView {
+	readonly seq: number;
+	readonly ts: string;
+	readonly gate: Recorded<string>;
+	readonly head: Recorded<string>;
+	readonly result: Recorded<string>;
+}
+
+/** A criterion's or a gate's value, as `verification.verdict` records it. */
+export type VerdictValue = string;
+
+/** One verification of a task (decision 0007 §4): its verifier session, `<task>--v<n>`, and that session's runs, `<task>--v<n>--r<m>`. */
+export interface VerificationView {
+	readonly number: number;
+	readonly seq: number;
+	readonly ts: string;
+	readonly session: Recorded<string>;
+	readonly head: Recorded<string>;
+	readonly model: Recorded<string>;
+	/** Its cap, from `verification.started`, and the spend recorded under its session's id. */
+	readonly budget: Recorded<BudgetGauge>;
+	readonly minutes: Recorded<number>;
+	readonly runMinutes: Recorded<number>;
+	readonly runs: readonly { readonly run: Recorded<number>; readonly seq: number; readonly exitCode: Recorded<number | null>; readonly timedOut: boolean; readonly wallMs: Recorded<number> }[];
+	/** `verification.run_refused` and `verification.verdict_refused`. */
+	readonly refusals: readonly { readonly seq: number; readonly type: string; readonly code: Recorded<string> }[];
+	readonly verdict: Recorded<{
+		readonly seq: number;
+		readonly ts: string;
+		readonly outcome: Recorded<string>;
+		readonly criteria: readonly VerdictValue[];
+		readonly gates: readonly { readonly gate: string; readonly value: VerdictValue }[];
+		/** Whether the verdict's comment on the pull request is recorded. */
+		readonly comment: boolean;
+	}>;
+	readonly ended: Recorded<{ readonly seq: number; readonly ts: string; readonly reason: Recorded<string>; readonly minutes: Recorded<number>; readonly runs: Recorded<number> }>;
 }
 
 /** The task's traveler. */
@@ -245,8 +440,14 @@ export interface TaskProjection extends TimedRoom {
 		/** The deadline itself, as recordings from before `deadline_minutes` give it. */
 		readonly deadline: Recorded<string>;
 		readonly instructions: Recorded<string>;
-		/** The acceptance criteria; no event records one as shown yet. */
-		readonly acceptance: readonly { readonly number: number; readonly text: string; readonly shown: NotRecorded }[];
+		/** The lane's criteria it serves; not recorded in records from before `serves`. */
+		readonly serves: Recorded<readonly number[]>;
+		/** The acceptance criteria, each with its value in the newest verdict, if any. */
+		readonly acceptance: readonly {
+			readonly number: number;
+			readonly text: string;
+			readonly verdict: Recorded<{ readonly value: VerdictValue; readonly verification: number; readonly seq: number; readonly comment: boolean }>;
+		}[];
 	}>;
 	readonly state: Recorded<TaskState>;
 	readonly station: Recorded<TaskStation>;
@@ -254,14 +455,18 @@ export interface TaskProjection extends TimedRoom {
 	/** Each change of state, in order. */
 	readonly stamps: readonly StationStamp[];
 	readonly sessions: readonly SessionView[];
-	/** Not recorded when the task's budget isn't. */
+	/** Not recorded when the task's budget isn't. Its doer sessions' spend: a verification has a cap of its own. */
 	readonly budget: Recorded<BudgetGauge>;
+	readonly gates: readonly GateView[];
+	readonly verifications: readonly VerificationView[];
+	readonly verified: Recorded<{ readonly seq: number; readonly ts: string; readonly head: Recorded<string>; readonly verification: Recorded<number> }>;
+	readonly closed: Recorded<{ readonly seq: number; readonly ts: string; readonly outcome: Recorded<string>; readonly reason: Recorded<string> }>;
 	/** The newest control-plane `change.submitted`'s pull request. */
 	readonly pullRequest: Recorded<string>;
-	/** The newest `task.run_ended`'s reason. */
+	/** The newest `task.run_ended`'s reason: hand runs only. */
 	readonly endReason: Recorded<string>;
-	/** Every event naming the task, for tracing each figure to the ledger (L-0030). */
-	readonly events: readonly { readonly seq: number; readonly type: string; readonly actor: string }[];
+	/** Every event naming the task or one of its verifier sessions and runs, for tracing each figure to the ledger (L-0030). */
+	readonly events: readonly { readonly seq: number; readonly type: string; readonly actor: string; readonly task: string }[];
 }
 
 /** Interruptions the log records (L-0032 §4): approval requests, other interruptions, and halt reports, each of which opened an issue for the approver. */
@@ -357,8 +562,12 @@ export interface HaltProjection extends LogRoom {
 	readonly inForce: readonly HaltInForce[];
 	/** Scopes a halt can be raised on: the factory, each chartered lane, and each repository a task names. */
 	readonly scopes: readonly string[];
-	/** Sessions with no stop recorded: what a halt covering their lane or repository stops. `repo` is in lowercase, as a halt scope names it. */
-	readonly sessions: readonly { readonly task: string; readonly lane: Recorded<string>; readonly repo: Recorded<string>; readonly seq: number; readonly started: string }[];
+	/**
+	 * Sandboxes with no stop recorded: what a halt covering their lane or repository stops. `task` is the
+	 * task, and `session` the sandbox's own id: the task's, or a verifier session's or run's. `repo` is in
+	 * lowercase, as a halt scope names it.
+	 */
+	readonly sessions: readonly { readonly task: string; readonly session: string; readonly lane: Recorded<string>; readonly repo: Recorded<string>; readonly seq: number; readonly started: string }[];
 }
 
 export interface LawEntry {
@@ -400,4 +609,4 @@ export interface RulesProjection {
 	readonly decisions: readonly DecisionEntry[];
 }
 
-export type Projection = FloorProjection | LaneProjection | TaskProjection | DeskProjection | LedgerProjection | HaltProjection | RulesProjection;
+export type Projection = VisionProjection | FlowProjection | LaneProjection | TaskProjection | DeskProjection | LedgerProjection | HaltProjection | RulesProjection;

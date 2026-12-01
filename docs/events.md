@@ -38,13 +38,13 @@ The types are grouped by the part of the factory that appends them:
 
 Source: [`src/orchestrator/record.ts`](../src/orchestrator/record.ts) (`refuseTask`, called by `checkTask` and `recordTask`). `checkTask` is run by `record` ([`src/orchestrator/cli.ts`](../src/orchestrator/cli.ts)).
 
-Appended when a task is refused before it is recorded; the refusal is thrown after the append. `checkTask` checks, in this order: no acceptance criteria, a kind not in the taxonomy, a lane with no open charter, an id already used, a model not in the price policy, a halt covering the task's lane or repository, a lane wall-clock window that has closed or that its charter doesn't give, the same of the factory's, a money or token budget that doesn't fit what remains of the lane's budget, the same of the factory's, a secret or personal data found in the task file by the scanner, and a base commit that is not on `main`. `recordTask` repeats the id check, in the same transaction as its append of `task.recorded`. Nothing else is written to the payload.
+Appended when a task is refused before it is recorded; the refusal is thrown after the append. `checkTask` checks, in this order: no acceptance criteria, a kind not in the taxonomy, a lane with no open charter, a `serves` naming a number the lane charter's Success criteria section doesn't number, an id already used, a model not in the price policy, a halt covering the task's lane or repository, a lane wall-clock window that has closed or that its charter doesn't give, the same of the factory's, a money or token budget that doesn't fit what remains of the lane's budget, the same of the factory's, a secret or personal data found in the task file by the scanner, and a base commit that is not on `main`. `recordTask` repeats the id check, in the same transaction as its append of `task.recorded`. Nothing else is written to the payload.
 
 Actor: `control-plane`. Lane and task: both set, from the task file.
 
 | Field | Present | Holds |
 | --- | --- | --- |
-| `code` | always | One of `no_criteria`, `undeclared_kind`, `no_lane`, `reused_id`, `unknown_model`, `halted`, `lane_window`, `factory_window`, `lane_budget`, `factory_budget`, `secret`, `base_not_on_main`. `reused_id` is given when the log already holds any event with this task id other than a `task.refused`. A window closes at the start of its start date (UTC) plus its weeks. What remains of a budget is the budget less the spend the log records: each settled `model.call`'s cost, and each `model.reserved` without a settlement in full. |
+| `code` | always | One of `no_criteria`, `undeclared_kind`, `no_lane`, `unknown_criterion`, `reused_id`, `unknown_model`, `halted`, `lane_window`, `factory_window`, `lane_budget`, `factory_budget`, `secret`, `base_not_on_main`. `reused_id` is given when the log already holds any event with this task id other than a `task.refused`. A window closes at the start of its start date (UTC) plus its weeks. What remains of a budget is the budget less the spend the log records: each settled `model.call`'s cost, and each `model.reserved` without a settlement in full. |
 
 ### `task.recorded`
 
@@ -64,6 +64,7 @@ Actor: the operator's approver roster handle (`checked.by`). Lane and task: both
 | `deadline_minutes` | in records from decision 0007's step 1 on | A whole number: the minutes the task's doer sessions may run, all together (decision 0007 §3), from the task file. |
 | `deadline` | only in older records, from the hand-run command before that step | ISO 8601 string: the time of the append plus the task's `deadline_minutes`. Such records have no `deadline_minutes`, and the orchestrator doesn't run them. |
 | `acceptance` | always | The task file's acceptance criteria, as an array of strings. |
+| `serves` | in records from decision 0005's open question 5 on | The numbers of the lane's success criteria the task serves, as the task file's `serves` gives them; an empty array when it gives none, and the task is upkeep. Each is one of the numbered items of its lane charter's Success criteria section. The pull request the task's submissions open ends with a `Serves: <lane> #<n>` line for each (`withServes`, [`src/changes/publish.ts`](../src/changes/publish.ts)). |
 | `instructions` | always | The task file's instructions text. |
 
 ### `task.session_started`
@@ -78,7 +79,7 @@ Actor: `control-plane`. Lane and task: both set, from `task.recorded`.
 | --- | --- | --- |
 | `role` | always | `doer`. |
 | `session` | always | The session's number: 1 for the task's first, then one more than the task's sessions before it. |
-| `purpose` | always | `work` for the first session; `rework` for the one session after a failing `ci` gate or verdict (decision 0007 §4), whose prompt's note says what failed; `retry` for any other later one, after a session that failed, was lost, or was refused for flagged images. |
+| `purpose` | always | `work` for the first session; `rework` for the one session after a failing `ci` gate or verdict (decision 0007 §4), whose prompt's note says what failed; `conflict` for a session after a catch-up recorded the branch's head as conflicted with `main` (`change.conflicted`, decision 0007 §5), whose prompt's note names the conflict and tells the agent to run `update_from_main`, merge, resolve and call `submit_work`; `retry` for any other later one, after a session that failed, was lost, or was refused for flagged images, whose note, after a rework or conflict session, says what that session was started for. |
 | `minutes` | always | The minutes the session may use: the task's `deadline_minutes` less the `minutes` of its ended sessions. The launcher kills the session this long after its launch starts. |
 
 ### `task.session_ended`
@@ -102,6 +103,7 @@ Actor: `control-plane`. Lane and task: both set.
 
 - `submitted`: a `change.submitted` by `control-plane` was recorded for the task after the session's `task.session_started`, whatever came after it;
 - `interrupted`, `lane_window` or `factory_window`: the orchestrator stopped the session, at its second SIGINT or SIGTERM, or because the lane's or the factory's wall-clock window closed;
+- `closed`: the orchestrator stopped the session because it found the task's pull request merged or closed (`change.merged`, `change.closed`), which closed the task;
 - `no_submission`: the agent's turn ended without a submission after one follow-up, and no approval request of the task's was open;
 - `deadline`: the launcher refused the launch with code `deadline`, or killed the sandbox at its deadline;
 - `halted`: the launcher refused the launch with code `halted`, stopped the sandbox for a halt, or the session ended while a halt covered the task's lane or repository;
@@ -124,16 +126,17 @@ Actor: `control-plane`. Lane and task: both set.
 
 ### `task.closed`
 
-Source: [`src/orchestrator/orchestrator.ts`](../src/orchestrator/orchestrator.ts) (`#close`).
+Source: [`src/orchestrator/orchestrator.ts`](../src/orchestrator/orchestrator.ts) (`#close`; and `Orchestrator.watch`, for a merged pull request).
 
-Appended when the orchestrator closes a task it won't run again. The task's state becomes `closed`, for good.
+Appended when the orchestrator closes a task it won't run again, and when it finds the task's pull request merged or closed on GitHub while the task is open. The task's state becomes `closed`, for good. A task closed `not_done` with a pull request gets no more catch-ups, and its pull request gets a closing comment (`change.commented`) unless it was closed; the pull request stays open.
 
 Actor: `control-plane`. Lane and task: both set.
 
 | Field | Present | Holds |
 | --- | --- | --- |
-| `outcome` | always | `not_done`. (`merged` is for a later step of decision 0007.) |
-| `reason` | always | For a task waiting to start: `no_lane` (its lane has no open charter), `undeclared_kind` (its kind isn't in the taxonomy), `lane_window` or `factory_window` (the window has closed), or `deadline` (its sessions used its `deadline_minutes`). After a session: its `task.session_ended` reason, unless that was `submitted`, `image_flagged`, `failed` or `lost`; and `failed`, after the task's third `failed` or `lost` session. After its gates and verification (decision 0007 §4): `criteria` (a verdict found a criterion `not_checkable`), `gates` or `verdict` (a `ci` gate or a verdict failed after the task's rework session), `verifier_no_verdict`, `verifier_deadline` or `verifier_budget` (a verification ended without a verdict: its turn ended twice without one, its minutes ran out, or its budget did), or `verifier_failed` (after the task's third verification that failed or was lost). |
+| `outcome` | always | `merged`, after the task's `change.merged`; otherwise `not_done`. |
+| `reason` | when `outcome` is `not_done` | For a task waiting to start: `no_lane` (its lane has no open charter), `undeclared_kind` (its kind isn't in the taxonomy), `lane_window` or `factory_window` (the window has closed); before a doer session, `deadline` (its sessions used its `deadline_minutes`); and before a doer session after its first, `budget` (what remains of its budget, its recorded budget plus every `reserved.taken` budget raise less its spend, has no money or no tokens left). After a session: its `task.session_ended` reason, unless that was `submitted`, `image_flagged`, `failed` or `lost`; and `failed`, after the task's third `failed` or `lost` session. After its gates and verification (decision 0007 §4): `criteria` (a verdict found a criterion `not_checkable`), `gates` or `verdict` (a `ci` gate or a verdict failed after the task's rework session), `verifier_no_verdict`, `verifier_deadline` or `verifier_budget` (a verification ended without a verdict: its turn ended twice without one, its minutes ran out, or its budget did), or `verifier_failed` (after the task's third verification that failed or was lost). After its pull request was closed without merging: `closed`, after the task's `change.closed`. |
+| `pull_request` | when `outcome` is `not_done` and the task has a pull request, in records from decision 0007's step 4 on | The task's pull request, as in `task.session_ended`: the one the closing comment is posted on. |
 
 ### `task.run_ended`
 
@@ -230,7 +233,7 @@ Appended once the verifier session has stopped, or, with reason `lost`, when an 
 | Field | Present | Holds |
 | --- | --- | --- |
 | `verification`, `session` | always | As in `verification.started`. |
-| `reason` | always | `verdict`; `no_verdict` (its turn ended twice without one, after a follow-up); or, as `task.session_ended`'s are chosen, `deadline`, `budget`, `halted`, `failed`, `lost`, `interrupted`, `lane_window`, `factory_window` or `image_flagged`. After `halted`, `interrupted` or `image_flagged` the verification starts again on the same head; after `failed` or `lost`, too, up to the task's third such end. |
+| `reason` | always | `verdict`; `no_verdict` (its turn ended twice without one, after a follow-up); or, as `task.session_ended`'s are chosen, `deadline`, `budget`, `halted`, `failed`, `lost`, `interrupted`, `lane_window`, `factory_window`, `closed` or `image_flagged`. After `halted`, `interrupted` or `image_flagged` the verification starts again on the same head; after `failed` or `lost`, too, up to the task's third such end. |
 | `minutes` | always | The verifier session's minutes, from its `sandbox.started` to its `sandbox.stopped`. They don't count against the task's `deadline_minutes`. |
 | `run_minutes`, `runs` | always | The wall time and number of its recorded runs. |
 
@@ -415,7 +418,7 @@ Appended when the proxy refuses a `POST /v1/messages` or `POST /v1/messages/coun
 
 ## Changes
 
-The six change events are appended by the control plane for a task's branch, from [`src/changes/`](../src/changes). Their payloads hold only fixed codes, commit ids, counts and names; nothing the agent wrote.
+The change events are appended by the control plane for a task's branch and pull request: the first six from [`src/changes/`](../src/changes), and `change.merged`, `change.closed` and `change.commented` by the orchestrator ([`src/orchestrator/orchestrator.ts`](../src/orchestrator/orchestrator.ts)). Their payloads hold only fixed codes, commit ids, counts, names and links; nothing the agent wrote.
 
 ### `change.refused`
 
@@ -442,10 +445,11 @@ Appended each time `submitWork` refuses a submission, whatever the reason; a ref
 - `headers`: a judged commit has a header other than tree, parent, author and committer.
 - `codeowners`: the base commit's `CODEOWNERS` can't be read exactly.
 - `workflows`: a judged commit or the net change touches a CI workflow or action.
-- `writes`: a judged commit or the net change touches a path outside what the task's kind may write.
+- `writes`: a judged commit or the net change touches a path outside what the task's kind may write, or `lanes/carried.toml`, the approver's record of how merged work links (decision 0005 §6), which no task may change.
 - `lockfile`: a changed package file still names the sandbox's gateway.
 - `secret`: the scanner found a secret or personal data in the commits' changes or file names, in their messages, identities or headers, or in the pull request's title or body.
 - `not_fast_forward`: the task's branch exists and is not an ancestor of the commit to push.
+- `pull_request_ended`: the task's pull request was merged or closed, and the factory opens no second pull request for a task. It is checked three times. First, before the work is exported: the log records a `change.merged` or `change.closed` by `control-plane` for the task. Second, just before the push: the publisher finds the branch's pull requests on GitHub all merged or closed, so a merged pull request's deleted branch isn't brought back. Third, after the push: the publisher finds the same when it would open or update the pull request; the work is then on the branch, with no pull request opened. Only pull requests from the factory's own repository count: a fork's pull request whose branch has the same name is left out.
 
 ### `change.pushed`
 
@@ -487,21 +491,22 @@ Appended when the `update_from_main` tool has fetched `main` and the task's bran
 
 ### `change.synced`
 
-Source: [`src/changes/catch-up.ts`](../src/changes/catch-up.ts) (`catchUp`).
+Source: [`src/changes/catch-up.ts`](../src/changes/catch-up.ts) (`catchUp`), which the orchestrator calls for each task with an open pull request once `main` or the branch's head has moved (decision 0007 §5), through the task's running doer session if it has one.
 
-Appended after a clean catch-up has pushed a merge of `main` into the task's branch: the merge is clean, its net change passes the kind's `writes`, the workflow rule and the media check, and no halt covers the task. It comes before the merge is handed back to a running sandbox. Actor: `control-plane`. Lane and task: both set.
+Appended after a clean catch-up has pushed a merge of `main` into the task's branch: the merge is clean, its net change passes the kind's `writes`, the workflow rule and the media check, and no halt covers the task. It comes before the merge is handed back to a running sandbox. The merge moves the branch's head: a done task awaits its gates on it, and is done again once every `ci` gate passed there, on the verdict of the head it caught up, if that head was the one the control plane last pushed (decision 0007 §5). Actor: `control-plane`. Lane and task: both set.
 
 | Field | Present | Holds |
 | --- | --- | --- |
 | `branch` | always | The task's branch, `sf/<task id>`. |
 | `commit` | always | The merge commit pushed. |
 | `main` | always | The commit of `main` merged in. |
+| `head` | in records from decision 0007's step 4 on | The branch's head that `main` was merged into: the merge's first parent. |
 
 ### `change.conflicted`
 
 Source: [`src/changes/catch-up.ts`](../src/changes/catch-up.ts) (`catchUp`).
 
-Appended when a catch-up finds the branch can't be brought up to date cleanly, and the branch is left alone, unless the log already has a `change.conflicted` event by `control-plane` for the same task with the same `main` and `head`. Actor: `control-plane`. Lane and task: both set.
+Appended when a catch-up finds the branch can't be brought up to date cleanly, and the branch is left alone, unless the log already has a `change.conflicted` event by `control-plane` for the same task with the same `main` and `head`. If `head` is the branch's head as the control plane last pushed it, the orchestrator queues a `conflict` session for the task (decision 0007 §5): its state becomes `queued`, at once if it was submitted or done, or when its running session ends. Actor: `control-plane`. Lane and task: both set.
 
 | Field | Present | Holds |
 | --- | --- | --- |
@@ -509,6 +514,38 @@ Appended when a catch-up finds the branch can't be brought up to date cleanly, a
 | `head` | always | The commit the branch was at. |
 | `main` | always | The commit of `main` it was tried against. |
 | `reason` | always | `conflict` (the merge is not clean); `codeowners` (the base commit's `CODEOWNERS` can't be read exactly); `workflows` (the merge's net change from `main` touches a CI workflow or action); `writes` (it touches a path outside what the task's kind may write); `media` (it makes a Markdown file show an outside image that `main` did not). |
+
+### `change.merged`
+
+Source: [`src/orchestrator/orchestrator.ts`](../src/orchestrator/orchestrator.ts) (`Orchestrator.watch`, and before a task's step).
+
+Appended when the orchestrator finds the task's pull request merged on GitHub, a closed task's included, whatever the task is doing: at `Orchestrator.watch`, every minute; before it takes a task's next step, which it takes only once a read made since the task's last step ended finds the pull request open; and before it closes a task whose session ended without submitting. It stops reading it after this. A task still open is then closed, `merged` (`task.closed`), and gets no more catch-ups: its state is `closed`, `merged`, from this event on; its running doer or verifier session is stopped, ending `closed`, and its gate wait ends. A task already closed stays as it was closed. Actor: `control-plane`. Lane and task: both set.
+
+| Field | Present | Holds |
+| --- | --- | --- |
+| `pull_request` | always | The task's pull request, as in `task.session_ended`. |
+| `merge_commit` | always | The commit GitHub reports the merge made on `main`, or `null` if it reports none. |
+
+### `change.closed`
+
+Source: [`src/orchestrator/orchestrator.ts`](../src/orchestrator/orchestrator.ts) (`Orchestrator.watch`, and before a task's step).
+
+Appended when the orchestrator, reading the task's pull request as for `change.merged`, finds it closed without merging. It stops reading it after this. A task still open is then closed, `not_done`, reason `closed`, and gets no more catch-ups: its state is `closed`, `not_done`, reason `closed`, from this event on; its running session and gate wait stop as for `change.merged`. A task already closed stays as it was closed. Actor: `control-plane`. Lane and task: both set.
+
+| Field | Present | Holds |
+| --- | --- | --- |
+| `pull_request` | always | The task's pull request. |
+
+### `change.commented`
+
+Source: [`src/orchestrator/orchestrator.ts`](../src/orchestrator/orchestrator.ts) (`#comment`).
+
+Appended once the factory's App has posted the closing comment on the pull request of a task closed `not_done`: the `pull_request` of its `task.closed`, for any reason but `closed`. The comment is the reason's fixed text (`closingComment` in [`src/orchestrator/branch-sync.ts`](../src/orchestrator/branch-sync.ts)), and says that the pull request stays open and is no longer brought up to date with `main`. The orchestrator posts it when it closes the task, and, until this event, a `change.merged` or a `change.closed` is recorded, again at each `Orchestrator.watch`, so a post GitHub refused is made again, but none on a pull request already merged or closed. Actor: `control-plane`. Lane and task: both set.
+
+| Field | Present | Holds |
+| --- | --- | --- |
+| `pull_request` | always | The pull request commented on. |
+| `comment`, `comment_id` | always | The comment's link and GitHub's id for it. |
 
 ## Approvals
 

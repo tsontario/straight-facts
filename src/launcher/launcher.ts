@@ -144,6 +144,8 @@ export interface TaskSpec {
 	readonly queue?: TaskQueue;
 	/** Set exactly when the session is a verifier's: what it verifies, and its host tools. */
 	readonly verifier?: VerifierLaunch;
+	/** The numbers of its lane's criteria the task serves, which its pull request names; none when undefined. */
+	readonly serves?: readonly number[];
 }
 
 /** Why a session ended: the agent exited, it was stopped, its deadline came, or a halt covered it. */
@@ -167,9 +169,9 @@ export interface Session<S extends AgentSession = AgentSession> {
 	/**
 	 * Tries a clean catch-up of the task's branch with `main` (decision 0003 §4), in the
 	 * task's queue with its submissions and deliveries, and hands the merge back to the
-	 * sandbox while the session runs. Nothing calls it automatically yet: noticing that
-	 * `main` has moved belongs to the orchestrator (decision 0003 §4, build step 4). A
-	 * verifier session has no branch of its own, and rejects.
+	 * sandbox while the session runs. The orchestrator calls it once `main` or the branch
+	 * has moved while the task's doer session runs (decision 0007 §5), and catches a task
+	 * with no session up itself. A verifier session has no branch of its own, and rejects.
 	 */
 	catchUp(): Promise<CatchUpOutcome>;
 	/** What the workspace was filled from: the base, or the task's branch at `head`, with `main` at `refs/sf/main`. */
@@ -271,7 +273,7 @@ export async function launchTask(plane: ControlPlane, spec: TaskSpec, runtime: A
 	if (main === undefined || !(await clone.isAncestor(spec.base, main).catch(() => false))) throw new LaunchError(`${spec.base} is not on ${spec.repo}'s main`);
 	const filled = await workspaceSource(spec, clone, main);
 
-	const task = { taskId: spec.taskId, laneId: spec.laneId, repo: spec.repo, base: spec.base, kind: spec.kind };
+	const task = { taskId: spec.taskId, laneId: spec.laneId, repo: spec.repo, base: spec.base, kind: spec.kind, serves: spec.serves ?? [] };
 	// A task's submissions, deliveries of main and catch-ups run one at a time.
 	const queue = spec.queue ?? taskQueue();
 	// The session's tools, made once. A runtime that takes them over MCP gets them from the MCP
