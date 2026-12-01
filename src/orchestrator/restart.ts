@@ -1,6 +1,8 @@
 import type { EventLog } from "../event-log/event-log";
 import { LABELS, dockerClientEnv } from "../sandbox/sandbox";
+import { isRecord } from "../util/guards";
 import { minutesBetween, openSession, recordedTasks, taskHistory, type RecordedTask, type SessionRecord } from "./tasks";
+import { taskProgress } from "./verification";
 
 /**
  * Restarting after a crash (decision 0007 §1). Every session the log shows as started and
@@ -65,6 +67,60 @@ export function lostSessions(log: EventLog, approvers: ReadonlySet<string>): Los
 		const end = stopped ?? lastOwn;
 		const minutes = started === undefined || end === undefined ? 0 : minutesBetween(started, end);
 		lost.push({ task, session, unstopped: stopped === undefined ? started : undefined, minutes });
+	}
+	return lost;
+}
+
+/** A verification the log shows as started and not ended, with its sandboxes, verifier's and runs', that have no stop recorded. */
+export interface LostVerification {
+	readonly task: RecordedTask;
+	readonly verification: number;
+	/** The verifier session's id, `<task>--v<n>`. */
+	readonly session: string;
+	/** Every sandbox of the verification's, by id: the verifier's, and each run's, `<task>--v<n>--r<m>`. */
+	readonly sandboxes: readonly string[];
+	/** Those whose stop isn't recorded, with when each started, epoch milliseconds. */
+	readonly unstopped: readonly { readonly id: string; readonly started: number }[];
+	/** The verifier session's minutes, to its sandbox's stop, or else to its last model call or tool's record. */
+	readonly minutes: number;
+}
+
+/** The verification events of the verifier session's own tools. */
+const OWN_VERIFICATION_EVENTS: readonly string[] = ["verification.run", "verification.run_refused", "verification.verdict", "verification.verdict_refused"];
+
+/**
+ * Every verification the log shows as started and not ended (decision 0007 §1, §4), with
+ * what restarting needs: its sandboxes to remove, those to record as stopped, and the
+ * verifier session's minutes, charged as a doer session's are.
+ */
+export function lostVerifications(log: EventLog, approvers: ReadonlySet<string>): LostVerification[] {
+	const lost: LostVerification[] = [];
+	for (const task of recordedTasks(log, approvers)) {
+		for (const record of taskProgress(log, task.id).verifications) {
+			if (record.ended !== undefined) continue;
+			const runPrefix = `${record.session}--r`;
+			const starts = new Map<string, number>();
+			const stops = new Map<string, number>();
+			let lastOwn: number | undefined;
+			for (const event of log.read(record.seq + 1)) {
+				if (event.actor !== "control-plane" || event.task === null) continue;
+				const ours = event.task === record.session || event.task.startsWith(runPrefix);
+				if (ours && event.type === "sandbox.started" && !starts.has(event.task)) starts.set(event.task, Date.parse(event.ts));
+				else if (ours && event.type === "sandbox.stopped" && starts.has(event.task) && !stops.has(event.task)) stops.set(event.task, Date.parse(event.ts));
+				else if (event.task === record.session && event.type.startsWith("model.")) lastOwn = Date.parse(event.ts);
+				else if (event.task === task.id && OWN_VERIFICATION_EVENTS.includes(event.type) && isRecord(event.payload) && event.payload.verification === record.number) lastOwn = Date.parse(event.ts);
+			}
+			const started = starts.get(record.session);
+			const end = stops.get(record.session) ?? lastOwn;
+			lost.push({
+				task,
+				verification: record.number,
+				session: record.session,
+				sandboxes: [record.session, ...[...starts.keys()].filter(id => id !== record.session)],
+				unstopped: [...starts].filter(([id]) => !stops.has(id)).map(([id, at]) => ({ id, started: at })),
+				minutes: started === undefined || end === undefined ? 0 : minutesBetween(started, end),
+			});
+		}
 	}
 	return lost;
 }

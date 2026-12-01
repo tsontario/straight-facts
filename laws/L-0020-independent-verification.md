@@ -24,6 +24,17 @@ Deterministic gates catch what can be checked mechanically. The verifier catches
 ## Enforcement
 
 - **In force:** none (advisory).
+- **Built, not yet in force at runtime:** the orchestrator (`src/orchestrator/`, decision 0007 §4) verifies every task that submits.
+  - Clause 1: it reads the task's `ci` gates (`secret-scan`, `checks`) on the branch's head from GitHub Actions' check runs, and records each as `gate.result`. A failing or timed-out gate keeps the task from being done, and no verifier starts until every one has passed. The verifier judges the `manual` gates; `review` gates stay with branch protection ([L-0039](L-0039-merge-authority.md)).
+  - Clauses 2 and 4: the orchestrator, not the doer, starts the verifier through the launcher, as a session of its own (`<task>--v<n>`). Its prompt holds only the recorded task and criteria, the output (a workspace at the branch's head, and the pull request's title and body, labelled as the doer's claims), the gates' results and descriptions, and every earlier verdict. The orchestrator keeps nothing of the doer's session. The verifier runs omp with its file tools only (read, grep, glob, edit, write), loads no `AGENTS.md`, `CLAUDE.md`, rule or skill from the workspace, and has no shell and no memory or messaging tools; its host tools are `run` and `submit_verdict`.
+  - The doer's code, and anything the verifier derives from it, runs only in run sandboxes: fresh copies of the verifier's workspace, behind a gateway with no model route, no tool route and no token, on the kind's verifier network profile. So nothing the doer wrote can reach `submit_verdict` or a model.
+  - Clause 3: the verifier's model is the first in the protected `tasks/verifier.toml` that differs from the doer's; its instructions are in the same file. With none, no verification starts.
+  - Clause 5: `submit_verdict` records each criterion's and gate's value, the outcome, and the SHA-256 of the verdict's text as `verification.verdict`. The factory's App posts the reasons and evidence as a comment on the task's pull request, shown only in verbatim blocks. The doer has no route to either, and an edit to the comment no longer matches the recorded hash.
+  - Clause 6: a failing verdict stands for its head; after it the task gets one rework session, and the next verification is of a new head. Every earlier verdict, with its reasons read back from its comment while the comment matches its hash, is in each later verifier's prompt, and is listed in each verdict's event and comment.
+  - Limit: the doer's code can still try to steer the verifier, through what a run prints and through files in the workspace. Only the verifier's instructions resist it, and nothing checks that it followed them. A steered verdict still faces the approver's review (L-0039).
+  - Limit: every model in the price policy is Anthropic's, so verifier and doer share a provider ([L-0018](L-0018-model-independence.md)).
+  - Limit: no run reaches Docker, so tests that need it run only in the `checks` gate, and the verifier can't mutation-test that code.
+  - Limit: nothing records yet that an approver found no different model available (clause 3). With the shipped `tasks/verifier.toml`, which lists two models, every doer's model has a different one.
+  - Limit: this covers the tasks the orchestrator runs. Nothing stops a person or an agent on the approver's Mac from starting a session some other way, such as by calling the launcher's code directly.
 - **Planned:**
-  - The runtime spawns verifiers with a fresh context and records doer and verifier identities.
-  - Merge is blocked without a recorded passing verdict from a different agent.
+  - Merge is blocked without a recorded passing verdict from a different agent. Today an approver's review blocks it (L-0039).

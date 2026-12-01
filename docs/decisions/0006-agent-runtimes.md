@@ -38,13 +38,13 @@ The approver set two conditions:
 
 ### 2. Tools: defined once, served two ways
 
-- **The control plane's tools are `HostTool`s,** as now: a name, a description, a JSON Schema and `run`. They are `submit_work`, `request_approval`, `update_from_main`, and decision 0001's `memory_recall`, `memory_read`, `memory_retain`, `message_send` and `inbox_read`.
+- **The control plane's tools are `HostTool`s,** as now: a name, a description, a JSON Schema and `run`. They are `submit_work`, `request_approval`, `update_from_main`, and decision 0001's `memory_recall`, `memory_read`, `memory_retain`, `message_send` and `inbox_read`, served to doer sessions; and [decision 0007](0007-orchestrator.md) §4's `run` and `submit_verdict`, served only to verifier sessions, which get none of the others.
 - **omp** receives them through RPC `set_host_tools`, as now.
 - **Claude Code** receives them as one HTTP MCP server [MCP]:
   - A new gateway route forwards `http://gateway:<port>/tools` to a control-plane MCP endpoint, as the model route does.
   - The gateway adds the task's token itself, so the sandbox never holds it.
   - Claude Code runs with `--strict-mcp-config` and an `--mcp-config` that names only that server [CLI].
-- **Built-in tools:** Claude Code keeps its file and shell tools, which the work needs. WebFetch and WebSearch are removed. The model proxy refuses server-side tools whatever Claude Code is configured to do (§4).
+- **Built-in tools:** Claude Code keeps its file and shell tools, which the work needs. WebFetch and WebSearch are removed. The model proxy refuses server-side tools whatever Claude Code is configured to do (§4). A verifier session gets its runtime's file tools only, and no shell (decision 0007 §4): omp runs with `--tools read,grep,glob,edit,write`, its `goal` tool turned off, and no context files, rules or skills from the workspace; Claude Code, once built, with `--tools "Read,Grep,Glob,Edit,Write"` and no allow rule for Bash.
 - **Permissions:** `-p` runs start in `default` mode, which denies anything not allowed [PM]. Explicit allow rules cover its file and shell tools and `mcp__factory__*`.
 
 ### 3. Memory and messaging, the same for both runtimes

@@ -78,7 +78,7 @@ Actor: `control-plane`. Lane and task: both set, from `task.recorded`.
 | --- | --- | --- |
 | `role` | always | `doer`. |
 | `session` | always | The session's number: 1 for the task's first, then one more than the task's sessions before it. |
-| `purpose` | always | `work` for the first session; `retry` for any later one, after a session that failed, was lost, or was refused for flagged images. |
+| `purpose` | always | `work` for the first session; `rework` for the one session after a failing `ci` gate or verdict (decision 0007 §4), whose prompt's note says what failed; `retry` for any other later one, after a session that failed, was lost, or was refused for flagged images. |
 | `minutes` | always | The minutes the session may use: the task's `deadline_minutes` less the `minutes` of its ended sessions. The launcher kills the session this long after its launch starts. |
 
 ### `task.session_ended`
@@ -114,13 +114,13 @@ Actor: `control-plane`. Lane and task: both set.
 
 Source: [`src/orchestrator/orchestrator.ts`](../src/orchestrator/orchestrator.ts) (`#hold`, called by `Orchestrator.pass`).
 
-Appended when the orchestrator would start a session of a queued or held task but can't, at most once per task and code. The task's state becomes `held`; it starts once the hold no longer applies.
+Appended when the orchestrator would start a session or a verification of a task, or read its gates, but can't, at most once per task and code. A verification a halt ended is held too. The task's state becomes `held`; it starts once the hold no longer applies, and the gates are read again, or the verification started again, after a halt is lifted.
 
 Actor: `control-plane`. Lane and task: both set.
 
 | Field | Present | Holds |
 | --- | --- | --- |
-| `code` | always | `halted`: a halt covers the task's lane or repository, or the factory. `lane_budget`: the task's unspent budget, its recorded budget plus every `reserved.taken` budget raise less its spend, doesn't fit what remains of its lane's budget after the lane's spend and the unspent budgets of the lane's running sessions; it is checked in money and in tokens. `factory_budget`: the same, of the factory's budget and every running session. The halt is checked first; the budgets only when the session limits leave room. |
+| `code` | always | `halted`: a halt covers the task's lane or repository, or the factory. `lane_budget`: what the session may spend doesn't fit what remains of its lane's budget after the lane's spend and the unspent budgets of the lane's running sessions; it is checked in money and in tokens. For a doer session that is the task's unspent budget, its recorded budget plus every `reserved.taken` budget raise less its spend; for a verification, the fixed cap of `tasks/verifier.toml`; a running verification counts its cap less its spend. `factory_budget`: the same, of the factory's budget and every running session. The halt is checked first; the budgets only when the session limits leave room. |
 
 ### `task.closed`
 
@@ -133,7 +133,7 @@ Actor: `control-plane`. Lane and task: both set.
 | Field | Present | Holds |
 | --- | --- | --- |
 | `outcome` | always | `not_done`. (`merged` is for a later step of decision 0007.) |
-| `reason` | always | For a queued or held task: `no_lane` (its lane has no open charter), `undeclared_kind` (its kind isn't in the taxonomy), `lane_window` or `factory_window` (the window has closed), or `deadline` (its sessions used its `deadline_minutes`). After a session: its `task.session_ended` reason, unless that was `submitted`, `image_flagged`, `failed` or `lost`; and `failed`, after the task's third `failed` or `lost` session. |
+| `reason` | always | For a task waiting to start: `no_lane` (its lane has no open charter), `undeclared_kind` (its kind isn't in the taxonomy), `lane_window` or `factory_window` (the window has closed), or `deadline` (its sessions used its `deadline_minutes`). After a session: its `task.session_ended` reason, unless that was `submitted`, `image_flagged`, `failed` or `lost`; and `failed`, after the task's third `failed` or `lost` session. After its gates and verification (decision 0007 §4): `criteria` (a verdict found a criterion `not_checkable`), `gates` or `verdict` (a `ci` gate or a verdict failed after the task's rework session), `verifier_no_verdict`, `verifier_deadline` or `verifier_budget` (a verification ended without a verdict: its turn ended twice without one, its minutes ran out, or its budget did), or `verifier_failed` (after the task's third verification that failed or was lost). |
 
 ### `task.run_ended`
 
@@ -146,6 +146,102 @@ Actor: `control-plane`. Lane and task: both set.
 | `reason` | always | `submitted`, `no_submission`, `deadline`, `halted`, `failed` or `interrupted`, chosen as `task.session_ended`'s are. |
 | `pull_request` | always | As in `task.session_ended`. |
 | `follow_ups` | always | As in `task.session_ended`. |
+
+## Gates and verification
+
+Decision 0007 §4. Each is appended by the orchestrator, [`src/orchestrator/orchestrator.ts`](../src/orchestrator/orchestrator.ts), or by the verifier's host tools, [`src/orchestrator/run-tool.ts`](../src/orchestrator/run-tool.ts) and [`src/orchestrator/verdict.ts`](../src/orchestrator/verdict.ts). Actor: `control-plane`. Lane and task: both set, the task being the verified task's id. Nothing the verifier or the doer wrote is recorded, except as a SHA-256.
+
+### `gate.result`
+
+Appended once a task's doer session has submitted, for each `ci` gate of the task's kind and net change (`gatesFor()`), when GitHub Actions' check run of the same name on the branch's head has concluded, or the fixed wait (an hour) has passed. The task's state becomes `gating`. The gates are read again after a halt held the wait, or after the orchestrator restarts, so a head can have several results per gate; the latest counts.
+
+| Field | Present | Holds |
+| --- | --- | --- |
+| `head` | always | The commit judged: the branch's head. |
+| `gate` | always | The gate's id from `tasks/taxonomy.toml`. |
+| `result` | always | `passed` for the conclusion `success`; `failed` for any other conclusion; `timed_out` if no check run concluded within the wait. |
+| `conclusion` | always | GitHub's conclusion, or `null` when `timed_out`. |
+
+### `verification.started`
+
+Appended before a verifier session is launched, once every `ci` gate passed on the head. The task's state becomes `verifying`.
+
+| Field | Present | Holds |
+| --- | --- | --- |
+| `verification` | always | The verification's number: 1 for the task's first. |
+| `session` | always | The verifier session's id, `<task>--v<n>`: its sandbox events, model calls and proxy registration are under this id. |
+| `head` | always | The commit it judges. |
+| `model` | always | The first model in `tasks/verifier.toml` that differs from the task's. |
+| `runtime`, `auth` | always | From `tasks/verifier.toml`: `omp` and `api_key`. |
+| `minutes`, `run_minutes` | always | Its session minutes and run minutes, from `tasks/verifier.toml`. |
+| `budget` | always | Its cap: `money_usd` and `tokens`, from `tasks/verifier.toml`. |
+
+### `verification.run`
+
+Appended once a run of the verifier's `run` tool has ended and its run sandbox, gateway, networks and copy are gone. The run sandbox's own `sandbox.started` and `sandbox.stopped` are under its id, `<task>--v<n>--r<m>`, with purpose `run`.
+
+| Field | Present | Holds |
+| --- | --- | --- |
+| `verification` | always | The verification's number. |
+| `run` | always | The run's number within the verification, from 1. |
+| `command_sha256` | always | The SHA-256 of the command, hex. The command stays out of the log. |
+| `exit_code` | always | The command's exit code; `null` if it was killed. |
+| `timed_out` | always | Whether it was killed at its time limit: 15 minutes, or the run minutes left if fewer. |
+| `output_bytes` | always | How many bytes it printed, stdout and stderr together. The output stays out of the log. |
+| `cut` | always | Whether more was printed than the verifier was given (the last 64 KiB). |
+| `wall_ms` | always | The run sandbox's wall time, which is charged to the verification's run minutes. |
+
+### `verification.run_refused`
+
+Appended when the `run` tool refuses a command; nothing is run.
+
+| Field | Present | Holds |
+| --- | --- | --- |
+| `verification` | always | The verification's number. |
+| `code` | always | `invalid` (not a command), `busy` (another run of the verification is under way), `halted`, `minutes` (its run minutes are spent), `too_many` (no run id fits), or `failed` (the run sandbox couldn't be run). |
+
+### `verification.verdict`
+
+Appended by `submit_verdict` once the verdict's comment is posted on the task's pull request. One per verification.
+
+| Field | Present | Holds |
+| --- | --- | --- |
+| `verification`, `session`, `head` | always | As in `verification.started`. |
+| `criteria` | always | Each criterion's value, criterion 1 first: `met`, `not_met` or `not_checkable`. |
+| `gates` | always | Each manual gate's value: objects of `gate` and `value`, `passed` or `failed`. |
+| `outcome` | always | `pass` when every criterion is `met` and every gate `passed`; `criteria` when any criterion is `not_checkable`; otherwise `fail`. |
+| `reasons_sha256` | always | The SHA-256 of the canonical JSON of every value, reason and piece of evidence. The comment shows the same reasons and evidence, each in a verbatim block; an edit to them no longer matches. |
+| `comment`, `comment_id` | always | The comment's link and GitHub's id for it. |
+| `earlier` | always | Every earlier verdict on the task: objects of `verification`, `outcome`, `head` and `comment`. |
+
+### `verification.verdict_refused`
+
+Appended when `submit_verdict` refuses a verdict; nothing is posted.
+
+| Field | Present | Holds |
+| --- | --- | --- |
+| `verification` | always | The verification's number. |
+| `code` | always | `invalid` (not a verdict on the task's criteria and gates), `missing` (it leaves out a criterion or a gate), `references` (it mentions a person or another repository), `media` (it shows images or other media), `secret` (the scanner flagged it), `halted`, or `already` (the verification's verdict is recorded). |
+
+### `verification.ended`
+
+Appended once the verifier session has stopped, or, with reason `lost`, when an orchestrator starts and finds a verification started and not ended, after removing its sandboxes and recording them stopped. The verifier's workspace is removed.
+
+| Field | Present | Holds |
+| --- | --- | --- |
+| `verification`, `session` | always | As in `verification.started`. |
+| `reason` | always | `verdict`; `no_verdict` (its turn ended twice without one, after a follow-up); or, as `task.session_ended`'s are chosen, `deadline`, `budget`, `halted`, `failed`, `lost`, `interrupted`, `lane_window`, `factory_window` or `image_flagged`. After `halted`, `interrupted` or `image_flagged` the verification starts again on the same head; after `failed` or `lost`, too, up to the task's third such end. |
+| `minutes` | always | The verifier session's minutes, from its `sandbox.started` to its `sandbox.stopped`. They don't count against the task's `deadline_minutes`. |
+| `run_minutes`, `runs` | always | The wall time and number of its recorded runs. |
+
+### `task.verified`
+
+Appended when a verdict on the branch's current head passed and every `ci` gate passed on that head. The task's state is `done` while that head is the branch's.
+
+| Field | Present | Holds |
+| --- | --- | --- |
+| `head` | always | The head verified. |
+| `verification` | always | The number of the verification whose verdict passed. |
 
 ## Launching and sandboxes
 
@@ -219,7 +315,7 @@ Actor: `control-plane`. Lane and task: neither is set.
 
 Source: [`src/launcher/launcher.ts`](../src/launcher/launcher.ts) (`launchTask`).
 
-Appended once the session's sandbox process has been started (after the task's gateway is up and the workspace is filled), before the launcher waits for omp to signal that it is ready. It is not appended if the launch fails before that point.
+Appended once the session's sandbox process has been started (after the task's gateway is up and the workspace is filled), before the launcher waits for omp to signal that it is ready. It is not appended if the launch fails before that point. A verifier session's is under its own id, `<task>--v<n>`, with purpose `verification`; a run sandbox's ([`src/launcher/run-sandbox.ts`](../src/launcher/run-sandbox.ts)) under `<task>--v<n>--r<m>`, with purpose `run`, the image references and minutes only.
 
 Actor: `control-plane`. Lane and task: both set.
 
@@ -228,7 +324,7 @@ Actor: `control-plane`. Lane and task: both set.
 | `model` | always | The task's model id. |
 | `sandbox` | always | The sandbox image reference. |
 | `gateway` | always | The gateway image reference. |
-| `purpose` | in records from decision 0007's step 2 on | The session's purpose, as in `task.session_started`. A `work` session's workspace holds the task's branch at its base; any other's, the branch's head as fetched from the remote, with `main` at `refs/sf/main`, or the base if the branch isn't there. |
+| `purpose` | in records from decision 0007's step 2 on | The session's purpose, as in `task.session_started`, or `verification` or `run`. A `work` session's workspace holds the task's branch at its base; any other doer's, the branch's head as fetched from the remote, with `main` at `refs/sf/main`, or the base if the branch isn't there; a verifier's, the verified task's branch at the head it judges, with `main` at `refs/sf/main`. |
 | `minutes` | in records from decision 0007's step 2 on | The minutes the session may run, as the orchestrator gave them. |
 | `deadline` | always | The session's deadline, its launch's start plus its minutes, as an ISO 8601 string. |
 

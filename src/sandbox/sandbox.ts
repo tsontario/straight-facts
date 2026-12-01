@@ -16,6 +16,11 @@ import { ID_PATTERN, REPO_PATTERN } from "../util/ids";
  * its own config; it gets only `HOME`, the gateway's proxy settings, the npm
  * registry endpoint when its profile lists it, and the factory bot's git identity.
  * The labels let a halt find and kill it.
+ *
+ * The two containers that copy a workspace (copy.ts, decision 0007 §4) are sandboxes
+ * too, under the same restrictions and labels, with their own names: they have no
+ * network at all (`none`), so no proxy settings, and the one that reads the workspace
+ * mounts it read-only.
  */
 
 export interface SandboxSpec {
@@ -23,17 +28,32 @@ export interface SandboxSpec {
 	readonly laneId: string;
 	/** The repository the task works on, as `owner/name`. */
 	readonly repo: string;
-	/** The task's internal network, from `startTaskNetwork`. */
+	/** The task's internal network, from `startTaskNetwork`; or `none`, no network at all, for the copying containers. */
 	readonly network: string;
-	/** Absolute host path of the task's workspace: the only host path mounted. */
+	/** Absolute host path of the task's workspace: the only host path mounted; read-only for the `copy-from` role, which reads the workspace a copy is made of. */
 	readonly workspace: string;
 	/** The command to run inside the sandbox. */
 	readonly command: readonly string[];
+	/** What the container is, which names it `sf-<role>-<task>`; `sandbox` by default. */
+	readonly role?: SandboxRole;
 	/**
 	 * The read-only endpoints the task's network profile lists, by host (`GatewayProfile.readOnly`).
 	 * When the npm registry is among them, bun and npm in the sandbox use its endpoint.
 	 */
 	readonly readOnly: readonly string[];
+}
+
+/**
+ * The containers a task's sandboxes run as: the session's or a run's own, and the two that
+ * copy a workspace (copy.ts), which read it and write the copy.
+ */
+export type SandboxRole = "sandbox" | "copy-from" | "copy-to";
+/** Whether each role's container has no network at all; every other joins its task network. */
+const ISOLATED: Readonly<Record<SandboxRole, boolean>> = { sandbox: false, "copy-from": true, "copy-to": true };
+
+/** The name of a task's container in a role: `sf-sandbox-<task>` for its sandbox. */
+export function containerName(taskId: string, role: SandboxRole = "sandbox"): string {
+	return `sf-${role}-${taskId}`;
 }
 
 export interface SandboxLimits {
@@ -118,7 +138,13 @@ export class SandboxError extends Error {
 export function sandboxRunArgs(image: string, spec: SandboxSpec, limits: SandboxLimits = DEFAULT_LIMITS): string[] {
 	if (!IMAGE.test(image)) throw new SandboxError(`invalid image reference: ${JSON.stringify(image)}`);
 	validateTask(spec);
-	if (!TASK_NETWORK.test(spec.network)) throw new SandboxError(`invalid task network: ${JSON.stringify(spec.network)}`);
+	const role = spec.role ?? "sandbox";
+	if (!Object.hasOwn(ISOLATED, role)) throw new SandboxError(`invalid role: ${JSON.stringify(role)}`);
+	const isolated = ISOLATED[role];
+	// The copying containers have no network; every other sandbox joins its task's internal network.
+	if (isolated ? spec.network !== "none" : !TASK_NETWORK.test(spec.network)) {
+		throw new SandboxError(`invalid network for a ${role} container: ${JSON.stringify(spec.network)}`);
+	}
 	if (!isAbsolute(spec.workspace) || normalize(spec.workspace) !== spec.workspace || /[,\n]/.test(spec.workspace)) {
 		throw new SandboxError(`workspace must be a normalized absolute path without commas or newlines: ${JSON.stringify(spec.workspace)}`);
 	}
@@ -132,7 +158,7 @@ export function sandboxRunArgs(image: string, spec: SandboxSpec, limits: Sandbox
 		"--rm",
 		"--interactive",
 		"--name",
-		`sf-sandbox-${spec.taskId}`,
+		containerName(spec.taskId, role),
 		// Its stdout is the RPC channel the control plane reads by attaching; nothing is stored,
 		// so a session cannot fill the Docker host's disk through its log.
 		"--log-driver",
@@ -163,11 +189,12 @@ export function sandboxRunArgs(image: string, spec: SandboxSpec, limits: Sandbox
 		"64m",
 		"--env",
 		"HOME=/tmp",
-		...gatewayProxyEnv(),
-		...registryEnv(spec.readOnly),
+		// With no network there is no gateway to send anything through.
+		...(isolated ? clearedProxyEnv() : gatewayProxyEnv()),
+		...registryEnv(isolated ? [] : spec.readOnly),
 		...factoryIdentityEnv(),
 		"--mount",
-		`type=bind,source=${spec.workspace},target=/workspace`,
+		`type=bind,source=${spec.workspace},target=/workspace${spec.role === "copy-from" ? ",readonly" : ""}`,
 		"--workdir",
 		"/workspace",
 		"--label",

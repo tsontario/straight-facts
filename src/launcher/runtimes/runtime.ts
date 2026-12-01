@@ -20,13 +20,22 @@ export interface AgentRuntime<S extends AgentSession = AgentSession> {
 	 */
 	readonly tools: "rpc" | "mcp";
 	/**
-	 * The command the task's sandbox runs, for a model in the price policy. The runtime's
-	 * environment comes with the sandbox image: the sandbox sets no variable of a runtime's.
+	 * The command the task's sandbox runs, for a model in the price policy and the session's
+	 * role. A verifier's session gets the runtime's file tools only, and loads no instruction
+	 * files from the workspace: no `AGENTS.md`, `CLAUDE.md`, rule or skill (decision 0007 §4).
+	 * The runtime's environment comes with the sandbox image: the sandbox sets no variable of
+	 * a runtime's.
 	 */
-	command(model: string): readonly string[];
+	command(model: string, role: SessionRole): readonly string[];
 	/** Starts driving a session over the sandbox's stdin and stdout. */
 	start(sandbox: SandboxStreams): S;
 }
+
+/**
+ * Whose session a sandbox runs: a task's doer, which does the work, or its verifier, which
+ * judges the doer's work in a workspace the doer filled (decision 0007 §4).
+ */
+export type SessionRole = "doer" | "verifier";
 
 /** The sandbox's stdin and stdout, the only channel between it and the control plane (decision 0002 §1). */
 export interface SandboxStreams {

@@ -60,6 +60,13 @@ export interface SessionOptions {
 	readonly pollMs?: number;
 	/** Tells the operator what the session waits on, a line at a time. */
 	readonly say?: (line: string) => void;
+	/**
+	 * Whether the session has done its work; by default, whether the control plane has
+	 * recorded a submission of the task's since `since`. A verifier's is its verdict.
+	 */
+	readonly finished?: () => boolean;
+	/** What the agent is told, once, when its turn ends without its work done; `FOLLOW_UP` by default. */
+	readonly followUp?: string;
 }
 
 /** The task a session works on, as the driver needs it. */
@@ -76,9 +83,11 @@ const ENDED = Symbol("ended");
 
 /**
  * Launches one session with `launch` and drives it to its end. `since` is the sequence
- * number of the session's `task.session_started`: only the control plane's submissions and
- * model calls after it are this session's. Records nothing itself but what the launcher,
- * the model proxy and the session's tools record.
+ * number of the session's `task.session_started`, or a verification's
+ * `verification.started`: only the control plane's submissions and model calls after it
+ * are this session's. Records nothing itself but what the launcher, the model proxy and
+ * the session's tools record. A session that has done its work (`options.finished`) ends
+ * `submitted`.
  */
 export async function driveSession(
 	plane: Pick<ControlPlane, "log" | "approvers">,
@@ -89,6 +98,7 @@ export async function driveSession(
 	options: SessionOptions = {},
 ): Promise<SessionResult> {
 	const target = { lane: task.lane, repo: task.repo };
+	const finished = options.finished ?? (() => submittedSince(plane.log, task.id, since));
 	const cause = (): StopCause => (options.signal?.reason as StopCause | undefined) ?? "interrupted";
 	let launched: Session;
 	try {
@@ -118,7 +128,7 @@ export async function driveSession(
 			// turn: wait for any check in flight, and for that turn, before deciding anything.
 			if ((await untilEnded(session.checkApprovals().catch(() => {}))) === ENDED) return undefined;
 			if ((await untilEnded(session.rpc.idle())) === ENDED) return undefined;
-			if (submittedSince(plane.log, task.id, since)) return "submitted";
+			if (finished()) return "submitted";
 			const open = openRequests(plane, task.id);
 			if (open.length > 0) {
 				for (const record of open.filter(record => !announced.has(record.request))) {
@@ -130,7 +140,7 @@ export async function driveSession(
 			}
 			if (followUps > 0) return "no_submission";
 			followUps += 1;
-			if ((await untilEnded(session.prompt(FOLLOW_UP))) === ENDED) return undefined;
+			if ((await untilEnded(session.prompt(options.followUp ?? FOLLOW_UP))) === ENDED) return undefined;
 		}
 	};
 	// omp failing, or refusing a prompt, ends the session too; how it stopped says why.
@@ -139,7 +149,7 @@ export async function driveSession(
 	// A submission stands, whatever came after it. A halt kills the sandbox from outside the
 	// launcher, which then sees it exit.
 	let reason: SessionEnd;
-	if (outcome === "submitted" || submittedSince(plane.log, task.id, since)) reason = "submitted";
+	if (outcome === "submitted" || finished()) reason = "submitted";
 	else if (options.signal?.aborted) reason = cause();
 	else if (outcome !== undefined) reason = outcome;
 	else if (stopped === "deadline") reason = "deadline";
@@ -179,10 +189,12 @@ export interface PromptTask {
 	readonly acceptance: readonly string[];
 }
 
-/** Which session of the task a prompt is for: its number and purpose. */
+/** Which session of the task a prompt is for: its number and purpose, and for a rework session, what failed. */
 export interface PromptSession {
 	readonly number: number;
 	readonly purpose: SessionPurpose;
+	/** The note's detail: what failed, for a rework session (`reworkNote`). */
+	readonly detail?: string;
 }
 
 /**
@@ -222,5 +234,6 @@ function note(session: PromptSession): string {
 		rework: "The previous session's submission failed a gate or its verification.",
 		conflict: "The task's branch conflicts with main.",
 	};
-	return `This is session ${session.number} of the task, a ${session.purpose} session. ${why[session.purpose]}`;
+	const said = `This is session ${session.number} of the task, a ${session.purpose} session. ${why[session.purpose]}`;
+	return session.detail === undefined ? said : `${said}\n\n${session.detail}`;
 }

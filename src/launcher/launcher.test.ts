@@ -26,7 +26,7 @@ if (process.env.CI && !dockerAvailable) throw new Error("Docker is required for 
 
 const LARGE = { nanoUsd: 1_000_000_000_000, tokens: 1_000_000_000 };
 const references = { sandbox: "ghcr.io/x/sandbox@sha256:aa", gateway: "ghcr.io/x/gateway@sha256:bb" };
-const KIND: TaskKind = { name: "feature", produces: "code-change", gates: [], network: { name: "none", hosts: [], methods: [], readOnly: [] }, writes: ["src/**", "bun.lock"] };
+const KIND: TaskKind = { name: "feature", produces: "code-change", gates: [], network: { name: "none", hosts: [], methods: [], readOnly: [] }, verifierNetwork: { name: "package-registries", hosts: [], methods: [], readOnly: ["registry.npmjs.org"] }, writes: ["src/**", "bun.lock"] };
 
 /** The control plane's clone, publisher and scanner, where a test never reaches them. */
 const unused = (): never => {
@@ -245,6 +245,20 @@ describe("refusing a task before anything starts", () => {
 		];
 		for (const bad of malformed) expect(await launchTask(plane(undefined), bad).catch((caught: unknown) => caught)).toBeInstanceOf(LaunchError);
 		expect(await launchTask(plane(undefined), { ...spec, taskId: "T 1" }).catch((caught: unknown) => caught)).toBeInstanceOf(Error);
+		expect([reads, [...log.read()].length]).toEqual([0, 0]);
+	});
+
+	test("refuses a verification without a verifier, a verifier without a verification, and a malformed verifier, before checking anything", async () => {
+		const verifier = { task: "t-1", head: "b".repeat(40), tools: [] };
+		const malformed: TaskSpec[] = [
+			{ ...spec, taskId: "t-1--v1", purpose: "verification" },
+			{ ...spec, taskId: "t-1--v1", verifier },
+			{ ...spec, purpose: "retry", verifier },
+			{ ...spec, taskId: "t-1--v1", purpose: "verification", verifier: { ...verifier, head: "main" } },
+		];
+		for (const bad of malformed) expect(await launchTask(plane(undefined), bad).catch((caught: unknown) => caught)).toBeInstanceOf(LaunchError);
+		const badTask = { ...spec, taskId: "t-1--v1", purpose: "verification" as const, verifier: { ...verifier, task: "T 1" } };
+		expect(await launchTask(plane(undefined), badTask).catch((caught: unknown) => caught)).toBeInstanceOf(Error);
 		expect([reads, [...log.read()].length]).toEqual([0, 0]);
 	});
 

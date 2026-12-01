@@ -10,11 +10,13 @@ import { KeychainError } from "../model-proxy/keychain";
 import type { ModelProxy } from "../model-proxy/proxy";
 import { startModelProxy } from "../model-proxy/start";
 import { followTask, summary } from "./follow";
+import { githubPullRequests } from "./github";
 import { OrchestratorLocked, lockOrchestrator, orchestratorHolder } from "./lock";
 import { Orchestrator } from "./orchestrator";
 import { OrchestratorPolicyError, loadOrchestratorPolicy } from "./policy";
 import { RecordError, TaskRefused, loadChecks, loadPolicies, record } from "./record";
 import { TaskFileError, parseTaskFile } from "./task-file";
+import { VerifierPolicyError, loadVerifierPolicy } from "./verifier-policy";
 
 /**
  * The orchestrator's command (decision 0007).
@@ -25,12 +27,14 @@ import { TaskFileError, parseTaskFile } from "./task-file";
  * `start` runs the orchestrator (`src/orchestrator/orchestrator.ts`) in this terminal until
  * it is stopped. It takes the lock `orchestrator.lock` in the state directory, and refuses
  * to start while another orchestrator holds it; then it reads the roster, taxonomy,
- * charters, factory budget, price policy, images file and `policy/orchestrator.toml` from
- * this checkout, starts the one model proxy, which asks for the keychain's password, and
- * asks Anthropic whether the key is accepted for each model in the price policy. It runs
- * the approvals pass, as `bun src/approvals/cli.ts watch` does, every 30 seconds. The
- * first SIGINT or SIGTERM stops it starting sessions and waits for the running ones to
- * end; a second stops them at once.
+ * charters, factory budget, price policy, images file, `policy/orchestrator.toml` and
+ * `tasks/verifier.toml` from this checkout, starts the one model proxy, which asks for the
+ * keychain's password, and asks Anthropic whether the key is accepted for each model in the
+ * price policy. It runs the approvals pass, as `bun src/approvals/cli.ts watch` does, every
+ * 30 seconds. It reads a task's gates from GitHub Actions' check runs and posts verdicts on
+ * pull requests as the factory's App (`src/orchestrator/github.ts`). The first SIGINT or
+ * SIGTERM stops it starting sessions and waits for the running ones to end; a second stops
+ * them at once.
  *
  * `record` checks the task file (`src/orchestrator/task-file.ts` describes it) and, if
  * the task passes, appends `task.recorded` to the event log under the approver's roster
@@ -63,6 +67,7 @@ async function start(): Promise<void> {
 	let proxy: ModelProxy | undefined;
 	try {
 		const [{ plane: checks, lanes, factory, taxonomy, models }, images, limits] = await Promise.all([loadPolicies(log), loadImages(), loadOrchestratorPolicy()]);
+		const verifier = await loadVerifierPolicy(models);
 		// Docker Desktop's containers reach the host's loopback; on Linux the gateway reaches the host's bridge address.
 		proxy = await startModelProxy({ log, hostname: process.platform === "darwin" ? "127.0.0.1" : "0.0.0.0", port: 0 });
 		// A key Anthropic refuses would fail every call of every session; found here, nothing starts.
@@ -96,6 +101,8 @@ async function start(): Promise<void> {
 			factory,
 			limits,
 			taxonomy,
+			verifier,
+			pullRequests: githubPullRequests,
 			workspaces: join(STATE_DIR, "workspaces"),
 			approvals,
 			say: line => console.error(line),
@@ -162,7 +169,7 @@ if (import.meta.main) {
 		if (command === "start") await start();
 		else if (file !== undefined && by !== undefined) await recordTask(file, by, follow);
 	} catch (error) {
-		const known = [TaskFileError, TaskRefused, RecordError, KeychainError, OrchestratorLocked, OrchestratorPolicyError];
+		const known = [TaskFileError, TaskRefused, RecordError, KeychainError, OrchestratorLocked, OrchestratorPolicyError, VerifierPolicyError];
 		if (!known.some(type => error instanceof type)) throw error;
 		console.error(`${command}: ${error instanceof TaskRefused ? `refused (${error.code}): ` : ""}${error instanceof Error ? error.message : String(error)}`);
 		process.exitCode = 1;

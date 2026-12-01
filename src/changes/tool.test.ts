@@ -27,7 +27,14 @@ const unused = (): never => {
 };
 
 test("refuses arguments that aren't a title and a body, both strings, before the work is looked at", async () => {
-	const kind: TaskKind = { name: "feature", produces: "code-change", gates: [], network: { name: "none", hosts: [], methods: [], readOnly: [] }, writes: ["**"] };
+	const kind: TaskKind = {
+		name: "feature",
+		produces: "code-change",
+		gates: [],
+		network: { name: "none", hosts: [], methods: [], readOnly: [] },
+		verifierNetwork: { name: "package-registries", hosts: [], methods: [], readOnly: ["registry.npmjs.org"] },
+		writes: ["**"],
+	};
 	const clone = await ControlClone.open(join(root, "clone.git"), join(root, "remote.git"));
 	const task = { taskId: "t-1", laneId: "lane-0001", repo: "o/r", base: "a".repeat(40), kind };
 	const tool = submitWorkTool({ log, approvers: new Set(), task, clone, publisher: { push: unused, pullRequest: unused }, scanner: { commits: unused, text: unused } }, taskQueue());
@@ -111,7 +118,14 @@ test("skips queued work whose caller went before its turn came, and runs started
 });
 
 test("submit_work and update_from_main skip a call whose caller went while it waited in the task's queue", async () => {
-	const kind: TaskKind = { name: "feature", produces: "code-change", gates: [], network: { name: "none", hosts: [], methods: [], readOnly: [] }, writes: ["**"] };
+	const kind: TaskKind = {
+		name: "feature",
+		produces: "code-change",
+		gates: [],
+		network: { name: "none", hosts: [], methods: [], readOnly: [] },
+		verifierNetwork: { name: "package-registries", hosts: [], methods: [], readOnly: ["registry.npmjs.org"] },
+		writes: ["**"],
+	};
 	const clone = await ControlClone.open(join(root, "clone.git"), join(root, "remote.git"));
 	const task = { taskId: "t-1", laneId: "lane-0001", repo: "o/r", base: "a".repeat(40), kind };
 	const queue = taskQueue();

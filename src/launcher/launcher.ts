@@ -20,7 +20,8 @@ import type { Amount } from "../model-proxy/policy";
 import type { ModelProxy } from "../model-proxy/proxy";
 import { startTaskNetwork, type TaskNetwork } from "../sandbox/network";
 import { dockerClientEnv, startSandbox, validateTask } from "../sandbox/sandbox";
-import type { TaskKind } from "../tasks/taxonomy";
+import type { NetworkProfile, TaskKind } from "../tasks/taxonomy";
+import type { HostTool } from "./host-tool";
 import { omp } from "./runtimes/omp/omp";
 import type { OmpRpc } from "./runtimes/omp/rpc";
 import { RuntimeError, type AgentRuntime, type AgentSession, type PromptOutcome } from "./runtimes/runtime";
@@ -35,22 +36,27 @@ import { RescanUnreadable, assessImages, type ImageAssessment, type ScanSummary 
  *    records a pin more than 31 days old (§6);
  * 3. checks the halt and the deadline again, since the rescan can take a while, and that
  *    the task's base commit is on its repository's `main`; then rewrites the halt file,
- *    registers a fresh task token with the model proxy, and starts the task's gateway. For
- *    a runtime that takes its tools over MCP, the session's host tools are registered with
+ *    registers a fresh task token with the model proxy, and starts the task's gateway, on
+ *    its kind's network profile, or for a verifier session the `none` profile. For a
+ *    runtime that takes its tools over MCP, the session's host tools are registered with
  *    the token for the MCP endpoint, and the gateway serves the tool route (decision 0006
  *    §2); for any other, neither;
  * 4. fills the task's empty workspace, since the control plane never runs git in a
  *    workspace (§5), from a sandbox fed a bundle: for a `work` session, the task's first,
  *    its branch at the base commit; for any later session, the branch's head as fetched
  *    from `sf/<task>` on the fixed remote, which must still contain the base, with `main`
- *    at `refs/sf/main` (decision 0003 §5), or the base if the branch isn't there yet. Then
- *    it starts the session's sandbox, which runs the task's agent runtime, omp in RPC mode
- *    (§1, §2, decision 0006 §1);
+ *    at `refs/sf/main` (decision 0003 §5), or the base if the branch isn't there yet. A
+ *    verifier session's workspace is filled the same way from the verified task's branch,
+ *    which must be at the head the verifier judges (decision 0007 §4). Then it starts the
+ *    session's sandbox, which runs the task's agent runtime, omp in RPC mode (§1, §2,
+ *    decision 0006 §1), in the doer's or the verifier's role;
  * 5. once the agent is up, checks the halt once more, so a halt raised while the sandbox
  *    was starting, which its kill may have missed, still stops it; then gives the agent
  *    its host tools, through its session: `submit_work` and `update_from_main` (§5,
  *    decision 0003 §3), and `request_approval`; and offers a clean catch-up of its branch
- *    with `main`, in the same queue as its submissions (decision 0003 §4);
+ *    with `main`, in the same queue as its submissions (decision 0003 §4). A verifier
+ *    session gets only the host tools its launch names, `run` and `submit_verdict`; it
+ *    carries out no approvals and has no branch of its own to catch up;
  * 6. records `sandbox.started`, with the session's purpose and minutes, and
  *    `sandbox.stopped`, with the wall time sandbox spend is computed from (L-0027 §6), and
  *    kills the task at its deadline, the launch's start plus the session's minutes,
@@ -94,7 +100,24 @@ export interface ControlPlane {
  */
 export type SessionPurpose = "work" | "rework" | "conflict" | "retry";
 
+/**
+ * The network a verifier session's gateway gets, whatever the task's kind: the empty `none`
+ * profile, so it reaches only its model route (decision 0007 §4).
+ */
+export const VERIFIER_NETWORK: NetworkProfile = { name: "none", hosts: [], methods: [], readOnly: [] };
+
+/** What a verifier session is launched with (decision 0007 §4). */
+export interface VerifierLaunch {
+	/** The task the session verifies: its branch `sf/<task>` fills the workspace. */
+	readonly task: string;
+	/** The head judged: the launch fails unless the task branch's head on the fixed remote is this commit. */
+	readonly head: string;
+	/** The session's host tools: `run` and `submit_verdict`. */
+	readonly tools: readonly HostTool[];
+}
+
 export interface TaskSpec {
+	/** The session's id: the task's, or for a verifier session its own, `<task>--v<n>`. */
 	readonly taskId: string;
 	readonly laneId: string;
 	readonly repo: string;
@@ -107,8 +130,11 @@ export interface TaskSpec {
 	/** A model in the price policy, which the model proxy enforces. */
 	readonly model: string;
 	readonly budget: Amount;
-	/** Why the session is started: a `work` session fills its workspace from the base, any other from the task's branch. */
-	readonly purpose: SessionPurpose;
+	/**
+	 * Why the session is started: a `work` session fills its workspace from the base, any
+	 * other from the task's branch; a `verification` session is a verifier's, and needs `verifier`.
+	 */
+	readonly purpose: SessionPurpose | "verification";
 	/** The minutes the session may run: the control plane kills it this long after the launch starts. */
 	readonly minutes: number;
 	/**
@@ -116,6 +142,8 @@ export interface TaskSpec {
 	 * a time; the orchestrator keeps one per task, across its sessions. A fresh one by default.
 	 */
 	readonly queue?: TaskQueue;
+	/** Set exactly when the session is a verifier's: what it verifies, and its host tools. */
+	readonly verifier?: VerifierLaunch;
 }
 
 /** Why a session ended: the agent exited, it was stopped, its deadline came, or a halt covered it. */
@@ -131,13 +159,17 @@ export interface Session<S extends AgentSession = AgentSession> {
 	prompt(message: string): Promise<PromptOutcome>;
 	/** Ends the session, and with it the task's sandbox, gateway and networks. */
 	stop(): Promise<StopReason>;
-	/** Carries out what approvers have approved for this task since the last check; it also runs on a timer. */
+	/**
+	 * Carries out what approvers have approved for this task since the last check; it also
+	 * runs on a timer. A verifier session carries out none, and resolves at once.
+	 */
 	checkApprovals(): Promise<void>;
 	/**
 	 * Tries a clean catch-up of the task's branch with `main` (decision 0003 §4), in the
 	 * task's queue with its submissions and deliveries, and hands the merge back to the
 	 * sandbox while the session runs. Nothing calls it automatically yet: noticing that
-	 * `main` has moved belongs to the orchestrator (decision 0003 §4, build step 4).
+	 * `main` has moved belongs to the orchestrator (decision 0003 §4, build step 4). A
+	 * verifier session has no branch of its own, and rejects.
 	 */
 	catchUp(): Promise<CatchUpOutcome>;
 	/** What the workspace was filled from: the base, or the task's branch at `head`, with `main` at `refs/sf/main`. */
@@ -187,6 +219,12 @@ export function launchTask(plane: ControlPlane, spec: TaskSpec): Promise<Session
 export function launchTask<S extends AgentSession>(plane: ControlPlane, spec: TaskSpec, runtime: AgentRuntime<S>): Promise<Session<S>>;
 export async function launchTask(plane: ControlPlane, spec: TaskSpec, runtime: AgentRuntime = omp): Promise<Session> {
 	validateTask(spec);
+	const verifier = spec.verifier;
+	if ((spec.purpose === "verification") !== (verifier !== undefined)) throw new LaunchError("a session is launched with a verifier exactly when its purpose is verification");
+	if (verifier !== undefined) {
+		validateTask({ taskId: verifier.task, laneId: spec.laneId, repo: spec.repo });
+		if (!SHA.test(verifier.head)) throw new LaunchError(`not a commit: ${JSON.stringify(verifier.head)}`);
+	}
 	if (!MODEL.test(spec.model)) throw new LaunchError(`not a model id: ${JSON.stringify(spec.model)}`);
 	if (!(spec.minutes > 0)) throw new LaunchError("the session has no minutes to run");
 	if (spec.minutes * 60_000 > MAX_DEADLINE_MS) throw new LaunchError("a session's minutes must be within 24 days");
@@ -239,12 +277,14 @@ export async function launchTask(plane: ControlPlane, spec: TaskSpec, runtime: A
 	// The session's tools, made once. A runtime that takes them over MCP gets them from the MCP
 	// endpoint, which serves these for the task's token until it is unregistered, through its
 	// gateway's tool route; only such a runtime's gateway serves that route (decision 0006 §2).
-	// Any other runtime is given them by its session.
-	const tools = [
+	// Any other runtime is given them by its session. A verifier gets only those its launch names.
+	const tools: readonly HostTool[] = verifier?.tools ?? [
 		submitWorkTool({ log: plane.log, approvers: plane.approvers, task, clone, publisher: plane.publisher, scanner: plane.scanner }, queue),
 		updateFromMainTool({ log: plane.log, approvers: plane.approvers, task, clone }, queue),
 		requestApprovalTool({ log: plane.log, approvers: plane.approvers, issues: plane.approvals, scanner: plane.scanner, task }),
 	];
+	// A verifier's network is the `none` profile, whatever its task's kind (decision 0007 §4).
+	const profile = verifier === undefined ? spec.kind.network : VERIFIER_NETWORK;
 	const mcp = runtime.tools === "mcp";
 	const token = randomToken();
 	plane.proxy.registerTask({ token, task: spec.taskId, lane: spec.laneId, repo: spec.repo, budget: spec.budget, ...(mcp ? { tools } : {}) });
@@ -255,20 +295,20 @@ export async function launchTask(plane: ControlPlane, spec: TaskSpec, runtime: A
 			taskId: spec.taskId,
 			laneId: spec.laneId,
 			repo: spec.repo,
-			profile: spec.kind.network,
+			profile,
 			haltDir: plane.haltDir,
 			model: { proxy: plane.proxyUrl, token },
 			tools: mcp,
 		});
-		await provisionWorkspace(plane, spec, clone, network.name, filled, deadline);
+		await provisionWorkspace(plane, spec, clone, { network: network.name, branch: taskBranch(verifier?.task ?? spec.taskId), readOnly: profile.readOnly }, filled, deadline);
 		proc = startSandbox(plane.images.sandbox, {
 			taskId: spec.taskId,
 			laneId: spec.laneId,
 			repo: spec.repo,
 			network: network.name,
 			workspace: spec.workspace,
-			command: runtime.command(spec.model),
-			readOnly: spec.kind.network.readOnly,
+			command: runtime.command(spec.model, verifier === undefined ? "doer" : "verifier"),
+			readOnly: profile.readOnly,
 		});
 	} catch (error) {
 		plane.proxy.unregisterTask(token);
@@ -342,6 +382,20 @@ export async function launchTask(plane: ControlPlane, spec: TaskSpec, runtime: A
 		await stop("stopped");
 		throw new LaunchError(`${runtime.name} did not take the host tools: ${error instanceof Error ? error.message : String(error)}`);
 	}
+	if (verifier !== undefined) {
+		return {
+			rpc,
+			prompt: message => rpc.prompt(message),
+			stop: () => stop("stopped"),
+			// A verifier asks for no approvals, so it has none to carry out.
+			checkApprovals: async () => {},
+			catchUp: async () => {
+				throw new LaunchError("a verifier session has no branch of its own to catch up");
+			},
+			filled,
+			ended,
+		};
+	}
 	// Approved reserved actions are carried out here, where the task's budget and gateway are.
 	const executor = new ApprovalExecutor({
 		log: plane.log,
@@ -381,12 +435,17 @@ export async function launchTask(plane: ControlPlane, spec: TaskSpec, runtime: A
 /**
  * What a session's workspace is filled from: for a `work` session, the base; for any
  * other, the task's branch as fetched from the fixed remote, if it is there, with `main`
- * (decision 0003 §5). Throws `LaunchError` if the branch no longer contains the base.
+ * (decision 0003 §5). Throws `LaunchError` if the branch no longer contains the base. A
+ * verifier session's is the verified task's branch, which must be at the head it judges.
  */
 async function workspaceSource(spec: TaskSpec, clone: ControlClone, main: string): Promise<Session["filled"]> {
 	if (spec.purpose === "work") return { from: "base", head: spec.base };
-	const branch = taskBranch(spec.taskId);
+	const branch = taskBranch(spec.verifier?.task ?? spec.taskId);
+	// Fetched into a ref of the session's own, so a verifier's doesn't touch its task's.
 	const head = await clone.fetchBranch(branch, `refs/sf/remote/${spec.taskId}`);
+	if (spec.verifier !== undefined && head !== spec.verifier.head) {
+		throw new LaunchError(head === undefined ? `${branch} is not on the fixed remote` : `${branch} is at ${head}, not at the head judged, ${spec.verifier.head}`);
+	}
 	// A session that never pushed leaves no branch: the next starts from the base again.
 	if (head === undefined) return { from: "base", head: spec.base };
 	if (!(await clone.isAncestor(spec.base, head).catch(() => false))) throw new LaunchError(`${branch} no longer contains the task's base ${spec.base}`);
@@ -394,13 +453,20 @@ async function workspaceSource(spec: TaskSpec, clone: ControlClone, main: string
 }
 
 /**
- * Fills the task's empty workspace with its branch at `filled.head`, and, when that is
+ * Fills the task's empty workspace with `fill.branch` at `filled.head`, and, when that is
  * the branch's pushed head, `main` at `refs/sf/main`. A sandbox does it, under the same
- * limits as the session's, from a bundle it reads on stdin; the control plane runs no git
- * in the workspace (decision 0002 §5).
+ * limits as the session's, on the session's network, from a bundle it reads on stdin; the
+ * control plane runs no git in the workspace (decision 0002 §5).
  */
-async function provisionWorkspace(plane: ControlPlane, spec: TaskSpec, clone: ControlClone, network: string, filled: Session["filled"], deadline: Date): Promise<void> {
-	const branch = taskBranch(spec.taskId);
+async function provisionWorkspace(
+	plane: ControlPlane,
+	spec: TaskSpec,
+	clone: ControlClone,
+	fill: { readonly network: string; readonly branch: string; readonly readOnly: readonly string[] },
+	filled: Session["filled"],
+	deadline: Date,
+): Promise<void> {
+	const branch = fill.branch;
 	const mainRef = `refs/sf/provision/${spec.taskId}/main`;
 	const dir = await mkdtemp(join(tmpdir(), "sf-base-"));
 	try {
@@ -410,7 +476,7 @@ async function provisionWorkspace(plane: ControlPlane, spec: TaskSpec, clone: Co
 		await clone.run(["bundle", "create", "--quiet", bundle, `refs/heads/${branch}`, ...(filled.from === "branch" ? [mainRef] : [])]);
 		await clone.run(["update-ref", "-d", `refs/heads/${branch}`]);
 		if (filled.from === "branch") await clone.run(["update-ref", "-d", mainRef]);
-		const fill = [
+		const script = [
 			"cat > /tmp/base.bundle",
 			`git clone --quiet --branch '${branch}' /tmp/base.bundle /workspace`,
 			...(filled.from === "branch" ? [`git -C /workspace fetch --quiet --no-tags /tmp/base.bundle '${mainRef}:refs/sf/main'`] : []),
@@ -420,10 +486,10 @@ async function provisionWorkspace(plane: ControlPlane, spec: TaskSpec, clone: Co
 			taskId: spec.taskId,
 			laneId: spec.laneId,
 			repo: spec.repo,
-			network,
+			network: fill.network,
 			workspace: spec.workspace,
-			command: ["sh", "-c", fill],
-			readOnly: spec.kind.network.readOnly,
+			command: ["sh", "-c", script],
+			readOnly: fill.readOnly,
 		});
 		const stderr = new Response(proc.stderr).text();
 		void new Response(proc.stdout).text();

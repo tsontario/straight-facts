@@ -1,5 +1,6 @@
 # The task taxonomy (L-0009). Protected core (L-0001). Adding a kind, or changing any
-# gate, network profile, writable path, or path-triggered gate, needs an approver.
+# gate, network profile, verifier network, writable path, or path-triggered gate, needs
+# an approver.
 #
 # Every task has exactly one kind. A task's work must match its kind. If it doesn't,
 # the task is re-kinded or split, never pushed through under the wrong kind's gates.
@@ -142,23 +143,34 @@ gates = ["supply-chain"]
 # `writes` lists the repository paths (globs relative to the repository root) that a
 # task of this kind may change. An empty list means the kind changes nothing in the
 # repository.
+#
+# `verifier_network` names the network profile the independent verifier's run sandboxes
+# get for a task of this kind (decision 0007 §4): the kind's own profile plus the npm
+# read-only endpoint, so a run can install dependencies and run the tests. A run sandbox
+# runs the doer's code under verification, with no tools and no model. The profile is a
+# declared default, approved with the taxonomy (L-0009 §3), so it is not a grant beyond
+# the kind's defaults (L-0024 §2). Loading the taxonomy checks that it is exactly the
+# kind's profile plus that endpoint.
 
 [kinds.feature]
 produces = "code-change"
 gates = ["secret-scan", "checks", "proof-of-behavior"]
 network = "package-registries"
+verifier_network = "package-registries"
 writes = ["**"]
 
 [kinds.bugfix]
 produces = "code-change"
 gates = ["secret-scan", "checks", "reproduce-first"]
 network = "package-registries"
+verifier_network = "package-registries"
 writes = ["**"]
 
 [kinds.refactor]
 produces = "code-change"
 gates = ["secret-scan", "checks", "tests-unchanged"]
 network = "none"
+verifier_network = "package-registries"
 writes = ["**"]
 
 # Adds tests, and nothing else: it can't change the code under test. Existing tests must
@@ -169,48 +181,56 @@ writes = ["**"]
 produces = "code-change"
 gates = ["secret-scan", "checks", "tests-unchanged"]
 network = "none"
+verifier_network = "package-registries"
 writes = ["src/**/[!.]*.test.ts"]
 
 [kinds.chore]
 produces = "code-change"
 gates = ["secret-scan", "checks", "supply-chain"]
 network = "package-registries"
+verifier_network = "package-registries"
 writes = ["**"]
 
 [kinds.docs]
 produces = "document"
 gates = ["secret-scan"]
 network = "none"
+verifier_network = "package-registries"
 writes = ["**/*.md"]
 
 [kinds.research]
 produces = "finding"
 gates = ["secret-scan", "evidence-review"]
 network = "web-read-only"
+verifier_network = "web-read-only"
 writes = ["docs/research/**"]
 
 [kinds.design]
 produces = "decision"
 gates = ["secret-scan"]
 network = "web-read-only"
+verifier_network = "web-read-only"
 writes = ["docs/decisions/**"]
 
 [kinds.revert]
 produces = "revert"
 gates = ["secret-scan", "checks", "exact-inverse"]
 network = "none"
+verifier_network = "package-registries"
 writes = ["**"]
 
 [kinds.memory-promotion]
 produces = "memory-promotion"
 gates = ["entry-secret-scan", "untrusted-refused"]
 network = "none"
+verifier_network = "package-registries"
 writes = []
 
 [kinds.governance]
 produces = "amendment"
 gates = ["secret-scan", "approver-review"]
 network = "none"
+verifier_network = "package-registries"
 writes = [
   "CONSTITUTION.md",
   "APPROVERS.md",

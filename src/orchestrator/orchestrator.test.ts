@@ -7,12 +7,15 @@ import { EventLog, type LoggedEvent } from "../event-log/event-log";
 import { LaunchRefused, type ControlPlane, type RefusalCode, type Session, type StopReason, type TaskSpec } from "../launcher/launcher";
 import { RescanUnreadable, type ScanSummary } from "../launcher/rescan";
 import type { LaneCharter, Window } from "../model-proxy/budgets";
-import type { Amount } from "../model-proxy/policy";
-import { loadTaxonomy, type Taxonomy } from "../tasks/taxonomy";
+import { loadPricePolicy, type Amount } from "../model-proxy/policy";
+import { loadTaxonomy, type Gate, type Taxonomy } from "../tasks/taxonomy";
 import { isRecord } from "../util/guards";
-import { Orchestrator, type OrchestratorOptions } from "./orchestrator";
+import type { CheckRun, PullRequests } from "./github";
+import { Orchestrator, VERIFIER_FOLLOW_UP, type OrchestratorOptions } from "./orchestrator";
 import { FOLLOW_UP } from "./session";
 import { taskState } from "./state";
+import { verbatimBlocks } from "./verdict";
+import { loadVerifierPolicy, verifierModel, type VerifierPolicy } from "./verifier-policy";
 
 const NANO = 1_000_000_000;
 const APPROVERS: ReadonlySet<string> = new Set(["@approver"]);
@@ -27,8 +30,10 @@ const unused = (): never => {
 };
 
 let taxonomy: Taxonomy;
+let verifierPolicy: VerifierPolicy;
 beforeAll(async () => {
 	taxonomy = await loadTaxonomy();
+	verifierPolicy = await loadVerifierPolicy(new Set((await loadPricePolicy()).models.keys()));
 });
 
 /**
@@ -36,7 +41,7 @@ beforeAll(async () => {
  * their call refused over budget, or their work submitted, and then the sandbox exits by
  * itself, before the prompt settles.
  */
-type Agent = "hang" | "submit" | "idle" | "broke" | "broke-exits" | "submit-exits";
+type Agent = "hang" | "submit" | "idle" | "broke" | "broke-exits" | "submit-exits" | ((spec: TaskSpec) => Promise<void>);
 
 /** A session that records what the launcher would, and ends when the test or a stop says. */
 interface FakeSession extends Session {
@@ -59,6 +64,12 @@ describe("the orchestrator, with sessions of its own making", () => {
 	/** Launches that fail, by task: with an error, or refused with a code. */
 	let failing: Map<string, RefusalCode | undefined>;
 	let removed: string[];
+	/** Each head's check runs, as GitHub Actions reports them. */
+	let checks: Map<string, CheckRun[]>;
+	/** The comments posted on pull requests, in order. */
+	let comments: { readonly pullRequest: string; readonly body: string; readonly id: number; readonly url: string }[];
+	/** Every orchestrator a test made, stopped after it. */
+	let made: Orchestrator[];
 
 	beforeEach(() => {
 		dir = mkdtempSync(join(tmpdir(), "sf-orchestrator-"));
@@ -69,6 +80,9 @@ describe("the orchestrator, with sessions of its own making", () => {
 		agents = new Map();
 		failing = new Map();
 		removed = [];
+		checks = new Map();
+		comments = [];
+		made = [];
 		plane = {
 			log,
 			approvers: APPROVERS,
@@ -79,12 +93,15 @@ describe("the orchestrator, with sessions of its own making", () => {
 			rescanReport: unused,
 			clone: unused,
 			publisher: { push: unused, pullRequest: unused },
-			scanner: { commits: unused, text: unused },
+			scanner: { commits: unused, text: async text => !text.includes("SECRET-MARKER") },
 			approvals: { open: unused, commentsSince: unused, comment: unused, issue: unused, reply: unused, close: unused },
 		};
 	});
 
-	afterEach(() => {
+	afterEach(async () => {
+		// The gate waits poll the log: stop them before it closes.
+		for (const orchestrator of made) orchestrator.interrupt();
+		await settle();
 		log.close();
 		rmSync(dir, { recursive: true, force: true });
 	});
@@ -112,6 +129,10 @@ describe("the orchestrator, with sessions of its own making", () => {
 		const prompt = async (message: string): Promise<{ status: "completed" }> => {
 			prompts.push(message);
 			const agent = agents.get(spec.taskId) ?? "hang";
+			if (typeof agent === "function") {
+				await agent(spec);
+				return { status: "completed" };
+			}
 			if (agent === "hang") await new Promise<never>(() => {});
 			if (agent === "submit" || agent === "submit-exits") record("change.submitted", spec.taskId, { commit: "c".repeat(40), pull_request: `https://example.invalid/pull/${spec.taskId}` }, spec.laneId);
 			if (agent === "broke" || agent === "broke-exits") record("model.refused", spec.taskId, { code: "over_budget", count: 1 }, spec.laneId);
@@ -134,7 +155,7 @@ describe("the orchestrator, with sessions of its own making", () => {
 			},
 			checkApprovals: async () => {},
 			catchUp: unused,
-			filled: { from: "base", head: spec.base },
+			filled: spec.verifier === undefined ? { from: "base", head: spec.base } : { from: "branch", head: spec.verifier.head, main: "d".repeat(40) },
 			ended: ended.promise,
 		};
 	}
@@ -144,8 +165,23 @@ describe("the orchestrator, with sessions of its own making", () => {
 	const launched = (task: string): Promise<void> => new Promise(resolve => waiters.set(task, resolve));
 
 	function orchestrator(options: Partial<OrchestratorOptions> = {}): Orchestrator {
-		return new Orchestrator({
+		const pullRequests: PullRequests = {
+			checkRuns: async head => checks.get(head) ?? [],
+			text: async () => ({ title: "Add the docs", body: "PR-BODY-MARKER: the docs say how to run a task." }),
+			comment: async (pullRequest, body) => {
+				const posted = { pullRequest, body, id: comments.length + 1, url: `https://example.invalid/comment/${comments.length + 1}` };
+				comments.push(posted);
+				return posted;
+			},
+			commentBody: async id => comments.find(comment => comment.id === id)?.body,
+		};
+		const gate = (id: string): Gate => taxonomy.gates.get(id) ?? unused();
+		const created = new Orchestrator({
 			plane,
+			verifier: verifierPolicy,
+			pullRequests: () => pullRequests,
+			gatesOf: async () => ({ ci: [gate("secret-scan"), gate("checks")], manual: [gate("independent-verifier")] }),
+			gatePollMs: 1,
 			lanes: lanes(),
 			factory: { budget: LARGE, window: OPEN },
 			limits: { sessions: 3, sessionsPerLane: 2 },
@@ -169,14 +205,16 @@ describe("the orchestrator, with sessions of its own making", () => {
 			},
 			...options,
 		});
+		made.push(created);
+		return created;
 	}
 
 	/** Records a task as an approver would: a docs task, with `budget` dollars and tokens, and `minutes`. */
-	function task(id: string, lane = "lane-0002", budget = { money_usd: 2, tokens: 2_000_000 }, minutes = 10): void {
+	function task(id: string, lane = "lane-0002", budget = { money_usd: 2, tokens: 2_000_000 }, minutes = 10, model = "some-model"): void {
 		record(
 			"task.recorded",
 			id,
-			{ repo: REPO, kind: "docs", base: BASE, model: "some-model", budget, deadline_minutes: minutes, acceptance: ["it is done"], instructions: "Do it.\n" },
+			{ repo: REPO, kind: "docs", base: BASE, model, budget, deadline_minutes: minutes, acceptance: ["it is done"], instructions: "Do it.\n" },
 			lane,
 			"@approver",
 		);
@@ -918,5 +956,293 @@ describe("the orchestrator, with sessions of its own making", () => {
 		expect(ofTask("t-launching", "task.session_ended").map(payload => payload.reason)).toEqual(["interrupted"]);
 		expect(ofTask("t-launching", "sandbox.stopped").map(payload => payload.reason)).toEqual(["stopped"]);
 		expect(state("t-launching")).toEqual({ state: "closed", outcome: "not_done", reason: "interrupted" });
+	});
+
+	// Gates and verification (decision 0007 §4, build step 3).
+
+	const HEAD_1 = "1".repeat(40);
+	const HEAD_2 = "2".repeat(40);
+	const PR = "https://example.invalid/pull/1";
+	const checkRun = (name: string, conclusion: string | null, id = 1): CheckRun => ({ id, name, status: conclusion === null ? "in_progress" : "completed", conclusion });
+	const passingChecks = (head: string): void => void checks.set(head, [checkRun("secret-scan", "success"), checkRun("checks", "success", 2)]);
+	/** A doer that submits the next of `heads` each session. */
+	const submitting =
+		(...heads: string[]) =>
+		async (spec: TaskSpec): Promise<void> => {
+			const head = heads.shift();
+			if (head !== undefined) record("change.submitted", spec.taskId, { commit: head, pull_request: PR }, spec.laneId);
+		};
+	/** A verifier that records a verdict: `values` for the criteria, `gate` for the independent-verifier gate, each reason marked with `mark`. */
+	const judging =
+		(values: readonly string[], gate: string, mark: string) =>
+		async (spec: TaskSpec): Promise<void> => {
+			const tool = spec.verifier?.tools.find(candidate => candidate.name === "submit_verdict");
+			if (tool === undefined) throw new Error("no submit_verdict");
+			await tool.run(
+				{
+					criteria: values.map((value, index) => ({ criterion: index + 1, value, reasons: `${mark} criterion ${index + 1}`, evidence: `${mark} evidence ${index + 1}` })),
+					gates: [{ gate: "independent-verifier", value: gate, reasons: `${mark} gate`, evidence: `${mark} gate evidence` }],
+				},
+				new AbortController().signal,
+			);
+		};
+	/** Passes over the queue, letting the gate waits poll, until `done` holds. */
+	async function until(o: Orchestrator, done: () => boolean): Promise<void> {
+		for (let tries = 0; tries < 300 && !done(); tries += 1) {
+			o.pass();
+			// The gate waits poll on real timers, every `gatePollMs`; a fake clock would stop them.
+			await Bun.sleep(2);
+		}
+		if (!done()) throw new Error("the orchestrator never got there");
+	}
+	const verifications = (): TaskSpec[] => launches.filter(spec => spec.purpose === "verification");
+	const stateOf = (id: string): string | undefined => taskState(log, APPROVERS, id)?.state;
+	const doerSessions = (id: string): Record<string, JsonValue>[] => ofTask(id, "task.session_started");
+	/** A comment's text outside its verbatim blocks: the control plane's own words. */
+	const outsideBlocks = (body: string): string => {
+		let rest = body;
+		for (const block of verbatimBlocks(body)) rest = rest.replace(block, "");
+		return rest;
+	};
+
+	test("a failing ci gate keeps a task from being done and starts no verifier; its one rework session is told the gate, and a second failure closes the task", async () => {
+		task("t-g");
+		agents.set("t-g", submitting(HEAD_1, HEAD_2));
+		checks.set(HEAD_1, [checkRun("secret-scan", "success"), checkRun("checks", "failure", 2)]);
+		checks.set(HEAD_2, [checkRun("secret-scan", "success"), checkRun("checks", "cancelled", 2)]);
+		const o = orchestrator();
+		await until(o, () => doerSessions("t-g").length === 2);
+		expect(ofTask("t-g", "gate.result").slice(0, 2)).toEqual([
+			{ head: HEAD_1, gate: "secret-scan", result: "passed", conclusion: "success" },
+			{ head: HEAD_1, gate: "checks", result: "failed", conclusion: "failure" },
+		]);
+		expect(doerSessions("t-g").map(session => session.purpose)).toEqual(["work", "rework"]);
+		const note = sessions.get("t-g")?.prompts[0] ?? "";
+		expect(note).toContain("a rework session");
+		expect(note).toContain("- checks: failed (failure)");
+		expect(note).not.toContain("secret-scan:");
+		await until(o, () => stateOf("t-g") === "closed");
+		expect(state("t-g")).toEqual({ state: "closed", outcome: "not_done", reason: "gates" });
+		// No verifier started, and nothing was ever done.
+		expect(verifications()).toEqual([]);
+		expect(ofTask("t-g", "verification.started")).toEqual([]);
+		expect(ofTask("t-g", "task.verified")).toEqual([]);
+	});
+
+	test("records a ci gate whose check run hasn't concluded after the fixed wait as timed_out, which fails the task's gates", async () => {
+		task("t-slow");
+		agents.set("t-slow", submitting(HEAD_1));
+		checks.set(HEAD_1, [checkRun("secret-scan", "success"), checkRun("checks", null, 2)]);
+		const o = orchestrator({ gateWaitMs: 60_000 });
+		await until(o, () => ofTask("t-slow", "gate.result").length === 1);
+		expect(state("t-slow")).toEqual({ state: "gating" });
+		clock = new Date(clock.getTime() + 61_000);
+		await until(o, () => ofTask("t-slow", "gate.result").length === 2);
+		expect(ofTask("t-slow", "gate.result")[1]).toEqual({ head: HEAD_1, gate: "checks", result: "timed_out", conclusion: null });
+		await until(o, () => doerSessions("t-slow").length === 2);
+		expect(doerSessions("t-slow")[1]?.purpose).toBe("rework");
+		expect(verifications()).toEqual([]);
+	});
+
+	test("a failing verdict keeps a task from being done; after its rework, a passing verdict on the current head makes it done, each comment showing its reasons only in verbatim blocks and listing every earlier verdict", async () => {
+		task("t-v");
+		agents.set("t-v", submitting(HEAD_1, HEAD_2));
+		passingChecks(HEAD_1);
+		passingChecks(HEAD_2);
+		agents.set("t-v--v1", judging(["not_met"], "failed", "FIRST-REASON"));
+		agents.set("t-v--v2", judging(["met"], "passed", "SECOND-REASON"));
+		const o = orchestrator();
+		await until(o, () => ofTask("t-v", "verification.ended").length === 1);
+		expect(ofTask("t-v", "verification.verdict")[0]?.outcome).toBe("fail");
+		expect(ofTask("t-v", "task.verified")).toEqual([]);
+		expect(state("t-v")).toEqual({ state: "verifying" });
+		await until(o, () => stateOf("t-v") === "done");
+
+		// The verifier was started by the orchestrator, on another model, under its own id, with its own budget and minutes.
+		const model = verifierModel(verifierPolicy, "some-model");
+		expect(verifications().map(spec => [spec.taskId, spec.laneId, spec.model, spec.budget, spec.minutes, spec.verifier?.task, spec.verifier?.head, spec.verifier?.tools.map(tool => tool.name)])).toEqual([
+			["t-v--v1", "lane-0002", model, verifierPolicy.budget, verifierPolicy.sessionMinutes, "t-v", HEAD_1, ["run", "submit_verdict"]],
+			["t-v--v2", "lane-0002", model, verifierPolicy.budget, verifierPolicy.sessionMinutes, "t-v", HEAD_2, ["run", "submit_verdict"]],
+		]);
+		expect(ofTask("t-v", "verification.started").map(payload => [payload.verification, payload.session, payload.head, payload.model])).toEqual([
+			[1, "t-v--v1", HEAD_1, model],
+			[2, "t-v--v2", HEAD_2, model],
+		]);
+		// The rework session's note gives the verifier's reasons, labelled as the verifier's.
+		expect(doerSessions("t-v").map(session => session.purpose)).toEqual(["work", "rework"]);
+		const rework = sessions.get("t-v")?.prompts[0] ?? "";
+		expect(rework).toContain("What follows is the verifier's");
+		expect(verbatimBlocks(rework)).toContain("FIRST-REASON criterion 1");
+
+		// The second verifier got the first verdict, with its reasons.
+		const second = sessions.get("t-v--v2")?.prompts[0] ?? "";
+		expect(second).toContain(`Verification 1, on ${HEAD_1}: fail (https://example.invalid/comment/1).`);
+		expect(verbatimBlocks(second)).toContain("FIRST-REASON criterion 1");
+
+		// Each comment shows the reasons only in verbatim blocks, and lists every earlier verdict.
+		expect(comments.map(comment => comment.pullRequest)).toEqual([PR, PR]);
+		for (const [index, comment] of comments.entries()) {
+			const mark = index === 0 ? "FIRST-REASON" : "SECOND-REASON";
+			expect(verbatimBlocks(comment.body)).toEqual([`${mark} criterion 1`, `${mark} evidence 1`, `${mark} gate`, `${mark} gate evidence`]);
+			expect(outsideBlocks(comment.body)).not.toContain(mark);
+		}
+		expect(comments[0]?.body).toContain("#### Earlier verdicts on this task\n\nNone.");
+		expect(comments[1]?.body).toContain(`- Verification 1, on \`${HEAD_1}\`: fail, https://example.invalid/comment/1`);
+		const verdicts = ofTask("t-v", "verification.verdict");
+		expect(verdicts.map(verdict => [verdict.head, verdict.criteria, verdict.gates, verdict.outcome, verdict.comment, verdict.earlier])).toEqual([
+			[HEAD_1, ["not_met"], [{ gate: "independent-verifier", value: "failed" }], "fail", "https://example.invalid/comment/1", []],
+			[HEAD_2, ["met"], [{ gate: "independent-verifier", value: "passed" }], "pass", "https://example.invalid/comment/2", [{ verification: 1, outcome: "fail", head: HEAD_1, comment: "https://example.invalid/comment/1" }]],
+		]);
+		expect(verdicts.every(verdict => typeof verdict.reasons_sha256 === "string" && /^[0-9a-f]{64}$/.test(verdict.reasons_sha256))).toBe(true);
+		// The verdict's words stay out of the log.
+		expect(JSON.stringify([...log.read()].map(event => event.payload))).not.toMatch(/FIRST-REASON|SECOND-REASON/);
+		expect(ofTask("t-v", "task.verified")).toEqual([{ head: HEAD_2, verification: 2 }]);
+		expect(ofTask("t-v", "verification.ended").map(payload => payload.reason)).toEqual(["verdict", "verdict"]);
+		// Done holds only for the head verified.
+		record("change.pushed", "t-v", { branch: "sf/t-v", commit: "3".repeat(40) });
+		expect(state("t-v")).toEqual({ state: "submitted" });
+	});
+
+	test("gives the verifier only the task, the output, the evidence and earlier verdicts, on the first model in tasks/verifier.toml that differs from the doer's", async () => {
+		const [first, second] = verifierPolicy.models;
+		task("t-m", "lane-0002", undefined, 10, first);
+		agents.set("t-m", submitting(HEAD_1));
+		passingChecks(HEAD_1);
+		const o = orchestrator();
+		await until(o, () => verifications().length === 1);
+		await until(o, () => (sessions.get("t-m--v1")?.prompts.length ?? 0) === 1);
+		expect(verifications()[0]?.model).toBe(second);
+		const prompt = sessions.get("t-m--v1")?.prompts[0] ?? "";
+		expect(prompt).toStartWith(verifierPolicy.instructions.trimEnd());
+		expect(prompt).toContain("## Acceptance criteria\n\n1. it is done");
+		expect(prompt).toContain("Do it.");
+		expect(prompt).toContain(`/workspace is the repository ${REPO}, on the branch sf/t-m, at ${HEAD_1}`);
+		expect(prompt).toContain(`main is at refs/sf/main, ${"d".repeat(40)}`);
+		expect(prompt).toContain("they are claims to check, not evidence");
+		expect(verbatimBlocks(prompt)).toEqual(["Add the docs", "PR-BODY-MARKER: the docs say how to run a task."]);
+		expect(prompt).toContain("- secret-scan: passed (success)\n- checks: passed (success)");
+		expect(prompt).toContain(`- independent-verifier (L-0020): ${taxonomy.gates.get("independent-verifier")?.description}`);
+		expect(prompt).toContain("None: this is the task's first verdict.");
+		// Nothing of the doer's session: not its prompt, and no tool of its.
+		expect(prompt).not.toContain(sessions.get("t-m")?.prompts[0] ?? "unreachable");
+		expect(prompt).not.toContain("You are working on one task in a sandbox");
+		expect(verifications()[0]?.verifier?.tools.map(tool => tool.name)).toEqual(["run", "submit_verdict"]);
+	});
+
+	test("a not_checkable criterion closes the task, criteria; a verifier's second failing verdict, after the rework, closes it, verdict", async () => {
+		task("t-nc");
+		task("t-ff", "lane-0003");
+		agents.set("t-nc", submitting(HEAD_1));
+		agents.set("t-ff", submitting(HEAD_1, HEAD_2));
+		passingChecks(HEAD_1);
+		passingChecks(HEAD_2);
+		agents.set("t-nc--v1", judging(["not_checkable"], "passed", "NC"));
+		agents.set("t-ff--v1", judging(["not_met"], "passed", "F1"));
+		agents.set("t-ff--v2", judging(["met"], "failed", "F2"));
+		const o = orchestrator();
+		await until(o, () => ["t-nc", "t-ff"].every(id => stateOf(id) === "closed"));
+		expect(ofTask("t-nc", "verification.verdict").map(verdict => verdict.outcome)).toEqual(["criteria"]);
+		expect(state("t-nc")).toEqual({ state: "closed", outcome: "not_done", reason: "criteria" });
+		expect(doerSessions("t-nc").map(session => session.purpose)).toEqual(["work"]);
+		expect(ofTask("t-ff", "verification.verdict").map(verdict => verdict.outcome)).toEqual(["fail", "fail"]);
+		expect(doerSessions("t-ff").map(session => session.purpose)).toEqual(["work", "rework"]);
+		expect(state("t-ff")).toEqual({ state: "closed", outcome: "not_done", reason: "verdict" });
+		expect(ofTask("t-ff", "task.verified")).toEqual([]);
+	});
+
+	test("holds a verification its lane's budget can't fund, at the verifier's cap, and starts none", async () => {
+		// The doer's $2 fits the lane's $4; the verifier's cap doesn't.
+		expect(verifierPolicy.budget.nanoUsd).toBeGreaterThan(4 * NANO);
+		task("t-poor");
+		agents.set("t-poor", submitting(HEAD_1));
+		passingChecks(HEAD_1);
+		const o = orchestrator({ lanes: lanes({ "lane-0002": { budget: { nanoUsd: 4 * NANO, tokens: LARGE.tokens } } }) });
+		await until(o, () => ofTask("t-poor", "task.held").length === 1);
+		expect(ofTask("t-poor", "task.held")).toEqual([{ code: "lane_budget" }]);
+		expect(state("t-poor")).toEqual({ state: "held", code: "lane_budget" });
+		o.pass();
+		expect(verifications()).toEqual([]);
+		expect(ofTask("t-poor", "verification.started")).toEqual([]);
+		expect([...log.read()].filter(event => event.type === "interruption.pending").map(event => isRecord(event.payload) && event.payload.category)).toEqual(["budget_hold"]);
+	});
+
+	test("a halt during a verification holds it; after the lift it starts again, as a new verifier session on the same head", async () => {
+		task("t-h");
+		agents.set("t-h", submitting(HEAD_1));
+		passingChecks(HEAD_1);
+		const o = orchestrator();
+		await until(o, () => sessions.has("t-h--v1"));
+		record("halt.raised", undefined, { scope: "lane:lane-0002", reason: "test" }, undefined, "@approver");
+		sessions.get("t-h--v1")?.exit("halted");
+		await until(o, () => ofTask("t-h", "verification.ended").length === 1);
+		expect(ofTask("t-h", "verification.ended").map(payload => payload.reason)).toEqual(["halted"]);
+		expect(state("t-h")).toEqual({ state: "held", code: "halted" });
+		o.pass();
+		await settle();
+		expect(verifications().map(spec => spec.taskId)).toEqual(["t-h--v1"]);
+		record("halt.lifted", undefined, { scope: "lane:lane-0002" }, undefined, "@approver");
+		await until(o, () => verifications().length === 2);
+		expect(verifications().map(spec => [spec.taskId, spec.verifier?.head])).toEqual([
+			["t-h--v1", HEAD_1],
+			["t-h--v2", HEAD_1],
+		]);
+		expect(state("t-h")).toEqual({ state: "verifying" });
+		// The task was never closed, nor done.
+		expect(ofTask("t-h", "task.closed")).toEqual([]);
+	});
+
+	test("a halt holds a gate wait, and the gates are read again after the lift", async () => {
+		task("t-gh");
+		agents.set("t-gh", submitting(HEAD_1));
+		checks.set(HEAD_1, [checkRun("secret-scan", "success")]);
+		const o = orchestrator();
+		await until(o, () => ofTask("t-gh", "gate.result").length === 1);
+		record("halt.raised", undefined, { scope: "lane:lane-0002", reason: "test" }, undefined, "@approver");
+		await until(o, () => ofTask("t-gh", "task.held").length === 1);
+		expect(state("t-gh")).toEqual({ state: "held", code: "halted" });
+		passingChecks(HEAD_1);
+		o.pass();
+		await Bun.sleep(20);
+		expect(ofTask("t-gh", "gate.result")).toHaveLength(1);
+		record("halt.lifted", undefined, { scope: "lane:lane-0002" }, undefined, "@approver");
+		await until(o, () => verifications().length === 1);
+		expect(ofTask("t-gh", "gate.result").map(result => result.gate)).toEqual(["secret-scan", "secret-scan", "checks"]);
+	});
+
+	test("closes a task whose verifier ends twice without a verdict, after one follow-up", async () => {
+		task("t-silent");
+		agents.set("t-silent", submitting(HEAD_1));
+		agents.set("t-silent--v1", "idle");
+		passingChecks(HEAD_1);
+		const o = orchestrator();
+		await until(o, () => stateOf("t-silent") === "closed");
+		expect(sessions.get("t-silent--v1")?.prompts.filter(prompt => prompt === VERIFIER_FOLLOW_UP)).toHaveLength(1);
+		expect(ofTask("t-silent", "verification.ended").map(payload => payload.reason)).toEqual(["no_verdict"]);
+		expect(state("t-silent")).toEqual({ state: "closed", outcome: "not_done", reason: "verifier_no_verdict" });
+	});
+
+	test("restarts after a crash: a lost verification's sandboxes are removed and recorded stopped, and it starts again on the same head", async () => {
+		task("t-lost");
+		record("task.session_started", "t-lost", { role: "doer", session: 1, purpose: "work", minutes: 10 });
+		record("change.submitted", "t-lost", { commit: HEAD_1, pull_request: PR });
+		record("task.session_ended", "t-lost", { role: "doer", session: 1, reason: "submitted", pull_request: PR, minutes: 1, follow_ups: 0 });
+		record("gate.result", "t-lost", { head: HEAD_1, gate: "secret-scan", result: "passed", conclusion: "success" });
+		record("verification.started", "t-lost", { verification: 1, session: "t-lost--v1", head: HEAD_1, model: "m" });
+		record("sandbox.started", "t-lost--v1", {});
+		record("sandbox.started", "t-lost--v1--r1", {});
+		clock = new Date(clock.getTime() + 120_000);
+		const o = orchestrator();
+		await o.recover();
+		expect(removed).toEqual(["t-lost--v1", "t-lost--v1--r1"]);
+		expect(ofTask("t-lost--v1", "sandbox.stopped")).toEqual([{ reason: "lost", exit_code: null, wall_ms: 120_000 }]);
+		expect(ofTask("t-lost--v1--r1", "sandbox.stopped")).toEqual([{ reason: "lost", exit_code: null, wall_ms: 120_000 }]);
+		expect(ofTask("t-lost", "verification.ended")).toEqual([{ verification: 1, session: "t-lost--v1", reason: "lost", minutes: 0, run_minutes: 0, runs: 0 }]);
+		// A retry waits a minute after the loss, as a doer session's does.
+		o.pass();
+		await settle();
+		expect(verifications()).toEqual([]);
+		clock = new Date(clock.getTime() + 61_000);
+		await until(o, () => verifications().length === 1);
+		expect(verifications().map(spec => [spec.taskId, spec.verifier?.head])).toEqual([["t-lost--v2", HEAD_1]]);
 	});
 });

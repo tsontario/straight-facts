@@ -45,7 +45,7 @@ export type TaskState =
 
 const HOLD_CODES: readonly string[] = ["halted", "lane_budget", "factory_budget"];
 /** The control plane's events that move the task's branch; each gives its new head as `commit`. */
-const HEAD_MOVES: readonly string[] = ["change.pushed", "change.submitted", "change.synced"];
+export const HEAD_MOVES: readonly string[] = ["change.pushed", "change.submitted", "change.synced"];
 
 /**
  * The task's state, or undefined if the log has no `task.recorded` of the task's by one
