@@ -355,3 +355,141 @@ test("records an approval written before the session stopped, then closes the re
 	expect(events("reserved.failed")).toEqual([{ actor: "control-plane", request: requestId(1), code: "session_ended" }]);
 	expect(issues.issues.get(1)?.closed).toBe(true);
 });
+
+/** A pass that reports each issue's trouble, so a test can make one fail without the pass throwing. */
+const syncQuietly = (errors: unknown[] = [], at: Date = NOW) =>
+	syncChannel({ log, approvers, issues, halt: { log, approvers, haltDir: join(root, "halt") }, now: () => at, onError: (_, error) => errors.push(error) });
+
+test("closes nothing as session_ended on a pass whose listing stopped short, and closes it at the next complete one", async () => {
+	await requestApproval(context(), raise);
+	issues.add(1, "@someone", "first");
+	issues.add(1, "@someone", "second");
+	stopSession();
+	issues.pageLimit = 1;
+	await sync();
+	expect(events("reserved.failed")).toEqual([]);
+	expect(issues.issues.get(1)?.closed).toBe(false);
+	expect(issues.replies(1)).toEqual([]);
+	issues.pageLimit = Number.POSITIVE_INFINITY;
+	await sync();
+	expect(events("reserved.failed")).toEqual([{ actor: "control-plane", request: requestId(1), code: "session_ended" }]);
+	expect(issues.issues.get(1)?.closed).toBe(true);
+});
+
+test("closes nothing as session_ended on a pass whose listing failed, and closes it at the next one", async () => {
+	await requestApproval(context(), raise);
+	stopSession();
+	const list = issues.commentsSince.bind(issues);
+	let broken = true;
+	issues.commentsSince = async since => {
+		if (broken) throw new Error("GitHub is unavailable");
+		return list(since);
+	};
+	const errors: unknown[] = [];
+	await syncQuietly(errors);
+	expect(errors).toHaveLength(1);
+	expect(events("reserved.failed")).toEqual([]);
+	expect(issues.issues.get(1)?.closed).toBe(false);
+	broken = false;
+	await syncQuietly(errors);
+	expect(errors).toHaveLength(1);
+	expect(events("reserved.failed")).toEqual([{ actor: "control-plane", request: requestId(1), code: "session_ended" }]);
+	expect(issues.issues.get(1)?.closed).toBe(true);
+});
+
+test("doesn't close a request as session_ended in a pass that couldn't record a reply on it, and records the refusal at the next", async () => {
+	await requestApproval(context(), raise);
+	const refusal = issues.add(1, "@approver", "/refuse");
+	stopSession();
+	// The log refuses the refusal once, as SQLite does when another writer holds it.
+	const append = log.append.bind(log);
+	let busy = true;
+	log.append = event => {
+		if (event.type === "approval.refused" && busy) {
+			busy = false;
+			throw new Error("database is locked");
+		}
+		return append(event);
+	};
+	const errors: unknown[] = [];
+	await syncQuietly(errors);
+	expect(errors).toHaveLength(1);
+	expect(events("approval.refused")).toEqual([]);
+	expect(events("reserved.failed")).toEqual([]);
+	expect(issues.issues.get(1)?.closed).toBe(false);
+	await syncQuietly(errors);
+	expect(errors).toHaveLength(1);
+	expect(events("approval.refused")).toEqual([{ actor: "@approver", request: requestId(1), comment: refusal.id }]);
+	expect(events("reserved.failed")).toEqual([]);
+	expect(issues.issues.get(1)?.closed).toBe(false);
+});
+
+test("doesn't take a sandbox.stopped that the control plane didn't write for the end of a session", async () => {
+	await requestApproval(context(), raise);
+	for (const actor of ["someone", "@approver"]) log.append({ type: "sandbox.stopped", actor, task: "t-1", lane: "lane-0001", payload: { reason: "exited", exit_code: 0, wall_ms: 1 } });
+	await sync();
+	await sync();
+	expect(channelState(log, approvers).byIssue.get(1)?.sessionEnded).toBe(false);
+	expect(events("reserved.failed")).toEqual([]);
+	expect(issues.issues.get(1)?.closed).toBe(false);
+});
+
+const EXPIRED_TEXT = "the approval expired";
+const late = () => syncQuietly([], new Date("2026-12-02T00:00:01Z"));
+
+test("gives a request whose approval already expired one reserved.failed when its session ends later, not a second", async () => {
+	await requestApproval(context(), raise);
+	issues.add(1, "@approver", "/approve until 2026-12-01");
+	await sync();
+	await late();
+	expect(events("reserved.failed")).toEqual([{ actor: "control-plane", request: requestId(1), code: "expired" }]);
+	stopSession();
+	await late();
+	await late();
+	expect(events("reserved.failed")).toEqual([{ actor: "control-plane", request: requestId(1), code: "expired" }]);
+	expect(issues.issues.get(1)?.closed).toBe(true);
+	// The approval's own reply, then one closing reply.
+	expect(issues.replies(1)).toHaveLength(2);
+	expect(issues.replies(1).at(-1)).toContain(EXPIRED_TEXT);
+});
+
+test("gives a request whose approval expires in the pass that sees its session end one reserved.failed", async () => {
+	await requestApproval(context(), raise);
+	issues.add(1, "@approver", "/approve until 2026-12-01");
+	await sync();
+	stopSession();
+	await late();
+	await late();
+	expect(events("reserved.failed")).toEqual([{ actor: "control-plane", request: requestId(1), code: "expired" }]);
+	expect(issues.issues.get(1)?.closed).toBe(true);
+	// The approval's own reply, then one closing reply.
+	expect(issues.replies(1)).toHaveLength(2);
+	expect(issues.replies(1).at(-1)).toContain(EXPIRED_TEXT);
+});
+
+test("retries a session_ended close whose reply failed, with the same text, and records no second reserved.failed", async () => {
+	await requestApproval(context(), raise);
+	stopSession();
+	const reply = issues.reply.bind(issues);
+	let busy = true;
+	issues.reply = async (issue, body) => {
+		if (busy) {
+			busy = false;
+			throw new Error("GitHub is unavailable");
+		}
+		return reply(issue, body);
+	};
+	const errors: unknown[] = [];
+	await syncQuietly(errors);
+	expect(errors).toHaveLength(1);
+	expect(events("reserved.failed")).toEqual([{ actor: "control-plane", request: requestId(1), code: "session_ended" }]);
+	expect(issues.issues.get(1)?.closed).toBe(false);
+	expect(issues.replies(1)).toEqual([]);
+	await syncQuietly(errors);
+	await syncQuietly(errors);
+	expect(errors).toHaveLength(1);
+	expect(events("reserved.failed")).toHaveLength(1);
+	expect(issues.issues.get(1)?.closed).toBe(true);
+	expect(issues.replies(1)).toHaveLength(1);
+	expect(issues.replies(1).at(-1)).toContain("the task's session ended, so nothing will be carried out");
+});
