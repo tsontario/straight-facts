@@ -6,13 +6,20 @@ import {
 	codeWords,
 	criterionTerm,
 	CRITERION_TERMS,
+	elapsedWords,
 	ENFORCEMENT_TERMS,
 	eventSentence,
 	eventTerm,
 	glossary,
+	GATE_TERMS,
+	HAND_RUN_TERM,
+	headline,
+	HELD_TERM,
 	LAMP_TERMS,
 	localTime,
+	needsYouSentence,
 	pullRequestWords,
+	QUEUED_NOTE,
 	scopeWords,
 	sentenceCase,
 	stateWords,
@@ -26,34 +33,37 @@ import {
 import {
 	NOT_RECORDED,
 	OFF_THE_LINE,
+	type ApprovalSlip,
 	type BudgetGauge,
 	type CriterionProgress,
 	type DecisionProgress,
-	type DecisionSlip,
-	type DeskProjection,
 	type FlowProjection,
 	type HaltInForce,
 	type HaltProjection,
+	type HomeProjection,
+	type InterruptionSlip,
 	type Lamp,
 	type LampColor,
 	type LaneLine,
 	type LaneProjection,
+	type LaneRow,
 	type LedgerProjection,
 	type LogPosition,
+	type NeedsYouItem,
 	type Recorded,
 	type RulesProjection,
 	type SessionView,
 	type StationColumn,
 	type Supervision,
 	type TaskProjection,
+	type TaskAfter,
 	type TaskTag,
 	type VerificationView,
-	type VisionProjection,
 	type WindowGauge,
 } from "../read-model/types";
 import type { TaskState } from "../orchestrator/state";
-import { html, type Fragment, type Html } from "./html";
-import { markdown } from "./markdown";
+import { html, Html, type Fragment } from "./html";
+import { inline, markdown } from "./markdown";
 
 /**
  * The console's pages (decision 0005 §4, and the design brief): each draws one projection
@@ -66,7 +76,7 @@ import { markdown } from "./markdown";
  * recorded) sit in a `<details>` fold on that item (decision 0008 §2 and §3).
  */
 
-export type Room = "vision" | "flow" | "lane" | "task" | "desk" | "ledger" | "rules" | "stop";
+export type Room = "home" | "flow" | "lane" | "task" | "ledger" | "rules" | "stop";
 
 /** What every page's header and footer draw: the factory's state from the Flow, and the replay position asked for. */
 export interface Frame {
@@ -94,11 +104,10 @@ const FACTCTL = "bun src/factctl/factctl.ts";
 /** Live rooms reload themselves; the brief's refresh, without script. */
 const REFRESH_SECONDS = 10;
 const SHAPES: Readonly<Record<LampColor, string>> = { white: "○", green: "●", blue: "◆", amber: "▲", red: "■" };
-const ROOM_TITLES: Readonly<Record<Room, string>> = { vision: "Vision", flow: "Flow", lane: "Lane", task: "Task", desk: "Desk", ledger: "Ledger", rules: "Rulebook", stop: "Stop" };
+const ROOM_TITLES: Readonly<Record<Room, string>> = { home: "Home", flow: "Flow", lane: "Lane", task: "Task", ledger: "Ledger", rules: "Rulebook", stop: "Stop" };
 const TABS: readonly [Room, string][] = [
-	["vision", "/"],
+	["home", "/"],
 	["flow", "/flow"],
-	["desk", "/desk"],
 	["ledger", "/ledger"],
 	["rules", "/rules"],
 	["stop", "/stop"],
@@ -114,36 +123,92 @@ const NEVER_RECORDED: Term = { name: "Never recorded", definition: "No approver 
 /** What the header says of the log's hash chain. */
 const RECORD_INTACT: Term = { name: "Record intact ✓", definition: "The event log's hash chain verifies: no event in it was changed or removed." };
 
-/** The home: each lane by what its charter asks, each criterion with the work linked to it. */
-export function visionPage(frame: Frame, vision: VisionProjection): Html {
-	const history = vision.history;
-	const open = vision.lanes.filter(line => line.status !== "closed");
-	const closed = vision.lanes.filter(line => line.status === "closed");
+/**
+ * Home, the briefing (decision 0008 §1): a headline, what needs the approver, what is moving and what
+ * waits to start, what just happened, then the lanes, one row each; the rest folded.
+ */
+export function homePage(frame: Frame, home: HomeProjection): Html {
+	const history = home.history;
+	const counts = home.interruptions;
 	const body = html`
-		<div class="room-title"><h1>Vision</h1><span class="sub">each lane by what its charter asks</span><span class="sub">as of ${time(vision.asOf)}</span></div>
-		<p class="lede">Each lane, each of its success criteria, and the work linked to it. A criterion is ${term(CRITERION_TERMS["in progress"])} once work is linked to it, and ${term(CRITERION_TERMS.built)} once every decision step it cites is merged. Only the approver says one is ${term(CRITERION_TERMS.met)}.</p>
-		${details(
-			[
-				["how work is linked", html`A merged pull request links to a criterion with a <code>Serves:</code> line naming it, or by building a decision step the criterion cites in a sentence such as <code>Built by [decision 0007](…) steps 1 and 2.</code>; a task, by naming it in <code>serves</code>.`],
-				["main's history", history === NOT_RECORDED ? html`${nr()}: the checkout is not a git checkout, or git can't read it, so no merged pull request is known` : html`read from the checkout's <span class="mono">${history.ref}</span> at <span class="mono">${history.head.slice(0, 12)}</span>: ${history.commits} commits, ${history.pullRequests} merged pull requests; never from GitHub`],
-			],
-			"How this page knows",
-		)}
-		${checkoutNow(vision.log)}
-		<section class="vision">${open.map(line => visionLane(frame, line, true))}</section>
-		${closed.length === 0 ? undefined : html`<h2 class="section-title">Closed lanes</h2><section class="vision">${closed.map(line => html`<details class="closed-lane"><summary>${lampWith(line.lamp.color)} <span class="mono">${line.id}</span> ${titleOf(line)} <span class="dim">· ${progressWords(line)}</span></summary>${visionLane(frame, line, false)}</details>`)}</section>`}
-		<h2 class="section-title">Merged, linked to no criterion</h2>
+		<div class="room-title"><h1>${headline(home.needsYou.length)}</h1><span class="sub">as of ${time(home.asOf)}</span></div>
+		<p class="lede">What needs you, what is moving, and what just happened. Each lane's criteria, and the work linked to each, are on the lane's own page.</p>
+		${checkoutNow(home.log)}
+		<h2 class="section-title">${term(LAMP_TERMS.blue)}</h2>
+		${home.needsYou.length === 0 ? html`<div class="empty">Nothing needs you.</div>` : html`<div class="stack needs">${home.needsYou.map(item => needsCard(frame, item))}</div>`}
+		<section class="grid brief">
+			<article class="card span-6"><h2>Moving now</h2>${
+				home.movingNow.length === 0
+					? html`<p class="dim">Nothing is moving.</p>`
+					: html`<ul class="brief-list">${home.movingNow.map(
+							task => html`<li><a class="mono" href="${href(roomPath("task", task.task), frame.at)}">${task.task}</a> ${stationChip(task.station, task.state)} <span>for ${elapsedWords(task.elapsedMs)}</span><span class="brief-title">${task.title === NOT_RECORDED ? undefined : task.title}</span>${details([["since", html`${time(task.since)} · ${eventLink(task.seq, task.task)}`]])}</li>`,
+						)}</ul>`
+			}</article>
+			<article class="card span-6"><h2>Waiting to start</h2>${
+				home.waitingToStart.length === 0
+					? html`<p class="dim">No task is queued or held.</p>`
+					: html`<ul class="brief-list">${home.waitingToStart.map(
+							task => html`<li><a class="mono" href="${href(roomPath("task", task.task), frame.at)}">${task.task}</a> ${task.state.state === "held" ? html`<span class="chip">${term(HELD_TERM)}</span> <span>${codeWords("task.held", task.state.code)}</span>` : html`<span class="chip">${term(STATION_TERMS.Orders)}</span>`}<span class="brief-title">${task.title === NOT_RECORDED ? undefined : task.title}</span>${details([["since", html`${time(task.since)} · ${eventLink(task.seq, task.task)}`]])}</li>`,
+						)}</ul>`
+			}<p class="dim small">${QUEUED_NOTE}</p></article>
+		</section>
+		<h2 class="section-title">Recently</h2>
 		${
-			vision.unlinked.length === 0
-				? html`<p class="dim">${history === NOT_RECORDED ? "main's history can't be read, so no merged pull request is known." : "None."}</p>`
-				: html`<details class="card"><summary class="dim">${vision.unlinked.length} merged pull requests name no lane criterion, and build no step of a decision one names. Upkeep, or work from before the convention.</summary><ul class="pr-list panel-list">${vision.unlinked.map(pr => html`<li><span class="pr-n">#${pr.number}</span><span class="pr-title">${pr.title}</span><span class="pr-date">${pr.date.slice(0, 10)}</span></li>`)}</ul></details>`
+			home.recently.length === 0
+				? html`<p class="dim">Nothing is recorded yet.</p>`
+				: html`<ol class="recent">${home.recently.map(
+						event => html`<li><span class="num">${time(event.ts)}</span><span>${eventSentence(event)}</span>${details([["as recorded", html`<abbr class="mono" title="${eventTerm(event.type).definition}">${event.type}</abbr>`], ["event", eventLink(event.seq)]])}</li>`,
+					)}</ol>`
+		}
+		<p><a href="${href("/ledger", frame.at)}">Every event is in the Ledger →</a></p>
+		<h2 class="section-title">Lanes</h2>
+		${home.lanes.length === 0 ? html`<p class="dim">No lane is open.</p>` : html`<section class="lane-rows">${home.lanes.map(row => laneRow(frame, row))}</section>`}
+		${
+			home.closedLanes.length === 0
+				? undefined
+				: html`<ul class="closed-lanes">${home.closedLanes.map(
+						lane => html`<li><a href="${href(roomPath("lane", lane.id), frame.at)}">${lane.title === NOT_RECORDED ? lane.id : lane.title}</a> <span class="dim">${lane.id} · ${criterionTerm(lane.closed, "lane closed").name}</span></li>`,
+					)}</ul>`
 		}
 		${
-			vision.problems.length === 0
+			home.handRuns.length === 0
 				? undefined
-				: html`<h2 class="section-title">Links that don't resolve</h2><details class="card"><summary class="dim">${vision.problems.length} ${vision.problems.length === 1 ? "link names" : "links name"} a lane, criterion or decision step the checkout doesn't have, or doesn't parse.</summary><ul class="reasons">${vision.problems.map(problem => html`<li>${lampMark("amber")}<span>${problem.pullRequest === 0 ? undefined : html`<span class="mono">#${problem.pullRequest}</span> `}${problem.problem}</span></li>`)}</ul></details>`
-		}`;
-	return layout(frame, "vision", "Vision", body, command(["vision"], frame.at), true);
+				: html`<details class="card"><summary class="dim">${term(HAND_RUN_TERM)}: nothing records what happened after submission (${home.handRuns.length})</summary>
+			<p class="dim">${HAND_RUN_TERM.definition}</p>
+			<ul class="quiet-list">${home.handRuns.map(task => html`<li><a class="mono" href="${href(roomPath("task", task.task), frame.at)}">${task.task}</a>: submitted as ${task.pullRequest === NOT_RECORDED ? "a pull request" : pullRequestText(task.pullRequest)}, ${time(task.ts)}${task.title === NOT_RECORDED ? undefined : html` <span class="dim">· ${task.title}</span>`}${details([["submitted at", eventLink(task.seq, task.task)]])}</li>`)}</ul>
+		</details>`
+		}
+		<details class="card"><summary class="dim">Merged, linked to no criterion (${home.unlinked.length})</summary>
+			${
+				home.unlinked.length === 0
+					? html`<p class="dim">${history === NOT_RECORDED ? "main's history can't be read, so no merged pull request is known." : "None."}</p>`
+					: html`<p class="dim">Merged pull requests that name no lane criterion, and build no step of a decision one names: upkeep, or work from before the convention.</p><ul class="pr-list panel-list">${home.unlinked.map(pr => html`<li><span class="pr-n">#${pr.number}</span><span class="pr-title">${pr.title}</span><span class="pr-date">${pr.date.slice(0, 10)}</span></li>`)}</ul>`
+			}
+			${home.problems.length === 0 ? undefined : html`<h3>Links that don't resolve (${home.problems.length})</h3><ul class="reasons">${home.problems.map(problem => html`<li>${lampMark("amber")}<span>${problem.pullRequest === 0 ? undefined : html`<span class="mono">#${problem.pullRequest}</span> `}${problem.problem}</span></li>`)}</ul>`}
+			${details(
+				[
+					["how work is linked", html`A merged pull request links to a criterion with a <code>Serves:</code> line naming it, or by building a decision step the criterion cites in a sentence such as <code>Built by [decision 0007](…) steps 1 and 2.</code>; a task, by naming it in <code>serves</code>.`],
+					["main's history", history === NOT_RECORDED ? html`${nr()}: the checkout is not a git checkout, or git can't read it` : html`read from the checkout's <span class="mono">${history.ref}</span> at <span class="mono">${history.head.slice(0, 12)}</span>: ${history.commits} commits, ${history.pullRequests} merged pull requests; never from GitHub`],
+				],
+				"How this page knows",
+			)}
+		</details>
+		<details class="card"><summary class="dim">Raised, no answer recorded (${home.raisedNoAnswer.length})</summary>
+			<p class="dim">Decisions the factory asked of you that nothing in the log can answer, such as a stale image pin's. They count toward nothing above.</p>
+			${home.raisedNoAnswer.length === 0 ? html`<p class="dim">None.</p>` : html`<div class="stack">${home.raisedNoAnswer.map(slip => interruptionCard(frame, slip, slip.decision === NOT_RECORDED ? sentenceCase(codeWords("interruption.pending", slip.category)) : slip.decision))}</div>`}
+		</details>
+		<details class="card"><summary class="dim">Waiting quietly (${home.waitingQuietly.length})</summary>
+			${
+				home.waitingQuietly.length === 0
+					? html`<p class="dim">Nothing.</p>`
+					: html`<ul class="quiet-list">${home.waitingQuietly.map(
+							item => html`<li><a href="${href(roomPath("task", item.task), frame.at)}">${item.task}</a>: ${item.approver} approved its request until ${item.until}; it is not carried out yet. On ${issueText(item.issue)}.${details([["request", html`<span class="mono">${item.request}</span>`]])}</li>`,
+						)}</ul>`
+			}
+		</details>
+		<p class="dim">${counts.total} ${counts.total === 1 ? "interruption" : "interruptions"} recorded: ${counts.approvalRequests} approval ${counts.approvalRequests === 1 ? "request" : "requests"}, ${counts.pending} other ${counts.pending === 1 ? "decision" : "decisions"} asked of you, and ${counts.haltReports} halt ${counts.haltReports === 1 ? "report" : "reports"}.</p>
+		${details([["time you spent on them", shown(counts.time)]])}`;
+	return layout(frame, "home", "Home", body, command(["home"], frame.at), true);
 }
 
 export function flowPage(frame: Frame, flow: FlowProjection): Html {
@@ -156,7 +221,7 @@ export function flowPage(frame: Frame, flow: FlowProjection): Html {
 			<article class="card span-4"><h2>Supervision</h2>${supervisionCard(flow.supervision)}</article>
 		</section>
 		${flow.halts.map(halt => html`<div class="banner banner-bad">${lampMark("red")} ${haltSentence(halt)}${details([["event", eventLink(halt.seq)]])}</div>`)}
-		${flow.waitingOnYou > 0 ? html`<a class="banner" href="${href("/desk", frame.at)}">${lampWith("blue")} ${flow.waitingOnYou} ${flow.waitingOnYou === 1 ? "decision waits" : "decisions wait"} on you at the Desk</a>` : undefined}
+		${flow.needsYou > 0 ? html`<a class="banner" href="${href("/", frame.at)}">${lampMark("blue")} ${headline(flow.needsYou)}: see Home</a>` : undefined}
 		${firstReason(flow.lamp)}
 		${flow.lamp.reasons.length > 1 ? html`<details class="card"><summary class="dim">Every reason the factory's lamp says ${LAMP_TERMS[flow.lamp.color].name} (${flow.lamp.reasons.length})</summary>${reasons(flow.lamp)}</details>` : undefined}
 		<h2 class="section-title">Lanes</h2>
@@ -191,7 +256,7 @@ export function lanePage(frame: Frame, projection: LaneProjection): Html {
 				<h3>Goal</h3>
 				${charter.goal === NOT_RECORDED ? html`<p>The charter has no Goal section.</p>` : html`<div class="md">${markdown(charter.goal)}</div>`}
 				<h3>Success criteria</h3>
-				${line.criteria.length === 0 ? html`<p>The charter numbers no success criteria.</p>` : html`${metNote(line)}<ol class="vcriteria">${line.criteria.map(criterion => criterionBlock(frame, line, criterion, true))}</ol>`}
+				${line.criteria.length === 0 ? html`<p>The charter numbers no success criteria.</p>` : html`${progressStrip(line)}<ol class="vcriteria">${line.criteria.map(criterion => criterionBlock(frame, line, criterion, true))}</ol>`}
 				<h3>Scope</h3>
 				${charter.scope === NOT_RECORDED ? html`<p>The charter has no Scope section.</p>` : html`<div class="md">${markdown(charter.scope)}</div>`}
 			</article>
@@ -253,7 +318,7 @@ export function taskPage(frame: Frame, projection: TaskProjection): Html {
 				${recorded.instructions === NOT_RECORDED ? undefined : html`<details><summary class="faint">Instructions</summary><div class="prose">${recorded.instructions}</div></details>`}
 			</article>`;
 	const body = html`
-		<div class="room-title"><h1>Task ${projection.id}</h1><span class="sub">${lampWith(projection.lamp.color)}</span><span class="sub">${stationChip(projection.station, projection.state)}</span></div>
+		<div class="room-title"><h1>Task ${projection.id}</h1><span class="sub">${lampWith(projection.lamp.color)}</span><span class="sub">${stationChip(projection.station, projection.state, projection.after)}</span></div>
 		<p class="lede">${taskLead(projection)}</p>
 		<section class="grid">
 			${traveler}
@@ -268,6 +333,8 @@ export function taskPage(frame: Frame, projection: TaskProjection): Html {
 					${details([
 						["verified", projection.verified === NOT_RECORDED ? nr() : html`head ${shown(projection.verified.head, head => html`<span class="mono">${head.slice(0, 12)}</span>`)} · ${eventLink(projection.verified.seq, projection.id)}`],
 						["closed", projection.closed === NOT_RECORDED ? nr() : html`${shown(projection.closed.outcome)}${projection.closed.reason === NOT_RECORDED ? "" : `, ${projection.closed.reason}`} · ${eventLink(projection.closed.seq, projection.id)}`],
+						["squash commit on main", projection.after?.kind === "merged on main" ? html`<span class="mono">${projection.after.commit.slice(0, 12)}</span>, pull request #${projection.after.number}` : undefined],
+						["run by hand", projection.after?.kind === "run by hand" ? html`nothing recorded after its submission · ${eventLink(projection.after.seq, projection.id)}` : undefined],
 					])}
 				</article>
 			</div>
@@ -290,7 +357,7 @@ export function taskPage(frame: Frame, projection: TaskProjection): Html {
 					projection.gates.length === 0
 						? html`<p class="dim">No check result recorded.</p>`
 						: html`<article class="card"><table class="mini"><thead><tr><th scope="col">check</th><th scope="col">result</th></tr></thead><tbody>${projection.gates.map(
-								gate => html`<tr><td class="mono">${gate.gate === NOT_RECORDED ? "a check" : gate.gate}</td><td>${gate.result === NOT_RECORDED ? "no result recorded" : html`<span class="result result-${gate.result}">${codeWords("gate.result", gate.result)}</span>`}</td></tr>`,
+								gate => html`<tr><td>${gate.gate === NOT_RECORDED ? "a check" : GATE_TERMS[gate.gate] === undefined ? html`<span class="mono">${gate.gate}</span>` : term(GATE_TERMS[gate.gate] as Term)}</td><td>${gate.result === NOT_RECORDED ? "no result recorded" : html`<span class="result result-${gate.result}">${codeWords("gate.result", gate.result)}</span>`}</td></tr>`,
 							)}</tbody></table>${details([["each result's commit and event", html`<ul class="raw-list">${projection.gates.map(gate => html`<li>${shown(gate.gate)}: ${shown(gate.result)} on <span class="mono">${shown(gate.head, head => head.slice(0, 12))}</span> · ${eventLink(gate.seq, projection.id)}</li>`)}</ul>`]])}</article>`
 				}
 				<h2 class="section-title">${term(STATION_TERMS.Assay)}</h2>
@@ -300,27 +367,6 @@ export function taskPage(frame: Frame, projection: TaskProjection): Html {
 		<details class="card"><summary class="dim">Every event of this task (${projection.events.length}), its verifier's included</summary>
 		<div class="chips">${projection.events.map(event => html`<a class="chip" href="${href("/ledger", event.seq, { task: event.task })}"><span class="num">${event.seq}</span> <span class="${family(event.type)}" title="${event.type}">${eventTerm(event.type).name}</span>${event.task === projection.id ? undefined : html` <span class="dim">${event.task.slice(projection.id.length)}</span>`}</a>`)}</div></details>`;
 	return layout(frame, "task", projection.id, body, command(["task", projection.id], frame.at), false);
-}
-
-export function deskPage(frame: Frame, projection: DeskProjection): Html {
-	const counts = projection.interruptions;
-	const body = html`
-		<div class="room-title"><h1>Desk</h1><span class="sub">${projection.waitingOnYou.length} waiting on you</span></div>
-		<h2 class="section-title">Waiting on you</h2>
-		${projection.waitingOnYou.length === 0 ? html`<div class="empty">Nothing waits on you.</div>` : html`<div class="stack">${projection.waitingOnYou.map(slip => slipCard(frame, slip))}</div>`}
-		<h2 class="section-title">Waiting quietly</h2>
-		${
-			projection.waitingQuietly.length === 0
-				? html`<p class="dim">Nothing.</p>`
-				: html`<ul class="quiet-list">${projection.waitingQuietly.map(
-						item => html`<li><a href="${href(roomPath("task", item.task), frame.at)}">${item.task}</a>: ${item.approver} approved its request until ${item.until}; it is not carried out yet. On ${issueText(item.issue)}.${details([["request", html`<span class="mono">${item.request}</span>`]])}</li>`,
-					)}</ul>`
-		}
-		<h2 class="section-title">Interruptions</h2>
-		<article class="card"><p><span class="big">${counts.total}</span> recorded: ${counts.approvalRequests} approval ${counts.approvalRequests === 1 ? "request" : "requests"}, ${counts.pending} other ${counts.pending === 1 ? "decision" : "decisions"} asked of you, and ${counts.haltReports} halt ${counts.haltReports === 1 ? "report" : "reports"}.</p>
-			${details([["time you spent on them", shown(counts.time)]])}
-		</article>`;
-	return layout(frame, "desk", "Desk", body, command(["desk"], frame.at), true);
 }
 
 export function ledgerPage(frame: Frame, projection: LedgerProjection): Html {
@@ -458,7 +504,7 @@ export function missingLogPage(frame: Frame, room: Room): Html {
 }
 
 export function errorPage(frame: Frame, title: string, message: string): Html {
-	return layout(frame, "vision", title, html`<div class="room-title"><h1>${title}</h1></div><div class="empty">${message}</div>`, command(["vision"], frame.at), false);
+	return layout(frame, "home", title, html`<div class="room-title"><h1>${title}</h1></div><div class="empty">${message}</div>`, command(["home"], frame.at), false);
 }
 
 /** The factory's lamp as an icon: its shape and colour. */
@@ -478,8 +524,8 @@ export function faviconSvg(color: LampColor | undefined): string {
 
 function layout(frame: Frame, room: Room, title: string, body: Html, footer: string, refresh: boolean): Html {
 	const flow = frame.flow;
-	// A state that can't be read is off normal, never idle (L-0003).
-	const color: LampColor | undefined = flow?.lamp.color ?? (frame.fault === undefined ? undefined : "amber");
+	// A state that can't be read needs the approver (decision 0008 §1): blue, never idle (L-0003).
+	const color: LampColor | undefined = flow?.lamp.color ?? (frame.fault === undefined ? undefined : "blue");
 	const live = refresh && frame.at === undefined;
 	return html`<!doctype html>
 <html lang="en">
@@ -506,9 +552,10 @@ ${live ? html`<meta http-equiv="refresh" content="${REFRESH_SECONDS}">` : undefi
 
 function statusLine(frame: Frame): Html {
 	const flow = frame.flow;
-	if (flow === undefined) return frame.fault === undefined ? html`<span class="pill">no event log</span>` : html`<span class="pill pill-fault">${lampMark("amber")} state not read</span>`;
+	if (flow === undefined) return frame.fault === undefined ? html`<span class="pill">no event log</span>` : html`<span class="pill pill-fault">${lampMark("blue")} state not read</span>`;
 	const { log } = flow;
 	return html`
+		${flow.needsYou === 0 ? undefined : html`<a class="pill pill-needs" href="${href("/", frame.at)}">${lampMark("blue")} ${headline(flow.needsYou)}</a>`}
 		${flow.halts.length === 0 ? html`<span class="pill">No halt</span>` : html`<span class="pill pill-halted">${lampMark("red")} HALTED · ${flow.halts.map(halt => scopeWords(halt.scope)).join(", ")}</span>`}
 		<span class="${log.at < log.head ? "replay" : ""}">${log.at < log.head ? html`replay · as of event ${log.at} of ${log.head} · <a href="/">live</a>` : `${log.at} events`}</span>
 		${log.chain.ok ? html`<abbr class="chain-ok" title="${RECORD_INTACT.definition}">${RECORD_INTACT.name}</abbr>` : html`<abbr class="chain-broken" title="The event log's hash chain doesn't verify: an event was changed or removed. The Ledger says where.">Record broken at event ${log.chain.seq}</abbr>`}`;
@@ -516,11 +563,12 @@ function statusLine(frame: Frame): Html {
 
 function laneCard(frame: Frame, line: LaneLine, stations: readonly StationColumn[]): Html {
 	const laneLink = html`<a class="lane-id" href="${href(roomPath("lane", line.id), frame.at)}">${line.id}</a>`;
-	const money = html`<meter class="gauge mini" min="0" max="${line.budget.total.nanoUsd}" value="${line.budget.spent.nanoUsd}" title="recorded spend"></meter><span class="num" title="Recorded spend: what the model proxy recorded as spent">${usd(line.budget.spent.nanoUsd)} of ${usd(line.budget.total.nanoUsd)} spent</span>`;
+	const money = html`<meter class="gauge mini" min="0" max="${line.budget.total.nanoUsd}" value="${line.budget.spent.nanoUsd}" title="recorded spend"></meter><span class="num" title="Recorded spend: what the model proxy recorded as spent">recorded spend ${usd(line.budget.spent.nanoUsd)} of ${usd(line.budget.total.nanoUsd)}</span>`;
 	if (line.quiet) {
 		return html`<article class="lane-folded">${lampWith(line.lamp.color)} ${laneLink} <span>${titleOf(line)}</span><span class="push">${money}</span></article>`;
 	}
-	const off = line.tasks.filter(tag => tag.station === OFF_THE_LINE || tag.station === NOT_RECORDED);
+	// A hand run nothing followed after it submitted is on no station: nothing says where its pull request went.
+	const off = line.tasks.filter(tag => tag.station === OFF_THE_LINE || tag.station === NOT_RECORDED || tag.after?.kind === "run by hand");
 	return html`<article class="card lane">
 		<header class="lane-head">${lampWith(line.lamp.color)} ${laneLink} <span class="lane-title">${titleOf(line)}</span>${line.priority === NOT_RECORDED ? undefined : html` <span class="chip">priority ${line.priority}</span>`}${line.status === NOT_RECORDED ? undefined : html` <span class="chip">${line.status}</span>`}
 			<span class="push">${money}<span>${line.window === NOT_RECORDED ? "no wall-clock window" : `${line.window.daysLeft} days left`}</span></span></header>
@@ -535,7 +583,7 @@ function laneCard(frame: Frame, line: LaneLine, stations: readonly StationColumn
 const TAGS_UNDER_A_STATION = 2;
 
 function laneStations(frame: Frame, line: LaneLine, stations: readonly StationColumn[]): Html {
-	const at = (column: StationColumn): readonly TaskTag[] => line.tasks.filter(tag => tag.station === column.station);
+	const at = (column: StationColumn): readonly TaskTag[] => line.tasks.filter(tag => tag.station === column.station && tag.after?.kind !== "run by hand");
 	const crowded = stations.some(column => at(column).length > TAGS_UNDER_A_STATION);
 	const rail = html`<ol class="rail">${stations.map(column => {
 		const tags = at(column);
@@ -582,9 +630,9 @@ function taskTag(frame: Frame, tag: TaskTag, withStation: boolean): Html {
  * what its state adds that the name doesn't already say.
  */
 function where(tag: TaskTag): Html {
-	const station = term(stationTerm(tag.station, tag.state) ?? NEVER_RECORDED);
+	const station = term(stationTerm(tag.station, tag.state, tag.after) ?? NEVER_RECORDED);
 	const state = tag.state;
-	if (state === NOT_RECORDED) return station;
+	if (state === NOT_RECORDED || tag.after !== null) return station;
 	const detail =
 		state.state === "held"
 			? codeWords("task.held", state.code)
@@ -595,27 +643,6 @@ function where(tag: TaskTag): Html {
 					: undefined;
 	return detail === undefined ? station : html`${station} · ${detail}`;
 }
-
-/** A lane on the Vision: its charter's criteria, each with its status and the work linked to it. */
-function visionLane(frame: Frame, line: LaneLine, withHead: boolean): Html {
-	return html`<article class="paper charter-card">
-		${
-			withHead
-				? html`<header class="charter-head">
-			<span class="charter-lamp">${lampWith(line.lamp.color)}</span>
-			<a class="charter-id" href="${href(roomPath("lane", line.id), frame.at)}">${line.id}</a>
-			<h2><a href="${href(roomPath("lane", line.id), frame.at)}">${titleOf(line)}</a></h2>
-			<span class="charter-meta">${[line.priority === NOT_RECORDED ? undefined : `priority ${line.priority}`, line.status === NOT_RECORDED ? undefined : line.status, line.window === NOT_RECORDED ? "no wall-clock window" : `${line.window.daysLeft} days left`, `${usd(line.budget.spent.nanoUsd)} of ${usd(line.budget.total.nanoUsd)} spent`].filter(part => part !== undefined).join(" · ")}</span>
-		</header>`
-				: undefined
-		}
-		${progressStrip(line)}
-		${line.criteria.length === 0 ? html`<p class="faint">The charter numbers no success criteria.</p>` : html`<ol class="vcriteria">${line.criteria.map(criterion => criterionBlock(frame, line, criterion, false))}</ol>`}
-		${line.upkeep.length === 0 ? undefined : html`<p class="faint upkeep">Upkeep, serving no criterion: ${line.upkeep.map(id => html`<a class="mono" href="${href(roomPath("task", id), frame.at)}">${id}</a> `)}</p>`}
-		${line.servesNotRecorded.length === 0 ? undefined : html`<p class="faint upkeep">Recorded before tasks named the criteria they serve: ${line.servesNotRecorded.map(id => html`<a class="mono" href="${href(roomPath("task", id), frame.at)}">${id}</a> `)}</p>`}
-	</article>`;
-}
-
 /** In a replay, what replay doesn't move (decision 0005 §1): the checkout's files and main's history are as they are now. */
 function checkoutNow(log: LogPosition): Html | undefined {
 	return log.at < log.head ? html`<p class="dim replay-note">Replay: charters, decisions and main's history are as in the checkout now, not as of event ${log.at}.</p>` : undefined;
@@ -757,25 +784,84 @@ function verificationCard(taskId: string, verification: VerificationView): Html 
 	</article>`;
 }
 
-function slipCard(frame: Frame, slip: DecisionSlip): Html {
-	if (slip.kind === "approval") {
-		return html`<article class="paper slip">
-			<h3>Approve: ${slip.action}?</h3>
-			<p class="faint">Asked for <a href="${href(roomPath("task", slip.task), frame.at)}">${slip.task}</a> in ${slip.lane}, ${time(slip.ts)}.</p>
-			<p>The request's own text, its decision, options, recommendation and evidence, is on ${issueText(slip.issue)}, not in the log.</p>
-			<div class="label">reply on the issue</div>${slip.replies.map(reply => html`<code class="reply">${reply}</code>`)}
-			<div class="slip-foot"><span>${issueText(slip.issue)}</span><span>no expiry until granted</span>${slip.cites.length > 0 ? html`<span>it cites ${slip.cites.length} earlier refused ${slip.cites.length === 1 ? "request" : "requests"}</span>` : undefined}</div>
-			${details([
-				["request", html`<span class="mono">${slip.request}</span>`],
-				["asked at", eventLink(slip.seq, slip.task)],
-				["decision, options, recommendation, evidence", shown(slip.decision)],
-				["cites", slip.cites.length === 0 ? undefined : html`<span class="mono">${slip.cites.join(", ")}</span>`],
-			])}
-		</article>`;
+/** One thing that needs the approver: its sentence first, then what answers it, the raw facts folded. */
+function needsCard(frame: Frame, item: NeedsYouItem): Html {
+	const lead = needsYouSentence(item);
+	switch (item.kind) {
+		case "approval":
+			return approvalCard(frame, item, lead);
+		case "interruption":
+			return interruptionCard(frame, item, lead);
+		case "review":
+			return html`<article class="paper slip">
+				<h3>${lead}</h3>
+				<p><a href="${href(roomPath("task", item.task), frame.at)}">${item.title === NOT_RECORDED ? item.task : item.title}</a> <span class="faint">${item.task}${item.lane === NOT_RECORDED ? "" : ` · ${item.lane}`}</span></p>
+				<div class="slip-foot"><span>${item.met === NOT_RECORDED ? "No verdict is recorded." : `${item.met.met} of ${item.met.of} criteria met`}</span><span>${item.budget === NOT_RECORDED ? "Its budget is not known." : `recorded spend ${usd(item.budget.spent.nanoUsd)} of ${usd(item.budget.total.nanoUsd)}`}</span><span>verified ${time(item.ts)}</span></div>
+				${details([
+					["verified at", eventLink(item.seq, item.task)],
+					["criteria met", item.met === NOT_RECORDED ? nr() : undefined],
+					["budget", item.budget === NOT_RECORDED ? nr() : undefined],
+				])}
+			</article>`;
+		case "halt":
+			return html`<article class="paper slip slip-red">
+				<h3>${lead}</h3>
+				<p class="faint">Raised by ${item.by}${item.reason === "" ? "." : html`: “${item.reason}”`} The <a href="${href("/stop", frame.at)}">Stop page</a> shows what it stopped.</p>
+				${details([["as recorded", html`<span class="mono">${item.scope}</span>`], ["raised at", eventLink(item.seq)]])}
+			</article>`;
+		case "held":
+			return html`<article class="paper slip">
+				<h3>${lead}</h3>
+				<p><a href="${href(roomPath("task", item.task), frame.at)}">${item.title === NOT_RECORDED ? item.task : item.title}</a> <span class="faint">held ${time(item.ts)}</span></p>
+				${details([["as recorded", html`<span class="mono">task.held: ${item.code}</span>`], ["held at", eventLink(item.seq, item.task)]])}
+			</article>`;
+		case "lane_built":
+			return html`<article class="paper slip">
+				<h3>${lead}</h3>
+				<p><a href="${href(roomPath("lane", item.lane), frame.at)}">Its criteria, and the work behind each</a>. Closing it is setting <code>status: closed</code> in its charter.</p>
+			</article>`;
+		case "budget_spent":
+			return html`<article class="paper slip slip-red">
+				<h3>${lead}</h3>
+				<p class="faint">Recorded spend ${usd(item.budget.spent.nanoUsd)} of ${usd(item.budget.total.nanoUsd)}; ${count(item.budget.spent.tokens)} of ${count(item.budget.total.tokens)} tokens. Only an approver can raise a budget.</p>
+				${item.scope === "factory" ? undefined : html`<p><a href="${href(roomPath("lane", item.scope.slice("lane:".length)), frame.at)}">The lane's page</a></p>`}
+			</article>`;
+		case "window":
+			return html`<article class="paper slip slip-red">
+				<h3>${lead}</h3>
+				${details([["window", item.window === NOT_RECORDED ? nr() : `${item.window.start} to ${item.window.closes}, ${item.window.weeks} weeks`], ["scope", html`<span class="mono">${item.scope}</span>`]])}
+			</article>`;
+		case "chain_broken":
+			return html`<article class="paper slip slip-red">
+				<h3>${lead}</h3>
+				<p>The <a href="${href("/ledger", item.seq)}">Ledger</a> shows the log up to that event.</p>
+				${details([["as recorded", item.reason]])}
+			</article>`;
 	}
+}
+
+function approvalCard(frame: Frame, slip: ApprovalSlip, lead: string): Html {
 	return html`<article class="paper slip">
-		<h3>${slip.decision === NOT_RECORDED ? "A decision is asked of you" : slip.decision}</h3>
-		<p class="faint">${sentenceCase(codeWords("interruption.pending", slip.category))}. Raised ${time(slip.ts)}.</p>
+		<h3>${lead}</h3>
+		<p class="faint">Asked for <a href="${href(roomPath("task", slip.task), frame.at)}">${slip.task}</a> in ${slip.lane}, ${time(slip.ts)}.</p>
+		<p>The request's own text, its decision, options, recommendation and evidence, is on ${issueText(slip.issue)}, not in the log.</p>
+		<div class="label">reply on the issue</div>${slip.replies.map(reply => html`<code class="reply">${reply}</code>`)}
+		<div class="slip-foot"><span>${issueText(slip.issue)}</span><span>no expiry until granted</span>${slip.cites.length > 0 ? html`<span>it cites ${slip.cites.length} earlier refused ${slip.cites.length === 1 ? "request" : "requests"}</span>` : undefined}</div>
+		${details([
+			["request", html`<span class="mono">${slip.request}</span>`],
+			["asked at", eventLink(slip.seq, slip.task)],
+			["decision, options, recommendation, evidence", shown(slip.decision)],
+			["cites", slip.cites.length === 0 ? undefined : html`<span class="mono">${slip.cites.join(", ")}</span>`],
+		])}
+	</article>`;
+}
+
+/** An interruption as a slip: its decision, options and recommendation, and for a budget hold the tasks it holds. */
+function interruptionCard(frame: Frame, slip: InterruptionSlip, lead: string): Html {
+	return html`<article class="paper slip">
+		<h3>${lead}</h3>
+		<p class="faint">${slip.decision === NOT_RECORDED || slip.decision === lead ? sentenceCase(codeWords("interruption.pending", slip.category)) : slip.decision}. Raised ${time(slip.ts)}.</p>
+		${slip.held.length === 0 ? undefined : html`<div class="label">held</div><ul>${slip.held.map(task => html`<li><a href="${href(roomPath("task", task.task), frame.at)}">${task.task}</a>${task.title === NOT_RECORDED ? undefined : html` ${task.title}`} <span class="faint">since ${time(task.ts)}</span></li>`)}</ul>`}
 		<div class="label">options</div>${slip.options === NOT_RECORDED ? html`<p>None are recorded.</p>` : html`<ol>${slip.options.map(option => html`<li>${option}</li>`)}</ol>`}
 		<div class="label">recommendation</div><div>${slip.recommendation === NOT_RECORDED ? "None is recorded." : slip.recommendation}</div>
 		<div class="label">reply</div><div>Nothing reads a reply to an interruption yet.</div>
@@ -783,6 +869,7 @@ function slipCard(frame: Frame, slip: DecisionSlip): Html {
 		${details([
 			["evidence", slip.evidence === NOT_RECORDED ? nr() : html`<pre class="evidence">${evidenceText(slip.evidence)}</pre>`],
 			["category", html`<span class="mono">${shown(slip.category)}</span>`],
+			["reference", html`<span class="mono">${shown(slip.reference)}</span>`],
 			["decision", slip.decision === NOT_RECORDED ? nr() : undefined],
 			["options", slip.options === NOT_RECORDED ? nr() : undefined],
 			["recommendation", slip.recommendation === NOT_RECORDED ? nr() : undefined],
@@ -790,7 +877,19 @@ function slipCard(frame: Frame, slip: DecisionSlip): Html {
 			["reply", shown(slip.replies)],
 			["expires", shown(slip.expires)],
 			["raised at", eventLink(slip.seq)],
+			["each hold", slip.held.length === 0 ? undefined : html`${slip.held.map(task => html`${task.task}: ${eventLink(task.seq, task.task)} `)}`],
 		])}
+	</article>`;
+}
+
+/** An open lane as one row of Home: criteria built of the total with a bar, those still open, spend and days left. */
+function laneRow(frame: Frame, row: LaneRow): Html {
+	return html`<article class="card lane-row">
+		<div class="lane-row-head">${lampWith(row.lamp.color)} <a class="lane-row-title" href="${href(roomPath("lane", row.id), frame.at)}">${row.title === NOT_RECORDED ? row.id : row.title}</a> <span class="mono dim">${row.id}</span>
+			<span class="push"><span class="num">${term({ name: "recorded spend", definition: "What the model proxy recorded as spent; spend made outside it is not counted." })} ${usd(row.budget.spent.nanoUsd)} of ${usd(row.budget.total.nanoUsd)}</span><span>${row.window === NOT_RECORDED ? "no wall-clock window" : `${row.window.daysLeft} days left`}</span></span></div>
+		<div class="lane-row-progress"><meter class="gauge mini" min="0" max="${Math.max(row.criteria, 1)}" value="${row.built}" title="criteria built"></meter><span>${row.built} of ${row.criteria} criteria ${term({ ...CRITERION_TERMS.built, name: "built" })}</span></div>
+		${firstReasonLine(row.lamp)}
+		${row.open.length === 0 ? undefined : html`<p class="dim lane-row-open">Still open: ${row.open.map((criterion, index) => html`${index === 0 ? undefined : " · "}${criterion.number}. ${new Html(inline(criterion.title))}`)}</p>`}
 	</article>`;
 }
 
@@ -908,8 +1007,15 @@ function titleOf(line: LaneLine): string {
 	return line.title === NOT_RECORDED ? line.id : line.title;
 }
 
-function stationChip(station: Recorded<string>, state: Recorded<TaskState>): Html {
-	const entry = stationTerm(station as Recorded<typeof OFF_THE_LINE>, state) ?? NEVER_RECORDED;
+/** A light's first reason of its colour as one line, as the Flow shows a lane's; nothing for an idle light. */
+function firstReasonLine(lamp: Lamp): Fragment {
+	if (lamp.color === "white") return undefined;
+	const reason = lamp.reasons.find(candidate => candidate.color === lamp.color);
+	return reason === undefined ? undefined : html`<p class="lane-row-reason">${lampMark(reason.color)} ${reason.text}</p>`;
+}
+
+function stationChip(station: Recorded<string>, state: Recorded<TaskState>, after: TaskAfter = null): Html {
+	const entry = stationTerm(station as Recorded<typeof OFF_THE_LINE>, state, after) ?? NEVER_RECORDED;
 	return html`<span class="chip">${term(entry)}</span>`;
 }
 
@@ -923,9 +1029,12 @@ function issueText(issue: number): string {
 	return `approvals issue #${issue}`;
 }
 
-/** The reason that lights the lamp, the first of its colour, on one line, its raw fact and event folded. */
+/**
+ * The reason that lights the lamp, the first of its colour, on one line, its raw fact and event folded.
+ * Blue's one reason is that something needs the approver, which the banner linking to Home says.
+ */
 function firstReason(lamp: Lamp): Fragment {
-	if (lamp.color === "white" || lamp.color === "green") return undefined;
+	if (lamp.color === "white" || lamp.color === "green" || lamp.color === "blue") return undefined;
 	const reason = lamp.reasons.find(candidate => candidate.color === lamp.color);
 	if (reason === undefined) return undefined;
 	return html`<div class="banner reason-line">${lampMark(reason.color)}<span>${reason.text}</span>${details([

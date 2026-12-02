@@ -124,7 +124,7 @@ describe("the phrasebook", () => {
 		expect(eventSentence(event("model.call", { cost_nano_usd: 390_000_000 }))).toBe("t-1: a model call; recorded spend $0.39.");
 	});
 
-	test("calls a lamp idle only when nothing is under way, refused, held or waiting on a decision", () => {
-		expect(LAMP_TERMS.white).toEqual({ name: "Idle", definition: "No work is under way here, and nothing is refused, held or asks you to decide." });
+	test("calls a lamp idle only when nothing is under way, refused, held or needs you", () => {
+		expect(LAMP_TERMS.white).toEqual({ name: "Idle", definition: "No work is under way here, nothing is refused or held, and nothing needs you." });
 	});
 });

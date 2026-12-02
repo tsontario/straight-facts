@@ -119,6 +119,7 @@ The surfaces show these stations, and the lamps below, by the plain names of [de
 
 - The Vision, the console's home, shows every lane by what its charter asks: each success criterion with the work linked to it, and how far that work has come (§6). Work that serves no criterion is listed apart, as upkeep.
 - The Flow, first drawn as the Floor, shows every lane by flow: which task is at which station, and which of them needs the approver. A lane's own screen shows its charter, with each criterion as the Vision shows it, beside its lamp, budget and tasks.
+  - Since [decision 0008](0008-console-briefing.md) §4, Home is the console's home and the Vision's view of each lane is on the lane's own screen.
 
   Value is verified progress on criteria (L-0033 §1). So a merged pull request counts for nothing until a criterion is shown to be met, and neither surface says that (§6).
 
@@ -142,6 +143,7 @@ The surfaces show these stations, and the lamps below, by the plain names of [de
 | Red | stopped: a halt, a tripped breaker, a spent budget |
 
 - Blue means "needs the approver" and nothing else. It is lit only for the four reasons of L-0032 §2.
+  - Amended by [decision 0008](0008-console-briefing.md) §2: blue is lit exactly when Home's Needs you list isn't empty, and the header, page title and icon follow it.
 - A refusal lights amber until the task gets past it: a later submission, approval request or verdict, or, for a launch refused, a sandbox of the same session starting. A refusal that blocks the task stays lit. The task's page and the ledger keep every refusal.
 
 **Quiet lanes fold.** A lane where nothing needs the approver and nothing is off normal is drawn as one line of text.
@@ -150,18 +152,22 @@ The surfaces show these stations, and the lamps below, by the plain names of [de
 
 | Room | Shows | Command | What it needs |
 |---|---|---|---|
-| Vision | every lane by its charter: each success criterion with its status and the work linked to it, merged pull requests linked to nothing, and links that name nothing (§6) | `factctl vision` | The log, the charters and decisions, and `main`'s history in the checkout. |
+| Vision (replaced by Home, [decision 0008](0008-console-briefing.md) §4) | every lane by its charter: each success criterion with its status and the work linked to it, merged pull requests linked to nothing, and links that name nothing (§6) | `factctl vision` | The log, the charters and decisions, and `main`'s history in the checkout. |
 | Flow | every lane as a line, and the factory's halt state, budgets and supervision ([L-0037](../../laws/L-0037-bootstrap-supervision.md)) | `factctl flow` | Budgets, halts and sessions: today. Tasks at stations: lane-0002. |
 | Lane | the charter, each criterion as the Vision shows it, the budget, the breaker | `factctl lane <id>` | Charter and budget: today. Breaker state: not recorded. |
 | Task | the traveler, and the session while it runs | `factctl task <id>` | Sessions, model calls and submissions: today. The rest: lane-0002. |
-| Desk | what waits on the approver, each as a full decision slip, and what waits quietly | `factctl desk` | `interruption.pending`: today. Approval requests: step 6b. |
+| Desk (replaced by Home, [decision 0008](0008-console-briefing.md) §4) | what waits on the approver, each as a full decision slip, and what waits quietly | `factctl desk` | `interruption.pending`: today. Approval requests: step 6b. |
 | Stop | the scope, what it will stop, the reason, and what a stop looks like afterwards | `factctl halt` | Today. |
 | Ledger | the event log, filtered, with the result of verifying its chain | `factctl ledger` | Today. |
 | Rulebook | every law with its enforcement state, the five laws L-0037 waits on, amendments and decisions | `factctl rules` | Today, from git. |
 
+Home replaces the Vision and the Desk at `/`, and `factctl home` replaces `factctl vision` and `factctl desk` ([decision 0008](0008-console-briefing.md) §4). The Vision's view of each lane, criterion by criterion, is on the lane's own screen.
+
 The design names three later rooms and does not design them: the plant (images, pins and gateways), the proving ground (evaluation suites and experiments), and the library (shared memory).
 
 ### 5. The Desk and attention
+
+Since [decision 0008](0008-console-briefing.md) §1, the Desk's lists are on Home: what waits on the approver in its Needs you list, and what waits quietly in a fold.
 
 - **Two lists.**
   - "Waiting on you" holds the interruptions recorded under L-0032 §2. Each is drawn as a slip with the decision, the options, the factory's recommendation and the evidence (L-0032 §3), and the date it expires.
@@ -174,6 +180,7 @@ The design names three later rooms and does not design them: the plant (images, 
 Open question 5 asked how a task names the lane criterion it serves, and who records a criterion as shown. The approver settled it on 2026-12-01.
 
 - **The home view is the Vision:** lane, then success criterion, then the work. The Floor stays as a room, renamed the Flow.
+  - Since [decision 0008](0008-console-briefing.md) §1 and §4, the home view is Home, a briefing; lane, criterion and work are on each lane's own screen.
 - **Links live on the work itself.**
   - A task file may give `serves = [2, 4]`: the numbers of its lane's success criteria, as the numbered items of the charter's Success criteria section number them. `record` refuses any other number with `unknown_criterion`. `task.recorded` records the list, empty when the file gives none, and such a task is upkeep. A task recorded before `serves` was recorded is shown apart, its serves "not recorded", and never as upkeep.
   - The control plane ends the body of each pull request it publishes for a task with a `Serves: <lane> #<n>` line for each of them. It drops any line of the agent's own that starts `Serves:` or `Builds:`, counting a lone carriage return as a line break: only the approver's record links a task's work to a criterion. A body the agent leaves inside an open code fence has it closed first, so the lines aren't quoted.

@@ -2,7 +2,7 @@ import { describeAction, parseAction } from "../approvals/requests";
 import type { LoggedEvent } from "../event-log/event-log";
 import type { TaskState } from "../orchestrator/state";
 import { isRecord } from "../util/guards";
-import { NOT_RECORDED, OFF_THE_LINE, type CriterionStatus, type LampColor, type Recorded, type Station, type TaskProjection, type TaskStation } from "./types";
+import { NOT_RECORDED, OFF_THE_LINE, type BudgetGauge, type CriterionStatus, type LampColor, type NeedsYouItem, type Recorded, type Station, type TaskAfter, type TaskProjection, type TaskStation } from "./types";
 
 /**
  * The phrasebook (decision 0008 §2): the plain words both surfaces use for what the log
@@ -32,8 +32,35 @@ export const STATION_TERMS: Readonly<Record<TaskStation, Term>> = {
 /** A held task waits where it was, but is shown as held: it waits on a halt or a budget, not on its turn. */
 export const HELD_TERM: Term = { name: "Held", definition: "Waiting on a halt to be lifted or on budget to free up before it can go on." };
 
-/** A task's station as a newcomer reads it: held when its state is held. */
-export function stationTerm(station: Recorded<TaskStation>, state: Recorded<TaskState>): Term | undefined {
+/** The required checks the orchestrator waits on (decision 0007 §4), by the names the log records. */
+export const GATE_TERMS: Readonly<Record<string, Term>> = {
+	checks: { name: "CI checks", definition: "The repository's required GitHub checks." },
+	"secret-scan": { name: "secret scan", definition: "The scan of a task's pull request for secrets and personal data." },
+	"gate-list": { name: "list of checks", definition: "Working out which checks a task's kind needs before any of them can be waited on." },
+};
+
+/** A required check as the subject of a sentence: "its CI checks", "its secret scan", or "its <name> check" for one the phrasebook doesn't know. */
+export function gateWords(gate: string | undefined): string {
+	if (gate === undefined || gate === NOT_RECORDED) return "a required check";
+	return `its ${GATE_TERMS[gate]?.name ?? `${gate} check`}`;
+}
+
+/** A task run by hand, before the orchestrator, that submitted: nothing follows its pull request after that. */
+export const HAND_RUN_TERM: Term = { name: "Run by hand", definition: "Hand runs predate the orchestrator, which follows only the tasks it runs: nothing records what happened to a hand run's pull request after it was submitted." };
+
+/** A task whose pull request's squash commit is on main, whether or not the log records the merge. */
+export const MERGED_ON_MAIN_TERM: Term = { name: "Merged", definition: "Its pull request's squash commit is on main's first-parent history." };
+
+/** What main's history or the log says of a task that its state doesn't, as every surface names it. */
+export function afterTerm(after: TaskAfter): Term | undefined {
+	if (after === null) return undefined;
+	return after.kind === "merged on main" ? MERGED_ON_MAIN_TERM : { name: "Run by hand: nothing recorded after submission", definition: HAND_RUN_TERM.definition };
+}
+
+/** A task's station as a newcomer reads it: merged or run by hand as `after` says, held when its state is held. */
+export function stationTerm(station: Recorded<TaskStation>, state: Recorded<TaskState>, after: TaskAfter = null): Term | undefined {
+	const shown = afterTerm(after);
+	if (shown !== undefined) return shown;
 	if (state !== NOT_RECORDED && state.state === "held") return HELD_TERM;
 	return station === NOT_RECORDED ? undefined : STATION_TERMS[station];
 }
@@ -43,9 +70,9 @@ export const STATION_ORDER: readonly Station[] = ["Orders", "Cells", "Gates", "A
 
 /** Each lamp's plain name and meaning: colour is never the only signal. */
 export const LAMP_TERMS: Readonly<Record<LampColor, Term>> = {
-	white: { name: "Idle", definition: "No work is under way here, and nothing is refused, held or asks you to decide." },
+	white: { name: "Idle", definition: "No work is under way here, nothing is refused or held, and nothing needs you." },
 	green: { name: "Running", definition: "Work is under way, and nothing is wrong." },
-	blue: { name: "Needs you", definition: "Something waits on the approver's decision." },
+	blue: { name: "Needs you", definition: "Something on Home's Needs you list waits on the approver." },
 	amber: { name: "Hit a problem", definition: "Something was refused or failed, and the work hasn't got past it yet." },
 	red: { name: "Stopped", definition: "A halt, a spent budget or a closed window stops work here." },
 };
@@ -443,7 +470,7 @@ export const EVENT_TERMS: Readonly<Record<string, EventTerm>> = {
 		sentence: e => (str(e, "outcome") === "merged" ? `${who(e)} was closed: its pull request was merged.` : `${who(e)} was closed without being done: ${code(e, "reason")}.`),
 	},
 	"task.run_ended": { name: "Hand run ended", definition: "A task run by hand, before the orchestrator, ended.", sentence: e => `${who(e)}: a hand run ended: ${code(e, "reason")}.` },
-	"gate.result": { name: "Check result", definition: "A required check on a task's pull request finished.", sentence: e => `${who(e)}: the ${str(e, "gate") ?? "required"} check ${code(e, "result")}.` },
+	"gate.result": { name: "Check result", definition: "A required check on a task's pull request finished.", sentence: e => `${who(e)}: ${gateWords(str(e, "gate"))} ${code(e, "result")}.` },
 	"verification.started": { name: "Verification started", definition: "An independent verifier started judging a task's work.", sentence: e => `${who(e)}: ${numbered(e, "verification", "verification")} started.` },
 	"verification.run": {
 		name: "Verifier ran a command",
@@ -531,6 +558,108 @@ export function eventTerm(type: string): Term {
 }
 
 /**
+ * The event types Home's Recently lists (decision 0008 §1): a task's lifecycle; its work submitted, its pull
+ * request merged, closed or in conflict with main; check results; verdicts; approvals; interruptions; halts.
+ * Never model calls, sandboxes, reserved actions, pushes or the commands a verifier runs.
+ */
+export const NOTABLE_TYPES: readonly string[] = [
+	"task.refused",
+	"task.recorded",
+	"task.session_started",
+	"task.session_ended",
+	"task.held",
+	"task.closed",
+	"task.run_ended",
+	"task.verified",
+	"change.submitted",
+	"change.merged",
+	"change.closed",
+	"change.conflicted",
+	"gate.result",
+	"verification.verdict",
+	"approval.request_refused",
+	"approval.requested",
+	"approval.granted",
+	"approval.refused",
+	"approval.withdrawn",
+	"approval.blocked",
+	"interruption.pending",
+	"images.cleared",
+	"halt.reported",
+	"halt.raised",
+	"halt.lifted",
+];
+
+/** Home's headline: how many things need the approver. */
+export function headline(count: number): string {
+	return count === 0 ? "Nothing needs you" : `${count} ${count === 1 ? "thing needs" : "things need"} you`;
+}
+
+/** How long something has been where it is, in the largest two units that say it: "4 minutes", "2 hours 5 minutes", "3 days 1 hour". */
+export function elapsedWords(ms: number): string {
+	const minutes = Math.floor(ms / 60_000);
+	const unit = (count: number, word: string): string => `${count} ${word}${count === 1 ? "" : "s"}`;
+	if (minutes < 1) return "less than a minute";
+	if (minutes < 60) return unit(minutes, "minute");
+	const hours = Math.floor(minutes / 60);
+	if (hours < 24) return minutes % 60 === 0 ? unit(hours, "hour") : `${unit(hours, "hour")} ${unit(minutes % 60, "minute")}`;
+	const days = Math.floor(hours / 24);
+	return hours % 24 === 0 ? unit(days, "day") : `${unit(days, "day")} ${unit(hours % 24, "hour")}`;
+}
+
+/** What the note under Waiting to start says: the log records no orchestrator starting or stopping, so Home says nothing of whether one runs. */
+export const QUEUED_NOTE = "Queued tasks start when the orchestrator runs (bun src/orchestrator/cli.ts start).";
+
+/** What a log or checkout that can't be read means for the approver: it needs them, and nothing else can be shown. */
+export function unreadableWords(part: "log" | "checkout"): string {
+	return part === "log" ? "The event log can't be read, so nothing the factory recorded can be shown." : "The checkout can't be read, so no charter, law or decision can be shown.";
+}
+
+/** Whose budget or window a scope's is: the factory's, or a lane's by its title. */
+function whose(scope: string, title: Recorded<string>): string {
+	if (scope === "factory") return "The factory's";
+	return `The ${title === NOT_RECORDED ? scopeWords(scope) : `${title} lane`}'s`;
+}
+
+/** Which part of a spent budget is spent: its money, its tokens, or both. */
+function spentWords(budget: BudgetGauge): string {
+	const money = budget.remaining.nanoUsd <= 0;
+	const tokens = budget.remaining.tokens <= 0;
+	return money && tokens ? "money and token budget are" : money ? "money budget is" : "token budget is";
+}
+
+/**
+ * One thing that needs the approver, as the sentence that leads its item on Home and in `factctl home`.
+ * What it shows besides, the title, the criteria met and the spend, each surface draws from the item.
+ */
+export function needsYouSentence(item: NeedsYouItem): string {
+	switch (item.kind) {
+		case "review":
+			return `${sentenceCase(item.pullRequest === NOT_RECORDED ? `the pull request of ${item.task}` : pullRequestWords(item.pullRequest))} is verified and awaits your review.`;
+		case "approval":
+			return `${item.task} asks you to approve: ${item.action}.`;
+		case "interruption":
+			return item.category === "budget_hold"
+				? `${whose(item.reference === NOT_RECORDED ? "factory" : item.reference, NOT_RECORDED)} budget can't cover the next session of ${item.held.length === 1 ? "a task, which is" : `${item.held.length} tasks, which are`} held until an approver decides.`
+				: `You are asked to decide: ${codeWords("interruption.pending", item.category)}.`;
+		case "halt":
+			return `A halt of ${scopeWords(item.scope)} is in force, since ${localTime(item.ts)}. It is lifted on the approval channel: reply /lift on its approvals issue.`;
+		case "held":
+			return `${item.task} is held: ${codeWords("task.held", item.code)}. Only an approver can raise the budget.`;
+		case "lane_built":
+			return `${item.title === NOT_RECORDED ? item.lane : item.title}: all ${item.criteria} criteria built. Close the lane once you've checked they're met.`;
+		case "budget_spent":
+			return `${whose(item.scope, item.title)} ${spentWords(item.budget)} spent.`;
+		case "window":
+			return item.window === NOT_RECORDED
+				? `${whose(item.scope, item.title)} wall-clock window is not given, so every task for it is refused.`
+				: `${whose(item.scope, item.title)} wall-clock window closed on ${item.window.closes}, so every task for it is refused.`;
+		case "chain_broken":
+			return `The event log's record is broken at event ${item.seq}: its hash chain doesn't verify, so an event in it was changed or removed.`;
+	}
+}
+
+/**
  * An off-normal event as a task's lamp says it (decision 0008 §2): what happened, and what gets
  * the task past it, so the sentence says whether it still matters. The subject is the task.
  */
@@ -554,6 +683,8 @@ export function taskLead(task: TaskProjection): string {
 	const { state, recorded } = task;
 	if (recorded === NOT_RECORDED || state === NOT_RECORDED) return "No approver recorded this task, so it never ran.";
 	const pullRequest = task.pullRequest === NOT_RECORDED ? "its pull request" : pullRequestWords(task.pullRequest);
+	if (task.after?.kind === "merged on main") return `Merged: the squash commit of pull request #${task.after.number} is on main.`;
+	if (task.after?.kind === "run by hand") return `Run by hand: its work was submitted as ${pullRequest}, and nothing records what happened after.`;
 	switch (state.state) {
 		case "done": {
 			const met = recorded.acceptance.filter(criterion => criterion.verdict !== NOT_RECORDED && criterion.verdict.value === "met").length;
@@ -587,7 +718,8 @@ export function glossary(): readonly { readonly title: string; readonly terms: r
 		{ title: "Lamps", terms: (["white", "green", "amber", "blue", "red"] as const).map(color => LAMP_TERMS[color]) },
 		{ title: "How far a criterion has come", terms: Object.entries(CRITERION_TERMS).map(([internal, term]) => ({ ...term, internal })) },
 		{ title: "How a law is enforced", terms: Object.entries(ENFORCEMENT_TERMS).map(([internal, term]) => ({ ...term, internal })) },
-		{ title: "Other words", terms: OTHER_TERMS },
+		{ title: "Required checks", terms: Object.entries(GATE_TERMS).map(([internal, term]) => ({ ...term, internal })) },
+		{ title: "Other words", terms: [...OTHER_TERMS, HAND_RUN_TERM] },
 		{ title: "What the log records", terms: Object.entries(EVENT_TERMS).map(([internal, term]) => ({ name: term.name, definition: term.definition, internal })) },
 	];
 }

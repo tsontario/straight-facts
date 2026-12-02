@@ -8,7 +8,7 @@ import { EventLog, type LoggedEvent } from "../event-log/event-log";
 import { HALT_FILE_NAME } from "../gateway/halt";
 import { readLog } from "../read-model/log";
 import { localTime } from "../read-model/phrasebook";
-import { desk, flow, halt, lane, ledger, rules, task, vision, type ReadModelInput } from "../read-model/projections";
+import { flow, halt, home, lane, ledger, rules, task, type ReadModelInput } from "../read-model/projections";
 import { APPROVER, AS_OF, EVENTS, eventTime, recordLog, writeCheckout } from "../read-model/test-support";
 import { factctl, USAGE } from "./factctl";
 
@@ -88,11 +88,10 @@ describe("factctl's rooms", () => {
 	test("--json prints each room's projection itself, as the read model computes it", async () => {
 		const read = readModel();
 		const cases: [string[], unknown][] = [
-			[["vision"], vision(read)],
+			[["home"], home(read)],
 			[["flow"], flow(read)],
 			[["lane", "lane-a"], lane(read, "lane-a")],
 			[["task", "t-1"], task(read, "t-1")],
-			[["desk"], desk(read)],
 			[["ledger", "--type", "halt.raised"], ledger(read.log, { type: "halt.raised" })],
 			[["ledger", "--task", "t-1", "--lane", "lane-a", "--limit", "2"], ledger(read.log, { task: "t-1", lane: "lane-a", limit: 2 })],
 			[["halt", "status"], halt(read)],
@@ -108,7 +107,7 @@ describe("factctl's rooms", () => {
 	test("--at replays to an event: the figures are as of that event, and its time", async () => {
 		const result = await run("flow", "--at", "8", "--json");
 		expect(JSON.parse(result.out)).toEqual(flow(readModel(8)));
-		expect(JSON.parse((await run("vision", "--at", "8", "--json")).out)).toEqual(vision(readModel(8)));
+		expect(JSON.parse((await run("home", "--at", "8", "--json")).out)).toEqual(home(readModel(8)));
 		const text = await run("ledger", "--at", "4");
 		expect(text.out.split("\n").slice(0, 2)).toEqual(["replay: as of event 4 of 21; charters, laws, decisions and main's history are as in the checkout now; record intact [hash chain verified, 21 events]", "4 of 4 matching events"]);
 		expect(text.out.split("\n").slice(2).map(line => Number(line.split("  ")[0]))).toEqual([1, 2, 3, 4]);
@@ -120,23 +119,24 @@ describe("factctl's rooms", () => {
 		expect(flowLines).toContain("  wall-clock window: none given, so every task is refused [not recorded]");
 		expect(flowLines).toContain("    1. Alpha works.: Not known");
 		expect(flowLines).toContain("  open decisions: 1 [breaker: not recorded; recent defects: not recorded]");
-		expect(flowLines).toContain("waiting on you: 2; interruptions recorded: 3 [time spent on them: not recorded]");
+		expect(flowLines).toContain("needs you: 3 (factctl home); interruptions recorded: 3 [time spent on them: not recorded]");
 		expect(flowLines).toContain("supervision: in force: every merge needs the approver [L-0001 [review], L-0005 [ci], L-0006 [advisory], L-0024 [review, ci], L-0027 not recorded]");
 		expect(flowLines).toContain("    t-3  never recorded by an approver  Hit a problem  [title not recorded]");
 		expect((await run("task", "t-3")).out.split("\n")).toContain("  Hit a problem: It was refused, so never recorded: the task file gives no acceptance criteria. [task.refused: no_criteria, event 14]");
 		// Stations and lamps by their plain names; every station is recorded, Main included: no column says not recorded.
 		expect(flowLines).toContain("stations: Queued > Working > Checks > Verifying > Awaiting your review > Merged");
 		expect(flowLines[0]).toBe("factory: Stopped");
-		const visionLines = (await run("vision")).out.split("\n");
-		expect(visionLines).toContain("main's history can't be read [not recorded], so no merged pull request is known");
-		expect(visionLines).toContain("  1. Alpha works. — Not known; nothing yet");
+		const laneLines = (await run("lane", "lane-a")).out.split("\n");
+		expect(laneLines).toContain("1. Alpha works. — Not known; nothing yet");
 		// Tasks recorded before serves: what they serve is not recorded, and they aren't upkeep.
-		expect(visionLines).toContain("  recorded before tasks named the criteria they serve: t-1, t-2");
-		expect(visionLines.filter(line => line.includes("upkeep"))).toEqual([]);
-		// A closed lane's criteria have no derived status; its charter records no closed date, so it says where to look.
-		expect(visionLines.find(line => line.startsWith("lane-c "))).toEndWith("0 criteria; lane closed [closed date not recorded: the pull request that closed it is in main's history]");
+		expect(laneLines).toContain("recorded before tasks named the criteria they serve: t-1, t-2");
+		expect(laneLines.filter(line => line.includes("upkeep"))).toEqual([]);
 		// Met is said once, never per criterion.
-		expect(visionLines.filter(line => line.includes("met: not recorded"))).toEqual([]);
+		expect(laneLines.filter(line => line.includes("met"))).toEqual(["  progress: 2 criteria: 0 built, 0 in progress, 0 not started, 2 not known [not recorded]; met is recorded by the approver closing the lane"]);
+		const homeLines = (await run("home")).out.split("\n");
+		expect(homeLines).toContain("main's history can't be read [not recorded], so no merged pull request is known");
+		// A closed lane's charter records no closed date, so it says where to look.
+		expect(homeLines).toContain("  lane-c Gamma: closed [closed date not recorded: the pull request that closed it is in main's history]");
 		const taskLines = (await run("task", "t-2")).out.split("\n");
 		// What the log lacks sits only in the bracketed raw facts (decision 0008 §3); lines with nothing to say are left out.
 		expect(taskLines.filter(line => line.replace(/\[[^\]]*\]/g, "").includes("not recorded"))).toEqual([]);
@@ -145,9 +145,10 @@ describe("factctl's rooms", () => {
 		const session = taskLines.findIndex(line => line.startsWith("  a session, started"));
 		expect(taskLines[session]).toEndWith("[event 13; model model-x; number, purpose and minutes allowed not recorded]");
 		expect(taskLines[session + 1]).toBe("    no end recorded [not recorded] [sandbox stop not recorded]");
-		const deskLines = (await run("desk")).out.split("\n");
-		expect(deskLines).toContain("    its decision, options, recommendation and evidence are on the issue, not in the log [not recorded]");
-		expect(deskLines).toContain("    reply on the issue: /approve until YYYY-MM-DD or /refuse; no expiry until granted");
+		expect(homeLines).toContain("     its decision, options, recommendation and evidence are on the issue, not in the log [not recorded]");
+		expect(homeLines.find(line => line.includes("reply on the issue"))).toEndWith("reply on the issue: /approve until YYYY-MM-DD or /refuse; no expiry until granted [request req-1, event 9]");
+		// t-1 was run by hand: where it is says so, without the state words of a station it isn't followed at.
+		expect((await run("task", "t-1")).out.split("\n")).toContain("lane: lane-a; where it is: Run by hand: nothing recorded after submission [Gates]");
 	});
 
 	test("a deadline an older recording gives as a date is printed in local time, its raw value bracketed", async () => {
@@ -179,7 +180,7 @@ describe("factctl's rooms", () => {
 		// Every room that reads the log says so.
 		const flowRun = await run("flow");
 		expect([flowRun.code, flowRun.out.split("\n").find(line => line.includes("record broken"))]).toEqual([1, `21 events; record broken at event 6 [hash does not match the event's contents]; as of ${localTime(AS_OF.toISOString())}`]);
-		expect((await run("vision")).code).toBe(1);
+		expect((await run("home")).code).toBe(1);
 	});
 
 	test("the ledger reports a payload that isn't JSON as the break, and lists the events before it", async () => {
@@ -209,11 +210,49 @@ describe("factctl's rooms", () => {
 		// The reader may create an empty WAL file where the last writer's close removed it.
 		await run("ledger");
 		const before = files();
-		for (const args of [["vision"], ["flow"], ["lane", "lane-b"], ["task", "t-1"], ["desk"], ["ledger", "--json"], ["halt", "status"], ["rules"], ["flow", "--at", "3"]]) {
+		for (const args of [["home"], ["flow"], ["lane", "lane-b"], ["task", "t-1"], ["ledger", "--json"], ["halt", "status"], ["rules"], ["flow", "--at", "3"]]) {
 			expect((await run(...args)).code).toBe(0);
 		}
 		expect(files()).toEqual(before);
 		expect(existsSync(haltDir)).toBe(false);
+	});
+
+	test("home prints the briefing: the headline, each thing that needs you, what moves and waits, what just happened, and the lanes", async () => {
+		const result = await run("home");
+		expect(result.code).toBe(0);
+		const lines = result.out.split("\n");
+		expect(lines[0]).toBe("3 things need you.");
+		const needs = lines.indexOf("needs you: 3");
+		expect(lines.slice(needs + 1, needs + 4)).toEqual([
+			`  1. A halt of lane lane-b is in force, since ${localTime(eventTime(17))}. It is lifted on the approval channel: reply /lift on its approvals issue. Raised by ${APPROVER}: beta misbehaves [lane:lane-b, event 17]`,
+			"  2. The Beta lane's wall-clock window is not given, so every task for it is refused. [lane:lane-b: not recorded]",
+			"  3. t-1 asks you to approve: raise the task's budget by $1 and 1000 tokens.",
+		]);
+		// t-1 was run by hand: nothing records its pull request after submission, so it is folded apart, not moving.
+		const moving = lines.indexOf("moving now: 1");
+		expect(lines[moving + 1]).toStartWith("  t-2: Working for ");
+		expect(lines.find(line => line.startsWith("run by hand, nothing recorded after submission: 1"))).toBeDefined();
+		expect(lines).toContain(`  t-1: submitted as pull request #7, ${localTime(eventTime(8))}; “Write the alpha docs.” [event 8]`);
+		expect(lines).toContain("waiting to start: 0");
+		expect(lines).toContain("  Queued tasks start when the orchestrator runs (bun src/orchestrator/cli.ts start).");
+		const recent = lines.indexOf("recently, newest first (the whole log: factctl ledger):");
+		expect(lines.slice(recent + 1, recent + 3)).toEqual([
+			`  ${localTime(eventTime(21))}  The halt of lane lane-b was reported on approvals issue #43.  [event 21, halt.reported]`,
+			`  ${localTime(eventTime(20))}  @someone-else lifted the halt of lane lane-b.  [event 20, halt.lifted]`,
+		]);
+		expect(lines).toContain("  lane-a Alpha: 0 of 2 criteria built [----------]; recorded spend $0.15 of $10.00; 12 days left (factctl lane lane-a)");
+		expect(lines).toContain("    still open: 1. Alpha works; 2. Alpha is documented");
+		expect(lines).toContain("raised, no answer recorded: 1");
+		expect(lines.at(-1)).toBe("interruptions recorded: 3 (approval requests 1, other decisions asked of you 1, halt reports 1) [time spent on them: not recorded]");
+		expect(JSON.parse((await run("home", "--json")).out)).toEqual(home(readModel()));
+	});
+
+	test("the Vision's and the Desk's commands are gone: home replaces them", async () => {
+		for (const command of ["vision", "desk"]) {
+			const result = await run(command);
+			expect([command, result.code, result.err.startsWith(`factctl: unknown command: ${command}`)]).toEqual([command, 2, true]);
+		}
+		expect(USAGE).not.toMatch(/vision|desk/);
 	});
 });
 
@@ -277,14 +316,27 @@ describe("factctl halt", () => {
 describe("factctl's usage", () => {
 	test("a command it doesn't know, or an option a command doesn't take, prints the usage and exits 2", async () => {
 		recorded();
-		for (const args of [[], ["status"], ["rules", "--at", "3"], ["flow", "extra"], ["vision", "extra"], ["floor"], ["lane"], ["ledger", "--limit", "x"], ["flow", "--verbose"]]) {
+		for (const args of [[], ["status"], ["rules", "--at", "3"], ["flow", "extra"], ["home", "extra"], ["floor"], ["lane"], ["ledger", "--limit", "x"], ["flow", "--verbose"]]) {
 			const result = await run(...args);
 			expect([args, result.code, result.out, result.err.endsWith(USAGE)]).toEqual([args, 2, "", true]);
 		}
 	});
 
+	test("home on a log that can't be read says it is the one thing that needs you, and exits 1", async () => {
+		mkdirSync(join(dir, "state"));
+		await Bun.write(logPath, "this is not a database");
+		const result = await run("home");
+		expect(result.code).toBe(1);
+		const lines = result.out.split("\n");
+		expect(lines.slice(0, 3)).toEqual(["1 thing needs you.", "", "needs you: 1"]);
+		expect(lines[3]).toStartWith("  1. The event log can't be read, so nothing the factory recorded can be shown. [");
+		expect(lines[3]).toContain("not an SQLite database");
+		// Every other room reports the fault as before.
+		expect((await run("flow")).code).toBe(1);
+	});
+
 	test("a room that reads the log says when there is none, and creates nothing", async () => {
-		expect(await run("vision")).toEqual({ code: 1, out: "", err: `factctl: no event log at ${logPath}` });
+		expect(await run("home")).toEqual({ code: 1, out: "", err: `factctl: no event log at ${logPath}` });
 		expect(existsSync(join(dir, "state"))).toBe(false);
 		expect((await run("rules")).code).toBe(0);
 	});

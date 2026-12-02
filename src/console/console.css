@@ -153,8 +153,8 @@ h3 {
 }
 
 .pill-fault {
-	border-color: color-mix(in srgb, var(--lamp-amber) 60%, transparent);
-	color: var(--lamp-amber);
+	border-color: color-mix(in srgb, var(--lamp-blue) 60%, transparent);
+	color: var(--lamp-blue);
 	font-weight: 600;
 }
 
@@ -897,7 +897,7 @@ meter.gauge.mini::-webkit-meter-bar {
 	font-size: 14px;
 }
 
-/* The Desk. */
+/* Slips: what needs the approver, on Home. */
 
 .slip {
 	padding: 22px 26px;
@@ -1343,7 +1343,7 @@ button {
 	border-radius: 10px;
 }
 
-/* The Vision: each lane by what its charter asks. */
+/* Home: the briefing, then the lanes. */
 
 .lede {
 	max-width: 880px;
@@ -1358,54 +1358,117 @@ button {
 	font-weight: 600;
 }
 
-.history {
-	margin: 0 0 22px;
-	font-size: 12px;
+.needs .slip h3 {
+	font-family: var(--sans);
+	font-size: 16px;
+	line-height: 1.4;
 }
 
-.vision {
+.slip-red {
+	border-left-color: var(--lamp-red);
+}
+
+.brief {
+	margin-top: 22px;
+}
+
+.brief-list {
+	margin: 0;
+	padding: 0;
+	list-style: none;
+}
+
+.brief-list li {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: baseline;
+	gap: 4px 10px;
+	padding: 8px 0;
+	border-bottom: 1px solid var(--panel-line);
+}
+
+.brief-title {
+	flex-basis: 100%;
+	color: var(--ink-dim);
+}
+
+.recent {
+	margin: 0;
+	padding: 0;
+	list-style: none;
+}
+
+.recent li {
+	display: grid;
+	grid-template-columns: 170px 1fr auto;
+	gap: 12px;
+	align-items: baseline;
+	padding: 6px 0;
+	border-bottom: 1px solid var(--panel-line);
+}
+
+.recent .num {
+	color: var(--ink-dim);
+}
+
+.lane-rows {
 	display: flex;
 	flex-direction: column;
-	gap: 22px;
+	gap: 10px;
 }
 
-.charter-card {
-	padding: 22px 30px 20px;
-}
-
-.charter-head {
-	display: grid;
-	grid-template-columns: auto auto 1fr auto;
+.lane-row-head {
+	display: flex;
 	align-items: baseline;
-	gap: 6px 14px;
+	gap: 10px;
 }
 
-.charter-head h2 {
-	margin: 0;
-	font-size: 23px;
-	line-height: 1.2;
+.lane-row-title {
+	font-size: 16px;
+	font-weight: 600;
+	color: var(--ink);
 }
 
-.charter-head h2 a {
+.lane-row-head .push {
+	margin-left: auto;
+	display: flex;
+	gap: 16px;
+	color: var(--ink-dim);
+}
+
+.lane-row-progress {
+	display: flex;
+	align-items: center;
+	gap: 10px;
+	margin-top: 8px;
+}
+
+.lane-row-open {
+	margin: 6px 0 0;
+}
+
+.lane-row-reason {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	margin: 6px 0 0;
+}
+
+.closed-lanes {
+	margin: 12px 0 22px;
+	padding: 0;
+	list-style: none;
+}
+
+.closed-lanes li {
+	padding: 4px 0;
+}
+
+.pill-needs {
+	border-color: color-mix(in srgb, var(--lamp-blue) 60%, transparent);
+	color: var(--lamp-blue);
+	font-weight: 600;
 	text-decoration: none;
-}
-
-.charter-head h2 a:hover {
-	text-decoration: underline;
-	text-decoration-color: var(--paper-faint);
-}
-
-.charter-id {
-	font: 600 12px var(--mono);
-	color: var(--paper-faint);
-	text-decoration: none;
-}
-
-.charter-meta {
-	color: var(--paper-faint);
-	font-size: 12px;
-	font-variant-numeric: tabular-nums;
-	white-space: nowrap;
 }
 
 .progress-strip {
@@ -1738,30 +1801,6 @@ button {
 	padding-top: 10px;
 	border-top: 1px dashed var(--paper-edge);
 	font-size: 13px;
-}
-
-.closed-lane > summary {
-	display: flex;
-	align-items: center;
-	gap: 10px;
-	padding: 10px 18px;
-	border: 1px solid var(--panel-line);
-	border-radius: 10px;
-	color: var(--ink);
-	cursor: pointer;
-}
-
-.closed-lane[open] > summary {
-	margin-bottom: 12px;
-}
-
-.closed-lane > summary::before {
-	content: "▸";
-	color: var(--ink-dim);
-}
-
-.closed-lane[open] > summary::before {
-	content: "▾";
 }
 
 /* Markdown on paper: a charter's own words. */

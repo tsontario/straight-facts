@@ -1,24 +1,46 @@
 import type { Amount } from "../model-proxy/policy";
-import { codeWords, criterionTerm, eventSentence, LAMP_TERMS, localTime, pullRequestWords, scopeWords, stateWords, STATION_TERMS, stationTerm, taskLead } from "../read-model/phrasebook";
+import {
+	codeWords,
+	criterionTerm,
+	elapsedWords,
+	eventSentence,
+	GATE_TERMS,
+	HAND_RUN_TERM,
+	headline,
+	unreadableWords,
+	LAMP_TERMS,
+	localTime,
+	needsYouSentence,
+	pullRequestWords,
+	QUEUED_NOTE,
+	scopeWords,
+	sentenceCase,
+	stateWords,
+	STATION_TERMS,
+	stationTerm,
+	taskLead,
+} from "../read-model/phrasebook";
 import {
 	NOT_RECORDED,
 	type BudgetGauge,
 	type CriterionProgress,
-	type DeskProjection,
 	type FlowProjection,
 	type HaltInForce,
 	type HaltProjection,
+	type HomeProjection,
+	type InterruptionSlip,
 	type Lamp,
 	type LaneLine,
 	type LaneProjection,
 	type LedgerProjection,
 	type LogPosition,
+	type NeedsYouItem,
 	type Recorded,
 	type RulesProjection,
 	type Supervision,
 	type TaskProjection,
+	type TaskAfter,
 	type TaskTag,
-	type VisionProjection,
 	type WindowGauge,
 } from "../read-model/types";
 
@@ -29,26 +51,95 @@ import {
  * recorded) follow in brackets, as the console folds them (decision 0008 §3).
  */
 
-export function visionText(vision: VisionProjection): string {
-	const history = vision.history;
+/** Home when the log or the checkout can't be read: that is the one thing that needs the approver, and nothing else can be shown. */
+export function unreadableHomeText(part: "log" | "checkout", message: string): string {
+	return lines(`${headline(1)}.`, "\nneeds you: 1", `  1. ${unreadableWords(part)} [${message}]`);
+}
+
+/** Home: the briefing, in the order the console shows it (decision 0008 §1). */
+export function homeText(home: HomeProjection): string {
 	return lines(
-		positionText(vision.log, vision.asOf),
-		history === NOT_RECORDED
-			? `main's history can't be read [${NOT_RECORDED}], so no merged pull request is known`
-			: `main's history: ${history.commits} commits, ${history.pullRequests} merged pull requests, read from the checkout [${history.ref} at ${history.head}]`,
-		"a criterion is in progress once work is linked to it, and built once every decision step it cites is merged; met is recorded by the approver closing the lane",
-		...vision.lanes.map(lane =>
+		`${headline(home.needsYou.length)}.`,
+		positionText(home.log, home.asOf),
+		`\nneeds you: ${home.needsYou.length}`,
+		...home.needsYou.map((item, index) => needsYouText(item, `${index + 1}. `)),
+		`\nmoving now: ${home.movingNow.length}`,
+		home.movingNow.length === 0 ? "  Nothing is moving." : undefined,
+		...home.movingNow.map(task => `  ${task.task}: ${stationText(task.station, task.state)} for ${elapsedWords(task.elapsedMs)}, since ${localTime(task.since)}; ${titleText(task.title)} [${task.state.state}, event ${task.seq}]`),
+		`\nwaiting to start: ${home.waitingToStart.length}`,
+		...home.waitingToStart.map(task => `  ${task.task}: ${task.state.state === "held" ? sentenceCase(stateWords(task.state)) : "Queued"}, since ${localTime(task.since)}; ${titleText(task.title)} [${task.state.state === "held" ? `held: ${task.state.code}` : task.state.state}, event ${task.seq}]`),
+		`  ${QUEUED_NOTE}`,
+		home.handRuns.length === 0 ? undefined : `\nrun by hand, nothing recorded after submission: ${home.handRuns.length} (${HAND_RUN_TERM.definition})`,
+		...home.handRuns.map(task => `  ${task.task}: submitted as ${task.pullRequest === NOT_RECORDED ? "a pull request" : pullRequestWords(task.pullRequest)}, ${localTime(task.ts)}; ${titleText(task.title)} [event ${task.seq}]`),
+		`\nrecently, newest first (the whole log: factctl ledger):`,
+		...home.recently.map(event => `  ${localTime(event.ts)}  ${eventSentence(event)}  [event ${event.seq}, ${event.type}]`),
+		`\nlanes: ${home.lanes.length} open`,
+		...home.lanes.map(lane =>
 			lines(
-				`\n${lane.id} ${titleOf(lane)}: ${lampText(lane.lamp)}; ${progressText(lane)}`,
-				...lane.criteria.map(criterion => criterionText(lane, criterion, "  ")),
-				lane.upkeep.length === 0 ? undefined : `  upkeep, serving no criterion: ${lane.upkeep.join(", ")}`,
-				lane.servesNotRecorded.length === 0 ? undefined : `  recorded before tasks named the criteria they serve: ${lane.servesNotRecorded.join(", ")}`,
+				`  ${lane.id} ${lane.title === NOT_RECORDED ? lane.id : lane.title}: ${lane.built} of ${lane.criteria} criteria built ${bar(lane.built, lane.criteria)}; recorded spend ${usd(lane.budget.spent.nanoUsd)} of ${usd(lane.budget.total.nanoUsd)}; ${lane.window === NOT_RECORDED ? "no wall-clock window" : `${lane.window.daysLeft} days left`} (factctl lane ${lane.id})`,
+				laneReason(lane.lamp),
+				lane.open.length === 0 ? undefined : `    still open: ${lane.open.map(criterion => `${criterion.number}. ${criterion.title.replace(/\.$/, "")}`).join("; ")}`,
 			),
 		),
-		`\nmerged, linked to no criterion: ${vision.unlinked.length}`,
-		...vision.unlinked.map(pr => `  #${pr.number} ${pr.date.slice(0, 10)} ${pr.title}`),
-		vision.problems.length === 0 ? undefined : `links that don't resolve: ${vision.problems.length}`,
-		...vision.problems.map(problem => `  ${problem.pullRequest === 0 ? "" : `#${problem.pullRequest}: `}${problem.problem}`),
+		home.closedLanes.length === 0 ? undefined : `closed lanes: ${home.closedLanes.length}`,
+		...home.closedLanes.map(lane => `  ${lane.id} ${lane.title === NOT_RECORDED ? lane.id : lane.title}: ${lane.closed === NOT_RECORDED ? `closed [closed date ${NOT_RECORDED}: the pull request that closed it is in main's history]` : `closed ${lane.closed}`}`),
+		home.history === NOT_RECORDED
+			? `\nmain's history can't be read [${NOT_RECORDED}], so no merged pull request is known`
+			: `\nmerged, linked to no criterion: ${home.unlinked.length} [main's history: ${home.history.commits} commits, ${home.history.pullRequests} merged pull requests; ${home.history.ref} at ${home.history.head}]`,
+		...home.unlinked.map(pr => `  #${pr.number} ${pr.date.slice(0, 10)} ${pr.title}`),
+		home.problems.length === 0 ? undefined : `links that don't resolve: ${home.problems.length}`,
+		...home.problems.map(problem => `  ${problem.pullRequest === 0 ? "" : `#${problem.pullRequest}: `}${problem.problem}`),
+		`raised, no answer recorded: ${home.raisedNoAnswer.length}`,
+		...home.raisedNoAnswer.map(slip => slipText(slip, "  ")),
+		`waiting quietly: ${home.waitingQuietly.length}`,
+		...home.waitingQuietly.map(item => `  ${item.task}: ${item.approver} approved its request until ${item.until}; not carried out yet, on approvals issue #${item.issue} [request ${item.request}]`),
+		`interruptions recorded: ${home.interruptions.total} (approval requests ${home.interruptions.approvalRequests}, other decisions asked of you ${home.interruptions.pending}, halt reports ${home.interruptions.haltReports}) [time spent on them: ${home.interruptions.time}]`,
+	);
+}
+
+/** One thing that needs the approver: its sentence, then what the console shows under it. */
+function needsYouText(item: NeedsYouItem, lead: string): string {
+	const indent = " ".repeat(lead.length + 2);
+	const first = `  ${lead}${needsYouSentence(item)}`;
+	switch (item.kind) {
+		case "review":
+			return lines(
+				first,
+				`${indent}${titleText(item.title)}; ${item.met === NOT_RECORDED ? `criteria met: ${NOT_RECORDED}` : `${item.met.met} of ${item.met.of} criteria met`}; recorded spend ${item.budget === NOT_RECORDED ? NOT_RECORDED : `${usd(item.budget.spent.nanoUsd)} of ${usd(item.budget.total.nanoUsd)}`} (factctl task ${item.task}) [verified at event ${item.seq}]`,
+			);
+		case "approval":
+			return lines(
+				first,
+				`${indent}asked ${localTime(item.ts)} in ${item.lane}, on approvals issue #${item.issue}; reply on the issue: ${item.replies.join(" or ")}; no expiry until granted [request ${item.request}, event ${item.seq}]`,
+				`${indent}its decision, options, recommendation and evidence are on the issue, not in the log [${item.decision}]`,
+				item.cites.length > 0 ? `${indent}cites: ${item.cites.join(", ")}` : undefined,
+			);
+		case "interruption":
+			return lines(first, slipText(item, indent));
+		case "halt":
+			return `${first}${item.reason === "" ? "" : ` Raised by ${item.by}: ${item.reason}`} [${item.scope}, event ${item.seq}]`;
+		case "held":
+			return `${first} ${titleText(item.title)} [${item.code}, event ${item.seq}]`;
+		case "lane_built":
+			return `${first} (factctl lane ${item.lane})`;
+		case "budget_spent":
+			return `${first} ${sentenceCase(budgetText(item.budget))} [${item.scope}]`;
+		case "window":
+			return `${first} [${item.scope}: ${item.window === NOT_RECORDED ? NOT_RECORDED : `${item.window.start} to ${item.window.closes}`}]`;
+		case "chain_broken":
+			return `${first} [${item.reason}]`;
+	}
+}
+
+/** An interruption's decision, options, recommendation and evidence, and for a budget hold the tasks it holds. */
+function slipText(slip: InterruptionSlip, indent: string): string {
+	return lines(
+		`${indent}${slip.decision === NOT_RECORDED ? codeWords("interruption.pending", slip.category) : slip.decision}, raised ${localTime(slip.ts)}, ${slip.issue === NOT_RECORDED ? `not yet on an approvals issue [${NOT_RECORDED}]` : `on approvals issue #${slip.issue}`} [event ${slip.seq}, ${slip.category}, ${slip.reference}]`,
+		`${indent}options: ${slip.options === NOT_RECORDED ? NOT_RECORDED : slip.options.join(" | ")}`,
+		`${indent}recommendation: ${slip.recommendation}`,
+		`${indent}evidence: ${typeof slip.evidence === "string" ? slip.evidence : JSON.stringify(slip.evidence)}`,
+		...slip.held.map(task => `${indent}held: ${task.task}, ${titleText(task.title)} [${task.code}, event ${task.seq}]`),
+		`${indent}nothing reads a reply to it yet [reply ${slip.replies}; expires ${slip.expires}]`,
 	);
 }
 
@@ -61,7 +152,7 @@ export function flowText(flow: FlowProjection): string {
 		`budget: ${budgetText(flow.factory.budget)}`,
 		`wall-clock window: ${windowText(flow.factory.window)}`,
 		supervisionText(flow.supervision),
-		`waiting on you: ${flow.waitingOnYou}; interruptions recorded: ${flow.interruptions.total} [time spent on them: ${flow.interruptions.time}]`,
+		`needs you: ${flow.needsYou} (factctl home); interruptions recorded: ${flow.interruptions.total} [time spent on them: ${flow.interruptions.time}]`,
 		`stations: ${flow.stations.map(column => `${STATION_TERMS[column.station].name}${column.recorded === "yes" ? "" : ` (${column.recorded === "no" ? NOT_RECORDED : "partly recorded"})`}`).join(" > ")}`,
 		...flow.lanes.map(lane => `\n${laneText(lane)}`),
 	);
@@ -75,7 +166,10 @@ export function laneProjectionText(projection: LaneProjection): string {
 		`sponsor: ${charter.sponsor}; opened: ${charter.opened}; closed: ${charter.closed}`,
 		`\n## Goal\n\n${charter.goal}`,
 		"\n## Success criteria\n",
+		"a criterion is in progress once work is linked to it, and built once every decision step it cites is merged",
 		...projection.lane.criteria.map(criterion => criterionText(projection.lane, criterion, "")),
+		projection.lane.upkeep.length === 0 ? undefined : `upkeep, serving no criterion: ${projection.lane.upkeep.join(", ")}`,
+		projection.lane.servesNotRecorded.length === 0 ? undefined : `recorded before tasks named the criteria they serve: ${projection.lane.servesNotRecorded.join(", ")}`,
 		`\n## Scope\n\n${charter.scope}`,
 	);
 }
@@ -86,7 +180,7 @@ export function taskText(projection: TaskProjection): string {
 		`${projection.id}: ${lampText(projection.lamp)}; ${taskLead(projection)}`,
 		reasonsText(projection.lamp, "  "),
 		positionText(projection.log, projection.asOf),
-		`lane: ${projection.lane}; where it is: ${stationText(projection.station, projection.state)}, ${stateWords(projection.state)} [${projection.station}]`,
+		`lane: ${projection.lane}; where it is: ${projection.after === null ? `${stationText(projection.station, projection.state)}, ${stateWords(projection.state)}` : stationText(projection.station, projection.state, projection.after)} [${projection.station}${projection.after?.kind === "merged on main" ? `; squash commit ${projection.after.commit} on main` : ""}]`,
 		recorded === NOT_RECORDED
 			? `recorded: ${NOT_RECORDED}`
 			: lines(
@@ -116,7 +210,7 @@ export function taskText(projection: TaskProjection): string {
 			),
 		),
 		"checks:",
-		...projection.gates.map(gate => `  ${gate.gate}: ${gate.result === NOT_RECORDED ? `no result [${NOT_RECORDED}]` : codeWords("gate.result", gate.result)} [on ${gate.head}, event ${gate.seq}]`),
+		...projection.gates.map(gate => `  ${gate.gate === NOT_RECORDED ? "a check" : (GATE_TERMS[gate.gate]?.name ?? gate.gate)}: ${gate.result === NOT_RECORDED ? `no result [${NOT_RECORDED}]` : codeWords("gate.result", gate.result)} [${gate.gate}, on ${gate.head}, event ${gate.seq}]`),
 		"verifications:",
 		...projection.verifications.map(verification =>
 			lines(
@@ -132,32 +226,6 @@ export function taskText(projection: TaskProjection): string {
 		projection.pullRequest === NOT_RECORDED ? undefined : `pull request: ${pullRequestWords(projection.pullRequest)}`,
 		projection.endReason === NOT_RECORDED ? undefined : `hand run ended: ${codeWords("task.run_ended", projection.endReason)} [${projection.endReason}]`,
 		`events: ${projection.events.map(event => `${event.seq} ${event.type}${event.task === projection.id ? "" : ` (${event.task})`}`).join(", ")}`,
-	);
-}
-
-export function deskText(desk: DeskProjection): string {
-	return lines(
-		positionText(desk.log),
-		`waiting on you: ${desk.waitingOnYou.length}`,
-		...desk.waitingOnYou.map(slip =>
-			slip.kind === "approval"
-				? lines(
-						`  approve: ${slip.action}? asked for ${slip.task} (${slip.lane}), ${localTime(slip.ts)}, on approvals issue #${slip.issue} [request ${slip.request}, event ${slip.seq}]`,
-						`    its decision, options, recommendation and evidence are on the issue, not in the log [${slip.decision}]`,
-						`    reply on the issue: ${slip.replies.join(" or ")}; no expiry until granted`,
-						slip.cites.length > 0 ? `    cites: ${slip.cites.join(", ")}` : undefined,
-					)
-				: lines(
-						`  ${slip.decision} (${codeWords("interruption.pending", slip.category)}), ${localTime(slip.ts)}, ${slip.issue === NOT_RECORDED ? `not yet on an approvals issue [${NOT_RECORDED}]` : `on approvals issue #${slip.issue}`} [event ${slip.seq}, ${slip.category}]`,
-						`    options: ${slip.options === NOT_RECORDED ? NOT_RECORDED : slip.options.join(" | ")}`,
-						`    recommendation: ${slip.recommendation}`,
-						`    evidence: ${typeof slip.evidence === "string" ? slip.evidence : JSON.stringify(slip.evidence)}`,
-						`    nothing reads a reply to it yet [reply ${slip.replies}; expires ${slip.expires}]`,
-					),
-		),
-		`waiting quietly: ${desk.waitingQuietly.length}`,
-		...desk.waitingQuietly.map(item => `  ${item.task}: ${item.approver} approved its request until ${item.until}; not carried out yet, on approvals issue #${item.issue} [request ${item.request}]`),
-		`interruptions recorded: ${desk.interruptions.total} (approval requests ${desk.interruptions.approvalRequests}, other decisions asked of you ${desk.interruptions.pending}, halt reports ${desk.interruptions.haltReports}) [time spent on them: ${desk.interruptions.time}]`,
 	);
 }
 
@@ -229,11 +297,29 @@ function criterionText(lane: LaneLine, criterion: CriterionProgress, indent: str
 
 /** Where a task is, in plain words: its station and its state. */
 function tagWhere(task: TaskTag): string {
+	if (task.after !== null) return stationText(task.station, task.state, task.after);
 	return task.state === NOT_RECORDED ? stateWords(task.state) : `${stationText(task.station, task.state)}, ${stateWords(task.state)}`;
 }
 
-function stationText(station: TaskTag["station"], state: TaskTag["state"]): string {
-	return stationTerm(station, state)?.name ?? "never recorded";
+function stationText(station: TaskTag["station"], state: TaskTag["state"], after: TaskAfter = null): string {
+	return stationTerm(station, state, after)?.name ?? "never recorded";
+}
+
+/** A lane light's first reason of its colour, as a line under its row; nothing for an idle light. */
+function laneReason(lamp: Lamp): string | undefined {
+	const reason = lamp.color === "white" ? undefined : lamp.reasons.find(candidate => candidate.color === lamp.color);
+	return reason === undefined ? undefined : `    ${LAMP_TERMS[reason.color].name}: ${reason.text}`;
+}
+
+/** A task's title, or that none is recorded. */
+function titleText(title: Recorded<string>): string {
+	return title === NOT_RECORDED ? `[title ${NOT_RECORDED}]` : `“${title}”`;
+}
+
+/** Built of total criteria as a bar of ten. */
+function bar(built: number, total: number): string {
+	const filled = total === 0 ? 0 : Math.round((built / total) * 10);
+	return `[${"#".repeat(filled)}${"-".repeat(10 - filled)}]`;
 }
 
 function titleOf(lane: LaneLine): string {
