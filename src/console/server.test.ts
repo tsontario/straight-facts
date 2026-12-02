@@ -315,7 +315,7 @@ describe("the console's rooms", () => {
 			],
 			"/flow": ["Flow", "lane-a", queued, "Write the alpha docs.", "A halt of lane lane-b is in force, raised by", "3 things need you: see Home", "54</span> <span class=\"dim\">days left", "<span class=\"num\">$0.15 of $100.00</span>", "Printed by <code>bun src/factctl/factctl.ts flow</code>"],
 			"/lane/lane-a": ["Alpha works.", "Nothing yet.", "Make alpha.", "Alpha only.", "12</span> <span class=\"dim\">days left", "Not recorded yet: breaker state and recent defects"],
-			"/task/t-1": ["Write the alpha docs.", "docs are linked", "No verdict is recorded yet.", ">Checks</abbr>", "Pull request #7.", "event 11"],
+			"/task/t-1": ["Write the alpha docs.", "docs are linked", "No verdict is recorded yet.", ">Run by hand: nothing recorded after submission</abbr>", "Run by hand: its work was submitted as pull request #7, and nothing records what happened after.", "Pull request #7.", "event 11"],
 			"/task/t-2": ['stop <abbr class="nr"', "No end is recorded yet."],
 			"/ledger": ["The record is intact: 21 events", ">Halt raised</abbr>", "raised a halt of lane lane-b: “beta misbehaves”."],
 			"/rules": ["L-0001", "Core", "supervision waits on it", "A-0002", "The first decision", "Glossary", "<dt>Awaiting your review</dt>"],
@@ -400,6 +400,32 @@ describe("the console's rooms", () => {
 		]);
 	});
 
+	test("one rule on every page: a hand run nothing followed shows as run by hand, and a task whose squash commit is on main as merged", async () => {
+		writeVisionCheckout(root);
+		const cp = (type: string, payload: EventInput["payload"]): EventInput => ({ type, actor: "control-plane", lane: "lane-v", task: "t-m", payload });
+		const console = serve([
+			...VISION_EVENTS,
+			{ type: "task.recorded", actor: APPROVER, lane: "lane-v", task: "t-m", payload: { repo: "Owner/Repo", kind: "docs", base: "c0ffee", model: "model-x", budget: { money_usd: 3, tokens: 3_000_000 }, deadline_minutes: 20, acceptance: ["done"], serves: [2], instructions: "Do t-m." } },
+			cp("change.submitted", { branch: "sf/t-m", commit: "c1", commits: 1, paths: 1, lockfile_rewritten: false, workspace: "unchanged", pull_request: "https://github.com/owner/repo/pull/3" }),
+			cp("task.run_ended", { reason: "submitted", pull_request: "https://github.com/owner/repo/pull/3", follow_ups: 0 }),
+		]);
+		const merged = '<abbr class="term" title="Its pull request&#39;s squash commit is on main&#39;s first-parent history; the log doesn&#39;t record the merge yet.">Merged</abbr>';
+		const lanePage = (await get(console, "/lane/lane-v")).body;
+		expect(lanePage).toContain(`<span class="tag-id">t-m</span>`);
+		expect(lanePage).toContain(merged);
+		expect(lanePage).not.toMatch(/t-m<\/span>[\s\S]{0,400}Checks<\/abbr> · its work is submitted/);
+		const taskPage = (await get(console, "/task/t-m")).body;
+		expect(taskPage).toContain(`<span class="sub"><span class="chip">${merged}</span></span>`);
+		expect(taskPage).toContain("Merged: the squash commit of pull request #3 is on main.");
+		expect(taskPage).toContain("<dt>squash commit on main</dt>");
+		// EVENTS' t-1 was run by hand, and nothing follows its pull request: on its lane's page too.
+		await console.stop();
+		rmSync(stateDir, { recursive: true, force: true });
+		writeCheckout(root);
+		const hand = (await get(serve(), "/lane/lane-a")).body;
+		expect(hand).toMatch(/t-1<\/span>[\s\S]{0,600}>Run by hand: nothing recorded after submission<\/abbr>/);
+	});
+
 	test("Home briefs in order: the headline, Needs you, Moving now, Waiting to start, Recently, then the lanes", async () => {
 		const { body } = await get(serve(), "/");
 		const order = ["<h1>3 things need you</h1>", ">Needs you</abbr></h2>", "<h2>Moving now</h2>", "<h2>Waiting to start</h2>", '<h2 class="section-title">Recently</h2>', '<h2 class="section-title">Lanes</h2>', "Merged, linked to no criterion (0)", "Raised, no answer recorded (1)", "Waiting quietly (0)", "3 interruptions recorded"];
@@ -412,7 +438,8 @@ describe("the console's rooms", () => {
 		expect(body).toMatch(/<a class="mono" href="\/task\/t-2">t-2<\/a> <span class="chip"><abbr class="term" title="[^"]*">Working<\/abbr><\/span> <span>for \d+ (minute|hour)/);
 		// Recently: sentences, newest first, the raw event folded; the Ledger has them all.
 		const recent = /<ol class="recent">([\s\S]*?)<\/ol>/.exec(body)?.[1] ?? "";
-		expect([...recent.matchAll(/event (\d+)<\/a>/g)].map(match => Number(match[1]))).toEqual([21, 20, 19, 18, 17, 15, 14, 12, 11, 9]);
+		// t-1's hand run ended (11) because it submitted (8), which is listed: the end is left out.
+		expect([...recent.matchAll(/event (\d+)<\/a>/g)].map(match => Number(match[1]))).toEqual([21, 20, 19, 18, 17, 15, 14, 12, 9, 8]);
 		expect(body).toContain('<a href="/ledger">Every event is in the Ledger →</a>');
 		// Lanes: one row each, linking to its page; the closed one on a line.
 		expect(body).toContain('<a class="lane-row-title" href="/lane/lane-a">Alpha</a>');

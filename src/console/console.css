@@ -1447,6 +1447,13 @@ button {
 	margin: 6px 0 0;
 }
 
+.lane-row-reason {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	margin: 6px 0 0;
+}
+
 .closed-lanes {
 	margin: 12px 0 22px;
 	padding: 0;

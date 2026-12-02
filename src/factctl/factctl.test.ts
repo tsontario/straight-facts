@@ -239,7 +239,7 @@ describe("factctl's rooms", () => {
 			`  ${localTime(eventTime(20))}  @someone-else lifted the halt of lane lane-b.  [event 20, halt.lifted]`,
 		]);
 		expect(lines).toContain("  lane-a Alpha: 0 of 2 criteria built [----------]; recorded spend $0.15 of $10.00; 12 days left (factctl lane lane-a)");
-		expect(lines).toContain("    still open: 1. Alpha works.; 2. Alpha is documented.");
+		expect(lines).toContain("    still open: 1. Alpha works; 2. Alpha is documented");
 		expect(lines).toContain("raised, no answer recorded: 1");
 		expect(lines.at(-1)).toBe("interruptions recorded: 3 (approval requests 1, other decisions asked of you 1, halt reports 1) [time spent on them: not recorded]");
 		expect(JSON.parse((await run("home", "--json")).out)).toEqual(home(readModel()));
@@ -318,6 +318,19 @@ describe("factctl's usage", () => {
 			const result = await run(...args);
 			expect([args, result.code, result.out, result.err.endsWith(USAGE)]).toEqual([args, 2, "", true]);
 		}
+	});
+
+	test("home on a log that can't be read says it is the one thing that needs you, and exits 1", async () => {
+		mkdirSync(join(dir, "state"));
+		await Bun.write(logPath, "this is not a database");
+		const result = await run("home");
+		expect(result.code).toBe(1);
+		const lines = result.out.split("\n");
+		expect(lines.slice(0, 3)).toEqual(["1 thing needs you.", "", "needs you: 1"]);
+		expect(lines[3]).toStartWith("  1. The event log can't be read, so nothing the factory recorded can be shown. [");
+		expect(lines[3]).toContain("not an SQLite database");
+		// Every other room reports the fault as before.
+		expect((await run("flow")).code).toBe(1);
 	});
 
 	test("a room that reads the log says when there is none, and creates nothing", async () => {

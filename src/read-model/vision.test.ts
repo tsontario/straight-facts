@@ -532,8 +532,8 @@ describe("the traveler", () => {
 describe("amber", () => {
 	test("lights for a refusal only until the task gets past it", () => {
 		const read = input();
-		// t-v2's refused submission is past: it submitted since. t-v1's refused run is past: a verdict came.
-		expect(task(read, "t-v2").lamp).toEqual({ color: "white", reasons: [] });
+		// t-v2's refused submission is past: it submitted since; verified, it lights only to ask for your review. t-v1's refused run is past: a verdict came.
+		expect(task(read, "t-v2").lamp).toEqual({ color: "blue", reasons: [{ color: "blue", text: "Its pull request awaits your review.", fact: "task.verified", seq: 34 }] });
 		expect(task(read, "t-v1").lamp.reasons.map(reason => reason.fact)).not.toContain("verification.run_refused: busy");
 		expect(task({ ...read, log: readLog(logPath, 18) }, "t-v1").lamp.reasons).toContainEqual({
 			color: "amber",

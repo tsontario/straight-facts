@@ -56,6 +56,7 @@ import {
 	type StationColumn,
 	type Supervision,
 	type TaskProjection,
+	type TaskAfter,
 	type TaskTag,
 	type VerificationView,
 	type WindowGauge,
@@ -317,7 +318,7 @@ export function taskPage(frame: Frame, projection: TaskProjection): Html {
 				${recorded.instructions === NOT_RECORDED ? undefined : html`<details><summary class="faint">Instructions</summary><div class="prose">${recorded.instructions}</div></details>`}
 			</article>`;
 	const body = html`
-		<div class="room-title"><h1>Task ${projection.id}</h1><span class="sub">${lampWith(projection.lamp.color)}</span><span class="sub">${stationChip(projection.station, projection.state)}</span></div>
+		<div class="room-title"><h1>Task ${projection.id}</h1><span class="sub">${lampWith(projection.lamp.color)}</span><span class="sub">${stationChip(projection.station, projection.state, projection.after)}</span></div>
 		<p class="lede">${taskLead(projection)}</p>
 		<section class="grid">
 			${traveler}
@@ -332,6 +333,8 @@ export function taskPage(frame: Frame, projection: TaskProjection): Html {
 					${details([
 						["verified", projection.verified === NOT_RECORDED ? nr() : html`head ${shown(projection.verified.head, head => html`<span class="mono">${head.slice(0, 12)}</span>`)} · ${eventLink(projection.verified.seq, projection.id)}`],
 						["closed", projection.closed === NOT_RECORDED ? nr() : html`${shown(projection.closed.outcome)}${projection.closed.reason === NOT_RECORDED ? "" : `, ${projection.closed.reason}`} · ${eventLink(projection.closed.seq, projection.id)}`],
+						["squash commit on main", projection.after?.kind === "merged on main" ? html`<span class="mono">${projection.after.commit.slice(0, 12)}</span>, pull request #${projection.after.number}` : undefined],
+						["run by hand", projection.after?.kind === "run by hand" ? html`nothing recorded after its submission · ${eventLink(projection.after.seq, projection.id)}` : undefined],
 					])}
 				</article>
 			</div>
@@ -560,11 +563,12 @@ function statusLine(frame: Frame): Html {
 
 function laneCard(frame: Frame, line: LaneLine, stations: readonly StationColumn[]): Html {
 	const laneLink = html`<a class="lane-id" href="${href(roomPath("lane", line.id), frame.at)}">${line.id}</a>`;
-	const money = html`<meter class="gauge mini" min="0" max="${line.budget.total.nanoUsd}" value="${line.budget.spent.nanoUsd}" title="recorded spend"></meter><span class="num" title="Recorded spend: what the model proxy recorded as spent">${usd(line.budget.spent.nanoUsd)} of ${usd(line.budget.total.nanoUsd)} spent</span>`;
+	const money = html`<meter class="gauge mini" min="0" max="${line.budget.total.nanoUsd}" value="${line.budget.spent.nanoUsd}" title="recorded spend"></meter><span class="num" title="Recorded spend: what the model proxy recorded as spent">recorded spend ${usd(line.budget.spent.nanoUsd)} of ${usd(line.budget.total.nanoUsd)}</span>`;
 	if (line.quiet) {
 		return html`<article class="lane-folded">${lampWith(line.lamp.color)} ${laneLink} <span>${titleOf(line)}</span><span class="push">${money}</span></article>`;
 	}
-	const off = line.tasks.filter(tag => tag.station === OFF_THE_LINE || tag.station === NOT_RECORDED);
+	// A hand run nothing followed after it submitted is on no station: nothing says where its pull request went.
+	const off = line.tasks.filter(tag => tag.station === OFF_THE_LINE || tag.station === NOT_RECORDED || tag.after?.kind === "run by hand");
 	return html`<article class="card lane">
 		<header class="lane-head">${lampWith(line.lamp.color)} ${laneLink} <span class="lane-title">${titleOf(line)}</span>${line.priority === NOT_RECORDED ? undefined : html` <span class="chip">priority ${line.priority}</span>`}${line.status === NOT_RECORDED ? undefined : html` <span class="chip">${line.status}</span>`}
 			<span class="push">${money}<span>${line.window === NOT_RECORDED ? "no wall-clock window" : `${line.window.daysLeft} days left`}</span></span></header>
@@ -579,7 +583,7 @@ function laneCard(frame: Frame, line: LaneLine, stations: readonly StationColumn
 const TAGS_UNDER_A_STATION = 2;
 
 function laneStations(frame: Frame, line: LaneLine, stations: readonly StationColumn[]): Html {
-	const at = (column: StationColumn): readonly TaskTag[] => line.tasks.filter(tag => tag.station === column.station);
+	const at = (column: StationColumn): readonly TaskTag[] => line.tasks.filter(tag => tag.station === column.station && tag.after?.kind !== "run by hand");
 	const crowded = stations.some(column => at(column).length > TAGS_UNDER_A_STATION);
 	const rail = html`<ol class="rail">${stations.map(column => {
 		const tags = at(column);
@@ -626,9 +630,9 @@ function taskTag(frame: Frame, tag: TaskTag, withStation: boolean): Html {
  * what its state adds that the name doesn't already say.
  */
 function where(tag: TaskTag): Html {
-	const station = term(stationTerm(tag.station, tag.state) ?? NEVER_RECORDED);
+	const station = term(stationTerm(tag.station, tag.state, tag.after) ?? NEVER_RECORDED);
 	const state = tag.state;
-	if (state === NOT_RECORDED) return station;
+	if (state === NOT_RECORDED || tag.after !== null) return station;
 	const detail =
 		state.state === "held"
 			? codeWords("task.held", state.code)
@@ -884,6 +888,7 @@ function laneRow(frame: Frame, row: LaneRow): Html {
 		<div class="lane-row-head">${lampWith(row.lamp.color)} <a class="lane-row-title" href="${href(roomPath("lane", row.id), frame.at)}">${row.title === NOT_RECORDED ? row.id : row.title}</a> <span class="mono dim">${row.id}</span>
 			<span class="push"><span class="num">${term({ name: "recorded spend", definition: "What the model proxy recorded as spent; spend made outside it is not counted." })} ${usd(row.budget.spent.nanoUsd)} of ${usd(row.budget.total.nanoUsd)}</span><span>${row.window === NOT_RECORDED ? "no wall-clock window" : `${row.window.daysLeft} days left`}</span></span></div>
 		<div class="lane-row-progress"><meter class="gauge mini" min="0" max="${Math.max(row.criteria, 1)}" value="${row.built}" title="criteria built"></meter><span>${row.built} of ${row.criteria} criteria ${term({ ...CRITERION_TERMS.built, name: "built" })}</span></div>
+		${firstReasonLine(row.lamp)}
 		${row.open.length === 0 ? undefined : html`<p class="dim lane-row-open">Still open: ${row.open.map((criterion, index) => html`${index === 0 ? undefined : " · "}${criterion.number}. ${new Html(inline(criterion.title))}`)}</p>`}
 	</article>`;
 }
@@ -1002,8 +1007,15 @@ function titleOf(line: LaneLine): string {
 	return line.title === NOT_RECORDED ? line.id : line.title;
 }
 
-function stationChip(station: Recorded<string>, state: Recorded<TaskState>): Html {
-	const entry = stationTerm(station as Recorded<typeof OFF_THE_LINE>, state) ?? NEVER_RECORDED;
+/** A light's first reason of its colour as one line, as the Flow shows a lane's; nothing for an idle light. */
+function firstReasonLine(lamp: Lamp): Fragment {
+	if (lamp.color === "white") return undefined;
+	const reason = lamp.reasons.find(candidate => candidate.color === lamp.color);
+	return reason === undefined ? undefined : html`<p class="lane-row-reason">${lampMark(reason.color)} ${reason.text}</p>`;
+}
+
+function stationChip(station: Recorded<string>, state: Recorded<TaskState>, after: TaskAfter = null): Html {
+	const entry = stationTerm(station as Recorded<typeof OFF_THE_LINE>, state, after) ?? NEVER_RECORDED;
 	return html`<span class="chip">${term(entry)}</span>`;
 }
 

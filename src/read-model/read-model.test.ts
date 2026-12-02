@@ -46,6 +46,8 @@ const t1: TaskTag = {
 	serves: NOT_RECORDED,
 	verdicts: [],
 	pullRequest: PULL_REQUEST,
+	// Run by hand, and nothing recorded of its pull request after it submitted.
+	after: { kind: "run by hand", seq: 8, ts: eventTime(8) },
 };
 
 const t2: TaskTag = {
@@ -65,6 +67,7 @@ const t2: TaskTag = {
 	serves: NOT_RECORDED,
 	verdicts: [],
 	pullRequest: NOT_RECORDED,
+	after: null,
 };
 
 /** A criterion from a checkout with no git history: no pull request is known, and no task serves it. */
@@ -133,6 +136,7 @@ const laneB: LaneLine = {
 			serves: NOT_RECORDED,
 			verdicts: [],
 			pullRequest: NOT_RECORDED,
+			after: null,
 		},
 	],
 	upkeep: [],
@@ -212,6 +216,7 @@ describe("the read model, rebuilt from a recorded log", () => {
 				...t1,
 				state: { state: "working" },
 				station: "Cells",
+				after: null,
 				lamp: {
 					color: "green",
 					reasons: [
@@ -305,6 +310,7 @@ describe("the read model, rebuilt from a recorded log", () => {
 			verified: NOT_RECORDED,
 			closed: NOT_RECORDED,
 			pullRequest: PULL_REQUEST,
+			after: { kind: "run by hand", seq: 8, ts: eventTime(8) },
 			endReason: "submitted",
 			events: EVENTS.slice(0, 11).map((event, index) => ({ seq: index + 1, type: event.type, actor: event.actor, task: "t-1" })),
 		});
@@ -523,7 +529,7 @@ describe("lamps and stations", () => {
 		expect(line?.quiet).toBe(false);
 	});
 
-	test("a spent budget stops its lane and the factory, even a closed lane's", () => {
+	test("a spent budget stops its open lane and the factory; a closed lane's needs nothing, and lights nothing", () => {
 		const reserve = (lane: string, task: string, nanoUsd: number, tokens: number): EventInput => ({
 			type: "model.reserved",
 			actor: "control-plane",
@@ -533,7 +539,7 @@ describe("lamps and stations", () => {
 		});
 		const read = input(undefined, [reserve("lane-c", "t-9", 0, 1000), reserve("lane-a", "t-8", usd(100), 0)]);
 		const projection = flow(read);
-		expect(projection.lanes[2]?.lamp).toEqual({ color: "red", reasons: [{ color: "red", text: "The lane's token budget is spent." }] });
+		expect(projection.lanes[2]?.lamp).toEqual({ color: "white", reasons: [] });
 		expect(projection.lanes[0]?.lamp.reasons).toEqual([{ color: "red", text: "The lane's money budget is spent." }]);
 		expect(projection.lamp.reasons.slice(0, 1)).toEqual([{ color: "red", text: "The factory's money budget is spent." }]);
 		expect(projection.factory.budget.remaining).toEqual({ nanoUsd: 0, tokens: 10_000_000 - 1000 });
@@ -551,7 +557,7 @@ describe("lamps and stations", () => {
 		expect(closed?.lamp).toEqual({ color: "red", reasons: [{ color: "red", text: "The lane's wall-clock window closed on 2026-12-13, so every task is refused." }] });
 	});
 
-	test("a task passes Gates, Assay and Dock to Main as its events record it, lit green while it is worked on", () => {
+	test("a task passes Gates, Assay and Dock to Main as its events record it, lit green while it is worked on and blue while it awaits review", () => {
 		const cp = { actor: "control-plane", lane: "lane-a", task: "t-1" } as const;
 		const read = input(undefined, [
 			...base,
@@ -573,7 +579,7 @@ describe("lamps and stations", () => {
 			["Main", "closed", 8],
 		]);
 		expect(task(read, "t-1").lamp).toEqual({ color: "white", reasons: [] });
-		for (const [at, station, color] of [[5, "Gates", "green"], [6, "Assay", "green"], [7, "Dock", "white"]] as const) {
+		for (const [at, station, color] of [[5, "Gates", "green"], [6, "Assay", "green"], [7, "Dock", "blue"]] as const) {
 			const tag = flow({ ...read, log: readLog(logPath, at) }).lanes[0]?.tasks[0];
 			expect([at, tag?.station, tag?.lamp.color]).toEqual([at, station, color]);
 		}

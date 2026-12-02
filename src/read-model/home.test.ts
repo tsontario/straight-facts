@@ -6,7 +6,7 @@ import type { EventInput } from "../event-log/event-log";
 import { loadCheckout, type CharterFile, type Checkout } from "./checkout";
 import { readLog } from "./log";
 import { eventSentence, NOTABLE_TYPES } from "./phrasebook";
-import { flow, home, type ReadModelInput } from "./projections";
+import { flow, home, lane, task, type ReadModelInput } from "./projections";
 import { APPROVER, AS_OF, eventTime, recordLog, VISION_EVENTS, writeVisionCheckout } from "./test-support";
 import { NOT_RECORDED, type NeedsYouItem } from "./types";
 
@@ -181,6 +181,29 @@ describe("Needs you", () => {
 	});
 });
 
+describe("every light agrees with Needs you", () => {
+	test("a verified task awaiting review lights itself and its lane blue, as Home's headline counts it, until it merges", () => {
+		const waiting = input();
+		expect(home(waiting).needsYou.map(item => item.kind)).toEqual(["review"]);
+		expect(task(waiting, "t-v2").lamp).toEqual({ color: "blue", reasons: [{ color: "blue", text: "Its pull request awaits your review.", fact: "task.verified", seq: 34 }] });
+		expect(lane(waiting, "lane-v").lane.lamp.color).toBe("blue");
+		const merged = input([...VISION_EVENTS, cp("change.merged", "t-v2", { pull_request: "https://github.com/owner/repo/pull/12", merge_commit: "9".repeat(40) })]);
+		expect([home(merged).needsYou.length, task(merged, "t-v2").lamp.color, lane(merged, "lane-v").lane.lamp.color]).toEqual([0, "white", "amber"]);
+		// Its squash commit on main clears it the same way, before the log records the merge.
+		const history = waiting.checkout.history;
+		if (history === NOT_RECORDED) throw new Error("the vision checkout is a git checkout");
+		const squashed = { ...waiting, checkout: { ...waiting.checkout, history: { ...history, pullRequests: [{ number: 12, title: "Fix the index", commit: "a".repeat(40), date: "2026-12-01T11:00:00.000Z", serves: [], builds: [], malformed: [] }, ...history.pullRequests] } } };
+		expect([home(squashed).needsYou.length, task(squashed, "t-v2").lamp.color, task(squashed, "t-v2").station, task(squashed, "t-v2").after]).toEqual([0, "white", "Main", { kind: "merged on main", number: 12, commit: "a".repeat(40) }]);
+	});
+
+	test("an open lane whose every criterion is built lights blue, as Home asks to close it", () => {
+		const built = withCharter(input([]), allBuilt);
+		expect(home(built).needsYou.map(item => item.kind)).toEqual(["lane_built"]);
+		expect(lane(built, "lane-v").lane.lamp).toEqual({ color: "blue", reasons: [{ color: "blue", text: "All its criteria are built; close it once you've checked they're met." }] });
+		expect(lane(input([]), "lane-v").lane.lamp.color).toBe("white");
+	});
+});
+
 describe("the blue lamp", () => {
 	test("is lit exactly when Needs you isn't empty", () => {
 		const waiting = input();
@@ -260,7 +283,8 @@ describe("Moving now and Waiting to start", () => {
 describe("Recently", () => {
 	test("lists only notable events, newest first, at most ten", () => {
 		const recently = home(input()).recently;
-		expect(recently.map(event => event.seq)).toEqual([40, 38, 37, 36, 35, 34, 32, 30, 29, 27]);
+		// t-v2's session ended (29) because it submitted (27), which is listed: the end is left out.
+		expect(recently.map(event => event.seq)).toEqual([40, 38, 37, 36, 35, 34, 32, 30, 27, 23]);
 		for (const event of recently) expect(NOTABLE_TYPES).toContain(event.type);
 		expect(home(input(VISION_EVENTS, { at: 3 })).recently.map(event => [event.seq, event.type])).toEqual([
 			[2, "task.session_started"],

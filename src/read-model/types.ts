@@ -204,6 +204,13 @@ export interface VerdictMark {
 	readonly seq: number;
 }
 
+/**
+ * One rule for every surface: a task whose pull request's "(#N)" squash commit is on main's first-parent
+ * history is merged, whatever the log has recorded yet; a task run by hand that submitted, with nothing
+ * recorded after (no check result, verification, merge or close), is followed by nothing.
+ */
+export type TaskAfter = { readonly kind: "merged on main"; readonly number: number; readonly commit: string } | { readonly kind: "run by hand"; readonly seq: number; readonly ts: string } | null;
+
 /** A task as it hangs on its lane's line. */
 export interface TaskTag {
 	readonly id: string;
@@ -221,6 +228,8 @@ export interface TaskTag {
 	readonly verdicts: readonly VerdictMark[];
 	/** The newest control-plane `change.submitted`'s pull request. */
 	readonly pullRequest: Recorded<string>;
+	/** What main's history or the log says that the task's state doesn't; null when nothing does. */
+	readonly after: TaskAfter;
 }
 
 /** A halt in force, with the newest `halt.raised` of its scope. */
@@ -551,6 +560,7 @@ export interface TaskProjection extends TimedRoom {
 	readonly closed: Recorded<{ readonly seq: number; readonly ts: string; readonly outcome: Recorded<string>; readonly reason: Recorded<string> }>;
 	/** The newest control-plane `change.submitted`'s pull request. */
 	readonly pullRequest: Recorded<string>;
+	readonly after: TaskAfter;
 	/** The newest `task.run_ended`'s reason: hand runs only. */
 	readonly endReason: Recorded<string>;
 	/** Every event naming the task or one of its verifier sessions and runs, for tracing each figure to the ledger (L-0030). */

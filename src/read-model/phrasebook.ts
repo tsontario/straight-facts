@@ -2,7 +2,7 @@ import { describeAction, parseAction } from "../approvals/requests";
 import type { LoggedEvent } from "../event-log/event-log";
 import type { TaskState } from "../orchestrator/state";
 import { isRecord } from "../util/guards";
-import { NOT_RECORDED, OFF_THE_LINE, type BudgetGauge, type CriterionStatus, type LampColor, type NeedsYouItem, type Recorded, type Station, type TaskProjection, type TaskStation } from "./types";
+import { NOT_RECORDED, OFF_THE_LINE, type BudgetGauge, type CriterionStatus, type LampColor, type NeedsYouItem, type Recorded, type Station, type TaskAfter, type TaskProjection, type TaskStation } from "./types";
 
 /**
  * The phrasebook (decision 0008 §2): the plain words both surfaces use for what the log
@@ -48,8 +48,19 @@ export function gateWords(gate: string | undefined): string {
 /** A task run by hand, before the orchestrator, that submitted: nothing follows its pull request after that. */
 export const HAND_RUN_TERM: Term = { name: "Run by hand", definition: "Hand runs predate the orchestrator, which follows only the tasks it runs: nothing records what happened to a hand run's pull request after it was submitted." };
 
-/** A task's station as a newcomer reads it: held when its state is held. */
-export function stationTerm(station: Recorded<TaskStation>, state: Recorded<TaskState>): Term | undefined {
+/** A task whose pull request's squash commit is on main, though the log doesn't record the merge yet. */
+export const MERGED_ON_MAIN_TERM: Term = { name: "Merged", definition: "Its pull request's squash commit is on main's first-parent history; the log doesn't record the merge yet." };
+
+/** What main's history or the log says of a task that its state doesn't, as every surface names it. */
+export function afterTerm(after: TaskAfter): Term | undefined {
+	if (after === null) return undefined;
+	return after.kind === "merged on main" ? MERGED_ON_MAIN_TERM : { name: "Run by hand: nothing recorded after submission", definition: HAND_RUN_TERM.definition };
+}
+
+/** A task's station as a newcomer reads it: merged or run by hand as `after` says, held when its state is held. */
+export function stationTerm(station: Recorded<TaskStation>, state: Recorded<TaskState>, after: TaskAfter = null): Term | undefined {
+	const shown = afterTerm(after);
+	if (shown !== undefined) return shown;
 	if (state !== NOT_RECORDED && state.state === "held") return HELD_TERM;
 	return station === NOT_RECORDED ? undefined : STATION_TERMS[station];
 }
@@ -572,7 +583,9 @@ export const NOTABLE_TYPES: readonly string[] = [
 	"approval.refused",
 	"approval.withdrawn",
 	"approval.blocked",
+	"approvals.closed",
 	"interruption.pending",
+	"images.cleared",
 	"halt.reported",
 	"halt.raised",
 	"halt.lifted",
@@ -671,6 +684,8 @@ export function taskLead(task: TaskProjection): string {
 	const { state, recorded } = task;
 	if (recorded === NOT_RECORDED || state === NOT_RECORDED) return "No approver recorded this task, so it never ran.";
 	const pullRequest = task.pullRequest === NOT_RECORDED ? "its pull request" : pullRequestWords(task.pullRequest);
+	if (task.after?.kind === "merged on main") return `Merged: the squash commit of pull request #${task.after.number} is on main.`;
+	if (task.after?.kind === "run by hand") return `Run by hand: its work was submitted as ${pullRequest}, and nothing records what happened after.`;
 	switch (state.state) {
 		case "done": {
 			const met = recorded.acceptance.filter(criterion => criterion.verdict !== NOT_RECORDED && criterion.verdict.value === "met").length;

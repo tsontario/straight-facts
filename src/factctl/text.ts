@@ -7,6 +7,7 @@ import {
 	GATE_TERMS,
 	HAND_RUN_TERM,
 	headline,
+	unreadableWords,
 	LAMP_TERMS,
 	localTime,
 	needsYouSentence,
@@ -38,6 +39,7 @@ import {
 	type RulesProjection,
 	type Supervision,
 	type TaskProjection,
+	type TaskAfter,
 	type TaskTag,
 	type WindowGauge,
 } from "../read-model/types";
@@ -48,6 +50,11 @@ import {
  * leads with plain words; the raw facts behind it (event numbers, codes, what is not
  * recorded) follow in brackets, as the console folds them (decision 0008 §3).
  */
+
+/** Home when the log or the checkout can't be read: that is the one thing that needs the approver, and nothing else can be shown. */
+export function unreadableHomeText(part: "log" | "checkout", message: string): string {
+	return lines(`${headline(1)}.`, "\nneeds you: 1", `  1. ${unreadableWords(part)} [${message}]`);
+}
 
 /** Home: the briefing, in the order the console shows it (decision 0008 §1). */
 export function homeText(home: HomeProjection): string {
@@ -70,7 +77,8 @@ export function homeText(home: HomeProjection): string {
 		...home.lanes.map(lane =>
 			lines(
 				`  ${lane.id} ${lane.title === NOT_RECORDED ? lane.id : lane.title}: ${lane.built} of ${lane.criteria} criteria built ${bar(lane.built, lane.criteria)}; recorded spend ${usd(lane.budget.spent.nanoUsd)} of ${usd(lane.budget.total.nanoUsd)}; ${lane.window === NOT_RECORDED ? "no wall-clock window" : `${lane.window.daysLeft} days left`} (factctl lane ${lane.id})`,
-				lane.open.length === 0 ? undefined : `    still open: ${lane.open.map(criterion => `${criterion.number}. ${criterion.title}`).join("; ")}`,
+				laneReason(lane.lamp),
+				lane.open.length === 0 ? undefined : `    still open: ${lane.open.map(criterion => `${criterion.number}. ${criterion.title.replace(/\.$/, "")}`).join("; ")}`,
 			),
 		),
 		home.closedLanes.length === 0 ? undefined : `closed lanes: ${home.closedLanes.length}`,
@@ -172,7 +180,7 @@ export function taskText(projection: TaskProjection): string {
 		`${projection.id}: ${lampText(projection.lamp)}; ${taskLead(projection)}`,
 		reasonsText(projection.lamp, "  "),
 		positionText(projection.log, projection.asOf),
-		`lane: ${projection.lane}; where it is: ${stationText(projection.station, projection.state)}, ${stateWords(projection.state)} [${projection.station}]`,
+		`lane: ${projection.lane}; where it is: ${stationText(projection.station, projection.state, projection.after)}, ${stateWords(projection.state)} [${projection.station}${projection.after?.kind === "merged on main" ? `; squash commit ${projection.after.commit} on main` : ""}]`,
 		recorded === NOT_RECORDED
 			? `recorded: ${NOT_RECORDED}`
 			: lines(
@@ -289,11 +297,18 @@ function criterionText(lane: LaneLine, criterion: CriterionProgress, indent: str
 
 /** Where a task is, in plain words: its station and its state. */
 function tagWhere(task: TaskTag): string {
+	if (task.after !== null) return stationText(task.station, task.state, task.after);
 	return task.state === NOT_RECORDED ? stateWords(task.state) : `${stationText(task.station, task.state)}, ${stateWords(task.state)}`;
 }
 
-function stationText(station: TaskTag["station"], state: TaskTag["state"]): string {
-	return stationTerm(station, state)?.name ?? "never recorded";
+function stationText(station: TaskTag["station"], state: TaskTag["state"], after: TaskAfter = null): string {
+	return stationTerm(station, state, after)?.name ?? "never recorded";
+}
+
+/** A lane light's first reason of its colour, as a line under its row; nothing for an idle light. */
+function laneReason(lamp: Lamp): string | undefined {
+	const reason = lamp.color === "white" ? undefined : lamp.reasons.find(candidate => candidate.color === lamp.color);
+	return reason === undefined ? undefined : `    ${LAMP_TERMS[reason.color].name}: ${reason.text}`;
 }
 
 /** A task's title, or that none is recorded. */

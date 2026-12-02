@@ -2,15 +2,15 @@ import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { DEFAULT_PORT, startConsole, type RunningConsole } from "../console/server";
 import { loadApprovers } from "../control-plane/roster";
-import { EventLogError, type EventLog } from "../event-log/event-log";
+import { EventLogError, NoEventLogError, type EventLog } from "../event-log/event-log";
 import { EVENT_LOG_PATH, HALT_DIR, openEventLog } from "../control-plane/state";
 import { HaltError, raiseHaltAsApprover } from "../halt/halt";
 import { CHECKOUT_ROOT, CheckoutError, loadCheckout } from "../read-model/checkout";
 import { readInput } from "../read-model/input";
 import { ReplayError } from "../read-model/log";
-import { flow, halt, home, lane, ledger, ProjectionError, rules, task } from "../read-model/projections";
+import { flow, halt, home, lane, ledger, ProjectionError, rules, task, type ReadModelInput } from "../read-model/projections";
 import type { LedgerFilter, Projection } from "../read-model/types";
-import { flowText, haltText, homeText, laneProjectionText, ledgerText, rulesText, taskText } from "./text";
+import { flowText, haltText, homeText, laneProjectionText, ledgerText, rulesText, taskText, unreadableHomeText } from "./text";
 
 /**
  * `factctl`, the control plane's command line (decision 0005 §2): one entry point with a
@@ -146,7 +146,16 @@ async function run(args: readonly string[], context: FactctlContext): Promise<nu
 	}
 
 	if (command === "rules") return print(rules(await loadCheckout(context.checkoutRoot)), rulesText, values.json, context);
-	const input = await readInput({ ...context, at: values.at === undefined ? undefined : eventNumber(values.at) });
+	const at = values.at === undefined ? undefined : eventNumber(values.at);
+	let input: ReadModelInput;
+	try {
+		input = await readInput({ ...context, at });
+	} catch (error) {
+		// A log or checkout that can't be read is the one thing that needs the approver (decision 0008 §1): Home says so, and exits 1 as every room does on a fault.
+		if (command !== "home" || values.json || error instanceof NoEventLogError || !(error instanceof EventLogError || error instanceof CheckoutError)) throw error;
+		context.out(unreadableHomeText(error instanceof CheckoutError ? "checkout" : "log", error.message));
+		return 1;
+	}
 	const snapshot = input.log;
 	switch (command) {
 		case "home":
