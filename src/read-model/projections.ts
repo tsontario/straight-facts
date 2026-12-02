@@ -12,9 +12,9 @@ import { HEAD_MOVES, taskState, type TaskState } from "../orchestrator/state";
 import { isRecord } from "../util/guards";
 import type { CharterFile, Checkout, MarkdownFile } from "./checkout";
 import type { LogSnapshot } from "./log";
+import { codeWords, eventSentence, LAMP_TERMS, PROBLEM_WORDS, scopeWords, sentenceCase, stateWords, VERIFIER_ID } from "./phrasebook";
 import {
 	LAMP_ORDER,
-	LAMP_WORDS,
 	NOT_RECORDED,
 	OFF_THE_LINE,
 	PROJECTION_VERSION,
@@ -113,8 +113,6 @@ const OFF_NORMAL: Readonly<Record<string, readonly string[]>> = {
 const RUNNING_STATES: readonly string[] = ["working", "gating", "verifying"];
 /** Enforcement states that count as in force for L-0037 (laws/README.md); anything else, misspellings included, does not. */
 const ENFORCED: readonly string[] = ["runtime", "ci", "review"];
-/** A verifier session's id, `<task>--v<n>`, or one of its runs', `<task>--v<n>--r<m>`: a task id has no `--`. */
-const VERIFIER_ID = /^(.+?)--v\d+(?:--r\d+)?$/;
 /**
  * A criterion names a decision by linking its record. A link to one of its sections, with
  * `§` in its text or just after it, cites a part of the decision rather than naming it. A
@@ -158,14 +156,16 @@ export function flow(input: ReadModelInput): FlowProjection {
 	const window = windowGauge(checkout.factoryWindow, asOf);
 	const desk = deskSlips(replay);
 	const reasons: LampReason[] = [
-		...replay.halts.map(halt => ({ color: "red" as const, text: `halt in force: ${halt.scope}`, seq: halt.seq })),
-		...budgetReasons("the factory's", budget, window, true),
-		...desk.waitingOnYou.filter(slip => slip.kind === "interruption").map(slip => ({ color: "blue" as const, text: `interruption: ${slip.category}; no answer recorded`, seq: slip.seq })),
+		...replay.halts.map(haltReason),
+		...budgetReasons("The factory's", budget, window, true),
+		...desk.waitingOnYou
+			.filter(slip => slip.kind === "interruption")
+			.map(slip => ({ color: "blue" as const, text: `You are asked to decide: ${codeWords("interruption.pending", slip.category)}. No answer is recorded.`, fact: `interruption.pending: ${slip.category}`, seq: slip.seq })),
 		// Each lit lane by the first of its own reasons that gives its colour, with that reason's event.
 		...lanes.flatMap(lane => {
 			if (lane.lamp.color === "white") return [];
 			const first = lane.lamp.reasons.find(reason => reason.color === lane.lamp.color);
-			return [{ color: lane.lamp.color, text: `${lane.id}: ${first?.text ?? LAMP_WORDS[lane.lamp.color]}`, ...(first?.seq === undefined ? {} : { seq: first.seq }) }];
+			return [{ ...first, color: lane.lamp.color, text: `${lane.id}: ${first?.text ?? LAMP_TERMS[lane.lamp.color].name}` }];
 		}),
 	];
 	return {
@@ -415,8 +415,8 @@ function laneLine(replay: Replay, charter: CharterFile): LaneLine {
 	const window = windowGauge(charter.charter.window, asOf);
 	const views = [...replay.tasks.values()].filter(facts => facts.lane === charter.id).map(facts => taskView(replay, facts));
 	const reasons: LampReason[] = [
-		...replay.halts.filter(halt => halt.scope === "factory" || halt.scope === `lane:${charter.id}`).map(halt => ({ color: "red" as const, text: `halt in force: ${halt.scope}`, seq: halt.seq })),
-		...budgetReasons("the lane's", budget, window, charter.charter.open),
+		...replay.halts.filter(halt => halt.scope === "factory" || halt.scope === `lane:${charter.id}`).map(haltReason),
+		...budgetReasons("The lane's", budget, window, charter.charter.open),
 		// A closed task, or one never recorded, no longer lights its lane, except to ask the approver.
 		...views.flatMap(view => view.tag.lamp.reasons.filter(reason => view.open || reason.color === "blue").map(reason => ({ ...reason, text: `${view.tag.id}: ${reason.text}` }))),
 	];
@@ -610,24 +610,27 @@ function taskView(replay: Replay, facts: TaskFacts): TaskView {
 	const last = stamps.at(-1);
 	const entered = last ? { seq: last.seq } : {};
 	if (state === undefined) {
-		for (const event of own.filter(candidate => candidate.type === "task.refused")) reasons.push({ color: "amber", text: `recording refused: ${codeOf(event)}`, seq: event.seq });
+		for (const event of own.filter(candidate => candidate.type === "task.refused")) reasons.push({ color: "amber", text: `It was refused, so never recorded: ${codeWords("task.refused", codeOf(event))}.`, fact: `task.refused: ${codeOf(event)}`, seq: event.seq });
 	} else if (state.state === "closed" && state.outcome === "not_done") {
-		reasons.push({ color: "amber", text: `closed, not done: ${state.reason}`, ...entered });
+		reasons.push({ color: "amber", text: `Closed without being done: ${codeWords("task.closed", state.reason)}.`, fact: `task.closed: not_done, ${state.reason}`, ...entered });
 	} else if (open) {
 		for (const halt of replay.halts) {
-			if (scopeCovers(halt.scope, { lane: facts.lane ?? "", repo: repo ?? "" })) reasons.push({ color: "red", text: `halt in force: ${halt.scope}`, seq: halt.seq });
+			if (scopeCovers(halt.scope, { lane: facts.lane ?? "", repo: repo ?? "" })) reasons.push(haltReason(halt));
 		}
-		if (state.state === "held") reasons.push({ color: "red", text: `held: ${state.code}`, ...entered });
+		if (state.state === "held") reasons.push({ color: "red", text: `Held: ${codeWords("task.held", state.code)}.`, fact: `task.held: ${state.code}`, ...entered });
 		reasons.push(...offNormal(facts), ...failedChecks(own));
-		if (RUNNING_STATES.includes(state.state)) reasons.push({ color: "green", text: state.state, ...entered });
+		if (RUNNING_STATES.includes(state.state)) reasons.push({ color: "green", text: `${sentenceCase(stateWords(state))}.`, fact: state.state, ...entered });
 		// A catch-up's conflict on the head sends submitted work back to the queue for a `conflict` session: it waits at its gates.
-		if (state.state === "queued" && submitted && conflictOnHead(own)) reasons.push({ color: "green", text: "conflict session queued", ...entered });
+		if (state.state === "queued" && submitted && conflictOnHead(own)) reasons.push({ color: "green", text: "Queued for a session to resolve its conflict with main.", fact: "conflict session queued", ...entered });
 	}
 	for (const record of openRequests(replay.channel).filter(candidate => candidate.task === facts.id)) {
-		reasons.push({ color: "blue", text: `approval requested on issue #${record.issue}` });
+		reasons.push({ color: "blue", text: `It asks for your approval on approvals issue #${record.issue}.`, fact: `approval.requested: ${record.request}` });
 	}
 	for (const { start, stop } of sandboxes([...facts.events, ...facts.verifier])) {
-		if (stop === undefined) reasons.push({ color: "green", text: `${start.task === facts.id ? "session" : `${start.task ?? ""} session`} started; no stop recorded`, seq: start.seq });
+		if (stop === undefined) {
+			const whose = start.task === facts.id ? "Its session's sandbox" : VERIFIER_ID.exec(start.task ?? "")?.[3] === undefined ? "Its verifier's sandbox" : "A sandbox its verifier ran a command in";
+			reasons.push({ color: "green", text: `${whose} is running: no stop is recorded.`, fact: `${start.task ?? ""} sandbox.started; no sandbox.stopped`, seq: start.seq });
+		}
 	}
 	const submission = own.findLast(event => event.type === "change.submitted" && isRecord(event.payload) && typeof event.payload.pull_request === "string");
 	return {
@@ -668,9 +671,16 @@ function offNormal(facts: TaskFacts): LampReason[] {
 		const clearedBy = OFF_NORMAL[event.type];
 		if (event.seq <= since || clearedBy === undefined) continue;
 		const past = events.some(later => later.seq > event.seq && clearedBy.includes(later.type) && (later.type !== "sandbox.started" || later.task === event.task));
-		if (!past) reasons.push({ color: "amber", text: `${event.type}${isRecord(event.payload) && typeof event.payload.code === "string" ? `: ${event.payload.code}` : ""}`, seq: event.seq });
+		if (!past) reasons.push({ color: "amber", text: PROBLEM_WORDS[event.type]?.(event) ?? eventSentence(event), fact: factOf(event), seq: event.seq });
 	}
 	return reasons;
+}
+
+/** An event's raw fact: its type, and its refusal code or, for events that record one instead, its reason. */
+function factOf(event: LoggedEvent): string {
+	const payload = isRecord(event.payload) ? event.payload : {};
+	const code = typeof payload.code === "string" ? payload.code : typeof payload.reason === "string" ? payload.reason : undefined;
+	return code === undefined ? event.type : `${event.type}: ${code}`;
 }
 
 /**
@@ -689,11 +699,17 @@ function failedChecks(own: readonly LoggedEvent[]): LampReason[] {
 	}
 	for (const [gate, event] of newestByGate) {
 		const result = isRecord(event.payload) ? event.payload.result : undefined;
-		if (result !== "passed") reasons.push({ color: "amber", text: `gate ${gate}: ${typeof result === "string" ? result : NOT_RECORDED}`, seq: event.seq });
+		if (result !== "passed") {
+			const value = typeof result === "string" ? result : NOT_RECORDED;
+			reasons.push({ color: "amber", text: `The ${gate} check ${value === NOT_RECORDED ? "has no recorded result" : codeWords("gate.result", value)} on its newest commit.`, fact: `gate.result ${gate}: ${value}`, seq: event.seq });
+		}
 	}
 	const verdict = own.findLast(event => event.type === "verification.verdict" && onHead(event));
 	const outcome = verdict && isRecord(verdict.payload) ? verdict.payload.outcome : undefined;
-	if (verdict && outcome !== "pass") reasons.push({ color: "amber", text: `verdict: ${typeof outcome === "string" ? outcome : NOT_RECORDED}`, seq: verdict.seq });
+	if (verdict && outcome !== "pass") {
+		const value = typeof outcome === "string" ? outcome : NOT_RECORDED;
+		reasons.push({ color: "amber", text: `The verifier's verdict on its newest commit: ${codeWords("verification.verdict", value)}.`, fact: `verification.verdict: ${value}`, seq: verdict.seq });
+	}
 	return reasons;
 }
 
@@ -922,11 +938,16 @@ function supervision(laws: readonly MarkdownFile[]): Supervision {
 /** Red reasons for a budget spent, and for an open scope's window closed or not given, which refuses every task (L-0027). */
 function budgetReasons(whose: string, budget: BudgetGauge, window: Recorded<WindowGauge>, open: boolean): LampReason[] {
 	const reasons: LampReason[] = [];
-	if (budget.remaining.nanoUsd <= 0) reasons.push({ color: "red", text: `${whose} money budget is spent` });
-	if (budget.remaining.tokens <= 0) reasons.push({ color: "red", text: `${whose} token budget is spent` });
-	if (open && window === NOT_RECORDED) reasons.push({ color: "red", text: `${whose} wall-clock window is not given, so every task is refused` });
-	else if (open && window !== NOT_RECORDED && !window.open) reasons.push({ color: "red", text: `${whose} wall-clock window closed on ${window.closes}` });
+	if (budget.remaining.nanoUsd <= 0) reasons.push({ color: "red", text: `${whose} money budget is spent.` });
+	if (budget.remaining.tokens <= 0) reasons.push({ color: "red", text: `${whose} token budget is spent.` });
+	if (open && window === NOT_RECORDED) reasons.push({ color: "red", text: `${whose} wall-clock window is not given, so every task is refused.` });
+	else if (open && window !== NOT_RECORDED && !window.open) reasons.push({ color: "red", text: `${whose} wall-clock window closed on ${window.closes}, so every task is refused.` });
 	return reasons;
+}
+
+/** A halt in force, as a red reason with the `halt.raised` that put it in force. */
+function haltReason(halt: HaltInForce): LampReason {
+	return { color: "red", text: `A halt of ${scopeWords(halt.scope)} is in force.`, fact: `halt in force: ${halt.scope}`, seq: halt.seq };
 }
 
 function lamp(reasons: readonly LampReason[]): Lamp {

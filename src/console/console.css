@@ -1071,11 +1071,17 @@ button {
 	white-space: nowrap;
 }
 
-.ledger td.payload {
+.ledger td.said {
+	white-space: normal;
+	min-width: 280px;
+}
+
+.ledger code.payload {
+	display: block;
 	max-width: 420px;
-	overflow: hidden;
-	text-overflow: ellipsis;
-	color: var(--ink-dim);
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
+	font-size: 11px;
 }
 
 .ledger tr:hover td {
@@ -1885,4 +1891,100 @@ table.mini td {
 	.rail {
 		grid-template-columns: repeat(3, 1fr);
 	}
+}
+
+/* Plain terms carry their definition on hover (decision 0008 §2). */
+
+abbr.term,
+abbr.lamp-word,
+abbr.badge,
+abbr.type,
+abbr.nr,
+abbr.chain-ok,
+abbr.chain-broken {
+	text-decoration: underline dotted color-mix(in srgb, currentColor 45%, transparent);
+	text-underline-offset: 3px;
+	cursor: help;
+}
+
+/* The raw facts behind an item, folded (decision 0008 §3). */
+
+details.raw {
+	margin-top: 4px;
+	font-size: 12px;
+	color: var(--ink-dim);
+}
+
+.paper details.raw {
+	color: var(--paper-faint);
+}
+
+details.raw > summary {
+	width: fit-content;
+	cursor: pointer;
+	list-style: none;
+	font-size: 11px;
+	letter-spacing: 0.04em;
+	opacity: 0.8;
+}
+
+details.raw > summary::before {
+	content: "▸ ";
+}
+
+details.raw[open] > summary::before {
+	content: "▾ ";
+}
+
+.raw-facts {
+	display: grid;
+	grid-template-columns: max-content 1fr;
+	gap: 2px 12px;
+	margin: 6px 0 0;
+}
+
+.raw-facts dt {
+	font-weight: 600;
+}
+
+.raw-facts dd {
+	margin: 0;
+	overflow-wrap: anywhere;
+}
+
+.raw-list {
+	margin: 0;
+	padding-left: 16px;
+}
+
+.lede {
+	margin: 4px 0 16px;
+	font-size: 15px;
+}
+
+.glossary {
+	padding: 16px 18px;
+}
+
+.glossary h3 {
+	margin-top: 14px;
+}
+
+.glossary h4 {
+	margin: 10px 0 4px;
+}
+
+.glossary-list {
+	display: grid;
+	grid-template-columns: minmax(160px, max-content) 1fr;
+	gap: 4px 16px;
+	margin: 6px 0;
+}
+
+.glossary-list dt {
+	font-weight: 600;
+}
+
+.glossary-list dd {
+	margin: 0;
 }

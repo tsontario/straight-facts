@@ -647,13 +647,14 @@ Appended when an approved action will not be carried out:
 
 - `expired`, by the executor, when it polls a task's granted request whose `until` day has passed and which has no outcome; or by `syncChannel`, for an open granted request with no outcome whose `until` has passed.
 - `failed`, by the executor, when applying the action threw.
+- `session_ended`, by `syncChannel`, for an open request with no outcome and no refusal whose task's session has ended, once every reply on its issue has been read.
 
 Actor: `control-plane`. Lane and task: both set, from the request.
 
 | Field | Present | Holds |
 | --- | --- | --- |
 | `request` | always | The request. |
-| `code` | always | `expired` or `failed`. |
+| `code` | always | `expired`, `failed` or `session_ended`. |
 
 ### `approvals.closed`
 

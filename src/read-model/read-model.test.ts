@@ -42,7 +42,7 @@ const t1: TaskTag = {
 	state: { state: "submitted" },
 	station: "Gates",
 	// Its refused submission (event 6) no longer lights it: it submitted since (event 8).
-	lamp: { color: "blue", reasons: [{ color: "blue", text: "approval requested on issue #41" }] },
+	lamp: { color: "blue", reasons: [{ color: "blue", text: "It asks for your approval on approvals issue #41.", fact: "approval.requested: req-1" }] },
 	serves: NOT_RECORDED,
 	verdicts: [],
 	pullRequest: PULL_REQUEST,
@@ -58,8 +58,8 @@ const t2: TaskTag = {
 	lamp: {
 		color: "green",
 		reasons: [
-			{ color: "green", text: "working", seq: 13 },
-			{ color: "green", text: "session started; no stop recorded", seq: 13 },
+			{ color: "green", text: "A session is working on it.", fact: "working", seq: 13 },
+			{ color: "green", text: "Its session's sandbox is running: no stop is recorded.", fact: "t-2 sandbox.started; no sandbox.stopped", seq: 13 },
 		],
 	},
 	serves: NOT_RECORDED,
@@ -80,9 +80,9 @@ const laneA: LaneLine = {
 	lamp: {
 		color: "blue",
 		reasons: [
-			{ color: "blue", text: "t-1: approval requested on issue #41" },
-			{ color: "green", text: "t-2: working", seq: 13 },
-			{ color: "green", text: "t-2: session started; no stop recorded", seq: 13 },
+			{ color: "blue", text: "t-1: It asks for your approval on approvals issue #41.", fact: "approval.requested: req-1" },
+			{ color: "green", text: "t-2: A session is working on it.", fact: "working", seq: 13 },
+			{ color: "green", text: "t-2: Its session's sandbox is running: no stop is recorded.", fact: "t-2 sandbox.started; no sandbox.stopped", seq: 13 },
 		],
 	},
 	quiet: false,
@@ -109,8 +109,8 @@ const laneB: LaneLine = {
 	lamp: {
 		color: "red",
 		reasons: [
-			{ color: "red", text: "halt in force: lane:lane-b", seq: 17 },
-			{ color: "red", text: "the lane's wall-clock window is not given, so every task is refused" },
+			{ color: "red", text: "A halt of lane lane-b is in force.", fact: "halt in force: lane:lane-b", seq: 17 },
+			{ color: "red", text: "The lane's wall-clock window is not given, so every task is refused." },
 		],
 	},
 	quiet: false,
@@ -129,7 +129,7 @@ const laneB: LaneLine = {
 			repo: NOT_RECORDED,
 			state: NOT_RECORDED,
 			station: NOT_RECORDED,
-			lamp: { color: "amber", reasons: [{ color: "amber", text: "recording refused: no_criteria", seq: 14 }] },
+			lamp: { color: "amber", reasons: [{ color: "amber", text: "It was refused, so never recorded: the task file gives no acceptance criteria.", fact: "task.refused: no_criteria", seq: 14 }] },
 			serves: NOT_RECORDED,
 			verdicts: [],
 			pullRequest: NOT_RECORDED,
@@ -163,17 +163,17 @@ const laneC: LaneLine = {
 describe("the read model, rebuilt from a recorded log", () => {
 	test("the Flow: every lane's line, the factory's halt, budget, supervision and lamp", () => {
 		expect(flow(input())).toEqual({
-			version: 3,
+			version: 4,
 			room: "flow",
 			log: { at: 21, head: 21, atTime: eventTime(21), chain: chain21 },
 			asOf: AS_OF.toISOString(),
 			lamp: {
 				color: "red",
 				reasons: [
-					{ color: "red", text: "halt in force: lane:lane-b", seq: 17 },
-					{ color: "blue", text: "interruption: image_pin_stale; no answer recorded", seq: 15 },
-					{ color: "blue", text: "lane-a: t-1: approval requested on issue #41" },
-					{ color: "red", text: "lane-b: halt in force: lane:lane-b", seq: 17 },
+					{ color: "red", text: "A halt of lane lane-b is in force.", fact: "halt in force: lane:lane-b", seq: 17 },
+					{ color: "blue", text: "You are asked to decide: a sandbox image's pin is more than 31 days old. No answer is recorded.", fact: "interruption.pending: image_pin_stale", seq: 15 },
+					{ color: "blue", text: "lane-a: t-1: It asks for your approval on approvals issue #41.", fact: "approval.requested: req-1" },
+					{ color: "red", text: "lane-b: A halt of lane lane-b is in force.", fact: "halt in force: lane:lane-b", seq: 17 },
 				],
 			},
 			// The factory halt was lifted by an approver; the lift by someone off the roster lifts nothing.
@@ -213,22 +213,22 @@ describe("the read model, rebuilt from a recorded log", () => {
 				lamp: {
 					color: "green",
 					reasons: [
-						{ color: "green", text: "working", seq: 2 },
-						{ color: "green", text: "session started; no stop recorded", seq: 2 },
+						{ color: "green", text: "A session is working on it.", fact: "working", seq: 2 },
+						{ color: "green", text: "Its session's sandbox is running: no stop is recorded.", fact: "t-1 sandbox.started; no sandbox.stopped", seq: 2 },
 					],
 				},
 			},
 		]);
 		expect(projection.lanes[0]?.budget.spent).toEqual({ nanoUsd: usd(0.15), tokens: 700 });
 		expect(projection.lanes[0]?.window).toEqual({ start: "2026-11-01", weeks: 6, closes: "2026-12-13", daysLeft: 12, open: true });
-		expect(projection.lanes[1]?.lamp.reasons).toEqual([{ color: "red", text: "the lane's wall-clock window is not given, so every task is refused" }]);
+		expect(projection.lanes[1]?.lamp.reasons).toEqual([{ color: "red", text: "The lane's wall-clock window is not given, so every task is refused." }]);
 		expect(flow({ ...input(0), asOf: AS_OF }).lanes.flatMap(line => line.tasks)).toEqual([]);
 	});
 
 	test("a lane's screen: its line and its charter as written", () => {
 		const projection = lane(input(), "lane-a");
 		expect(projection).toEqual({
-			version: 3,
+			version: 4,
 			room: "lane",
 			log: { at: 21, head: 21, atTime: eventTime(21), chain: chain21 },
 			asOf: AS_OF.toISOString(),
@@ -248,7 +248,7 @@ describe("the read model, rebuilt from a recorded log", () => {
 
 	test("a task's traveler: what was recorded, each state with its event, sessions, spend and pull request", () => {
 		expect(task(input(), "t-1")).toEqual({
-			version: 3,
+			version: 4,
 			room: "task",
 			log: { at: 21, head: 21, atTime: eventTime(21), chain: chain21 },
 			asOf: AS_OF.toISOString(),
@@ -340,7 +340,7 @@ describe("the read model, rebuilt from a recorded log", () => {
 			{ type: "approval.granted", actor: APPROVER, lane: "lane-a", task: "t-2", payload: { request: "req-2", comment: 900, until: "2026-12-05" } },
 		];
 		expect(desk(input(undefined, granted))).toEqual({
-			version: 3,
+			version: 4,
 			room: "desk",
 			log: { at: 23, head: 23, atTime: eventTime(23), chain: { ok: true, count: 23 } },
 			waitingOnYou: [
@@ -384,7 +384,7 @@ describe("the read model, rebuilt from a recorded log", () => {
 
 	test("the Stop room: the halts in force, the scopes, and the sessions a halt would stop", () => {
 		expect(halt(input())).toEqual({
-			version: 3,
+			version: 4,
 			room: "halt",
 			log: { at: 21, head: 21, atTime: eventTime(21), chain: chain21 },
 			inForce: [{ scope: "lane:lane-b", by: APPROVER, reason: "beta misbehaves", seq: 17, ts: eventTime(17) }],
@@ -494,7 +494,11 @@ describe("lamps and stations", () => {
 	test("a task closed not done is off the line and amber, and no longer lights its lane", () => {
 		const read = input(undefined, [...base, { type: "task.run_ended", actor: "control-plane", lane: "lane-a", task: "t-1", payload: { reason: "deadline", pull_request: null, follow_ups: 0 } }]);
 		const tag = flow(read).lanes[0]?.tasks[0];
-		expect([tag?.station, tag?.state, tag?.lamp]).toEqual(["off the line", { state: "closed", outcome: "not_done", reason: "deadline" }, { color: "amber", reasons: [{ color: "amber", text: "closed, not done: deadline", seq: 2 }] }]);
+		expect([tag?.station, tag?.state, tag?.lamp]).toEqual([
+			"off the line",
+			{ state: "closed", outcome: "not_done", reason: "deadline" },
+			{ color: "amber", reasons: [{ color: "amber", text: "Closed without being done: its sessions used all the minutes it was given.", fact: "task.closed: not_done, deadline", seq: 2 }] },
+		]);
 		expect(flow(read).lanes[0]?.lamp).toEqual({ color: "white", reasons: [] });
 		expect(flow(read).lanes[0]?.quiet).toBe(true);
 	});
@@ -503,7 +507,7 @@ describe("lamps and stations", () => {
 		const read = input(undefined, [...base, { type: "halt.raised", actor: APPROVER, payload: { scope: "repo:owner/repo", reason: "" } }]);
 		const line = flow(read).lanes[0];
 		expect(line?.tasks[0]?.station).toBe("Orders");
-		expect(line?.tasks[0]?.lamp).toEqual({ color: "red", reasons: [{ color: "red", text: "halt in force: repo:owner/repo", seq: 2 }] });
+		expect(line?.tasks[0]?.lamp).toEqual({ color: "red", reasons: [{ color: "red", text: "A halt of repository owner/repo is in force.", fact: "halt in force: repo:owner/repo", seq: 2 }] });
 		expect(line?.lamp.color).toBe("red");
 		expect(line?.quiet).toBe(false);
 	});
@@ -518,9 +522,9 @@ describe("lamps and stations", () => {
 		});
 		const read = input(undefined, [reserve("lane-c", "t-9", 0, 1000), reserve("lane-a", "t-8", usd(100), 0)]);
 		const projection = flow(read);
-		expect(projection.lanes[2]?.lamp).toEqual({ color: "red", reasons: [{ color: "red", text: "the lane's token budget is spent" }] });
-		expect(projection.lanes[0]?.lamp.reasons).toEqual([{ color: "red", text: "the lane's money budget is spent" }]);
-		expect(projection.lamp.reasons.slice(0, 1)).toEqual([{ color: "red", text: "the factory's money budget is spent" }]);
+		expect(projection.lanes[2]?.lamp).toEqual({ color: "red", reasons: [{ color: "red", text: "The lane's token budget is spent." }] });
+		expect(projection.lanes[0]?.lamp.reasons).toEqual([{ color: "red", text: "The lane's money budget is spent." }]);
+		expect(projection.lamp.reasons.slice(0, 1)).toEqual([{ color: "red", text: "The factory's money budget is spent." }]);
 		expect(projection.factory.budget.remaining).toEqual({ nanoUsd: 0, tokens: 10_000_000 - 1000 });
 	});
 
@@ -533,7 +537,7 @@ describe("lamps and stations", () => {
 		expect(later?.window).toEqual({ start: "2026-11-01", weeks: 6, closes: "2026-12-13", daysLeft: 1, open: true });
 		const closed = flow({ ...read, asOf: new Date("2026-12-13T00:00:00Z") }).lanes[0];
 		expect(closed?.window).toEqual({ start: "2026-11-01", weeks: 6, closes: "2026-12-13", daysLeft: 0, open: false });
-		expect(closed?.lamp).toEqual({ color: "red", reasons: [{ color: "red", text: "the lane's wall-clock window closed on 2026-12-13" }] });
+		expect(closed?.lamp).toEqual({ color: "red", reasons: [{ color: "red", text: "The lane's wall-clock window closed on 2026-12-13, so every task is refused." }] });
 	});
 
 	test("a task passes Gates, Assay and Dock to Main as its events record it, lit green while it is worked on", () => {
@@ -585,7 +589,7 @@ describe("lamps and stations", () => {
 			["Gates", "submitted", 4],
 			["Gates", "held", 5],
 		]);
-		expect(projection.lamp).toEqual({ color: "red", reasons: [{ color: "red", text: "held: lane_budget", seq: 5 }] });
+		expect(projection.lamp).toEqual({ color: "red", reasons: [{ color: "red", text: "Held: what its next session may spend doesn't fit in what remains of its lane's budget.", fact: "task.held: lane_budget", seq: 5 }] });
 	});
 
 	test("events from anyone but the control plane move nothing, and only an approver records a task", () => {

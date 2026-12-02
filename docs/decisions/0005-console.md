@@ -113,6 +113,8 @@ The console is organised by how work moves, not by kinds of record.
 | Dock | its pull request waits for an approver's review ([L-0039](../../laws/L-0039-merge-authority.md)) | Its arrival is: `task.verified`. Reviews are not events. |
 | Main | it is merged | Yes, since decision 0007's step 4: `change.merged`, which the orchestrator follows with `task.closed`, outcome `merged`. |
 
+The surfaces show these stations, and the lamps below, by the plain names of [decision 0008](0008-console-briefing.md) §2: Queued (or Held), Working, Checks, Verifying, Awaiting your review and Merged; the internal names stay in the events and the JSON.
+
 **Two views of one lane.**
 
 - The Vision, the console's home, shows every lane by what its charter asks: each success criterion with the work linked to it, and how far that work has come (§6). Work that serves no criterion is listed apart, as upkeep.
@@ -186,6 +188,7 @@ Open question 5 asked how a task names the lane criterion it serves, and who rec
   - _carried steps:_ a pull request that carries a closed stacked pull request's step names that step in its own `Builds:` lines, beside its own. `lanes/carried.toml`, protected core like every charter, records the history from before that: each entry names the merged pull request, the closed one it carried, and the steps. The read model credits them to the merged pull request, shown as "#55, carrying #53", and reports an entry that is malformed or names a pull request not merged on `main`;
   - _met:_ no charter marks a criterion met yet, so both surfaces show "met: not recorded", and say that the approver attests it.
   - Where the checkout is not a git checkout, or git can't read its history, nothing is known of merged pull requests: a criterion no task serves is "not recorded".
+  - Since [decision 0008](0008-console-briefing.md) §3, neither placeholder is shown as such: "Met" is said once per open lane, as recorded by the approver closing it, and a criterion whose history can't be read is "Not known", with why on hover.
 - **Its evidence is shown under it:** each merged pull request, with its number, title, date and how it links; each task, with its station, lamp and verdicts; and each step of each decision it names, built by which pull request or not built. Merged pull requests linked to no criterion, and links that name no lane, criterion, decision or step the checkout has, are listed apart.
 - **Limits.** A pull request is credited with the step its line names: nothing checks that it built all of that step. "Built" says each step has merged work, not that the criterion is shown. A link line is its author's claim, which review checks.
 
