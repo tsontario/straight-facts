@@ -180,7 +180,7 @@ export function taskText(projection: TaskProjection): string {
 		`${projection.id}: ${lampText(projection.lamp)}; ${taskLead(projection)}`,
 		reasonsText(projection.lamp, "  "),
 		positionText(projection.log, projection.asOf),
-		`lane: ${projection.lane}; where it is: ${stationText(projection.station, projection.state, projection.after)}, ${stateWords(projection.state)} [${projection.station}${projection.after?.kind === "merged on main" ? `; squash commit ${projection.after.commit} on main` : ""}]`,
+		`lane: ${projection.lane}; where it is: ${projection.after === null ? `${stationText(projection.station, projection.state)}, ${stateWords(projection.state)}` : stationText(projection.station, projection.state, projection.after)} [${projection.station}${projection.after?.kind === "merged on main" ? `; squash commit ${projection.after.commit} on main` : ""}]`,
 		recorded === NOT_RECORDED
 			? `recorded: ${NOT_RECORDED}`
 			: lines(

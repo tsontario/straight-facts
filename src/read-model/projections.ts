@@ -660,7 +660,7 @@ function taskView(replay: Replay, facts: TaskFacts): TaskView {
 	const entered = last ? { seq: last.seq } : {};
 	const submission = own.findLast(event => event.type === "change.submitted" && isRecord(event.payload) && typeof event.payload.pull_request === "string");
 	const pullRequest = submission && isRecord(submission.payload) ? text(submission.payload.pull_request) : NOT_RECORDED;
-	const merged = mergedOnMain(replay.input.checkout, pullRequest);
+	const merged = mergedOnMain(replay.input.checkout, pullRequest, repo);
 	const submittedLast = own.findLast(event => event.type === "change.submitted");
 	const handRun =
 		state !== undefined &&
@@ -1174,10 +1174,14 @@ function recentEvents(events: readonly LoggedEvent[]): LoggedEvent[] {
 	return listed;
 }
 
-/** The merged pull request whose squash commit, ending "(#N)", main's first-parent history holds: it is merged, whether or not the log records it yet. */
-function mergedOnMain(checkout: Checkout, pullRequest: Recorded<string>): MergedPullRequest | undefined {
-	const number = pullRequest === NOT_RECORDED ? undefined : /\/pull\/(\d+)$/.exec(pullRequest)?.[1];
-	return number === undefined || checkout.history === NOT_RECORDED ? undefined : checkout.history.pullRequests.find(pr => pr.number === Number(number));
+/**
+ * The merged pull request whose squash commit, ending "(#N)", main's first-parent history holds: it is merged, whether
+ * or not the log records it yet. Only a pull request on the task's own repository counts: "(#N)" names no repository.
+ */
+function mergedOnMain(checkout: Checkout, pullRequest: Recorded<string>, repo: string | undefined): MergedPullRequest | undefined {
+	const match = pullRequest === NOT_RECORDED ? null : /\/([^/]+\/[^/]+)\/pull\/(\d+)$/.exec(pullRequest);
+	if (match === null || repo === undefined || match[1]?.toLowerCase() !== repo || checkout.history === NOT_RECORDED) return undefined;
+	return checkout.history.pullRequests.find(pr => pr.number === Number(match[2]));
 }
 
 /** The repository the task's recording names, in lowercase as halt scopes are. */

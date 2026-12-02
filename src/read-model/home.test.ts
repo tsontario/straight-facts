@@ -5,7 +5,7 @@ import { join } from "node:path";
 import type { EventInput } from "../event-log/event-log";
 import { loadCheckout, type CharterFile, type Checkout } from "./checkout";
 import { readLog } from "./log";
-import { eventSentence, NOTABLE_TYPES } from "./phrasebook";
+import { afterTerm, eventSentence, NOTABLE_TYPES, stationTerm } from "./phrasebook";
 import { flow, home, lane, task, type ReadModelInput } from "./projections";
 import { APPROVER, AS_OF, eventTime, recordLog, VISION_EVENTS, writeVisionCheckout } from "./test-support";
 import { NOT_RECORDED, type NeedsYouItem } from "./types";
@@ -194,6 +194,15 @@ describe("every light agrees with Needs you", () => {
 		if (history === NOT_RECORDED) throw new Error("the vision checkout is a git checkout");
 		const squashed = { ...waiting, checkout: { ...waiting.checkout, history: { ...history, pullRequests: [{ number: 12, title: "Fix the index", commit: "a".repeat(40), date: "2026-12-01T11:00:00.000Z", serves: [], builds: [], malformed: [] }, ...history.pullRequests] } } };
 		expect([home(squashed).needsYou.length, task(squashed, "t-v2").lamp.color, task(squashed, "t-v2").station, task(squashed, "t-v2").after]).toEqual([0, "white", "Main", { kind: "merged on main", number: 12, commit: "a".repeat(40) }]);
+		// Its merge recorded too: still merged on main, and its definition never says the log lacks the merge.
+		const both = input([...VISION_EVENTS, cp("change.merged", "t-v2", { pull_request: "https://github.com/owner/repo/pull/12", merge_commit: "a".repeat(40) })]);
+		const bothSquashed = task({ ...both, checkout: squashed.checkout }, "t-v2");
+		expect(bothSquashed.after).toEqual({ kind: "merged on main", number: 12, commit: "a".repeat(40) });
+		expect(afterTerm(bothSquashed.after)).toEqual({ name: "Merged", definition: "Its pull request's squash commit is on main's first-parent history." });
+		// A "(#12)" on main is this repository's: a task whose pull request is on another repository is not merged by it.
+		const elsewhere = input(VISION_EVENTS.map(event => (event.type === "task.recorded" && event.task === "t-v2" && typeof event.payload === "object" && event.payload !== null && !Array.isArray(event.payload) ? { ...event, payload: { ...event.payload, repo: "Owner/Elsewhere" } } : event)));
+		const elsewhereTask = task({ ...elsewhere, checkout: squashed.checkout }, "t-v2");
+		expect([elsewhereTask.after, elsewhereTask.lamp.color, home({ ...elsewhere, checkout: squashed.checkout }).needsYou.map(item => item.kind)]).toEqual([null, "blue", ["review"]]);
 	});
 
 	test("an open lane whose every criterion is built lights blue, as Home asks to close it", () => {
@@ -256,6 +265,10 @@ describe("Moving now and Waiting to start", () => {
 		// A check result after its submission: the hand run is followed again, and moves.
 		const checked = home(input([...VISION_EVENTS.slice(0, 10), ...hand("t-hand"), cp("gate.result", "t-hand", { head: "c1", gate: "checks", result: "passed", conclusion: "success" })]));
 		expect([checked.handRuns, checked.movingNow.map(task => task.task)]).toEqual([[], ["t-v1", "t-hand"]]);
+		// A hand run that submitted and then ended out of time is closed, not done: not run by hand.
+		const late = input([...VISION_EVENTS.slice(0, 10), ...hand("t-hand").slice(0, 4), cp("task.run_ended", "t-hand", { reason: "deadline", pull_request: "https://github.com/owner/repo/pull/70", follow_ups: 0 })]);
+		const lateTask = task(late, "t-hand");
+		expect([lateTask.after, lateTask.state, stationTerm(lateTask.station, lateTask.state, lateTask.after)?.name, home(late).handRuns]).toEqual([null, { state: "closed", outcome: "not_done", reason: "deadline" }, "Closed, not done", []]);
 	});
 
 	test("names each required check in plain words", () => {
@@ -293,7 +306,10 @@ describe("Recently", () => {
 	});
 
 	test("never lists model calls, sandboxes, reserved actions, pushes or a verifier's commands", () => {
-		for (const type of ["model.reserved", "model.call", "model.refused", "sandbox.started", "sandbox.stopped", "reserved.taken", "reserved.failed", "change.pushed", "verification.run"]) expect(NOTABLE_TYPES).not.toContain(type);
+		for (const type of ["model.reserved", "model.call", "model.refused", "sandbox.started", "sandbox.stopped", "reserved.taken", "reserved.failed", "change.pushed", "verification.run", "approvals.closed"]) expect(NOTABLE_TYPES).not.toContain(type);
+		// An approvals issue closing is the channel's bookkeeping: Recently leaves it out.
+		const closed = home(input([...VISION_EVENTS, factoryEvent("approvals.closed", { issue: 50 }), factoryEvent("images.cleared", { scanned_at: "2026-12-01T11:00:00.000Z" })])).recently;
+		expect([closed[0]?.type, closed.some(event => event.type === "approvals.closed")]).toEqual(["images.cleared", false]);
 	});
 });
 

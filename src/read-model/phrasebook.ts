@@ -48,8 +48,8 @@ export function gateWords(gate: string | undefined): string {
 /** A task run by hand, before the orchestrator, that submitted: nothing follows its pull request after that. */
 export const HAND_RUN_TERM: Term = { name: "Run by hand", definition: "Hand runs predate the orchestrator, which follows only the tasks it runs: nothing records what happened to a hand run's pull request after it was submitted." };
 
-/** A task whose pull request's squash commit is on main, though the log doesn't record the merge yet. */
-export const MERGED_ON_MAIN_TERM: Term = { name: "Merged", definition: "Its pull request's squash commit is on main's first-parent history; the log doesn't record the merge yet." };
+/** A task whose pull request's squash commit is on main, whether or not the log records the merge. */
+export const MERGED_ON_MAIN_TERM: Term = { name: "Merged", definition: "Its pull request's squash commit is on main's first-parent history." };
 
 /** What main's history or the log says of a task that its state doesn't, as every surface names it. */
 export function afterTerm(after: TaskAfter): Term | undefined {
@@ -583,7 +583,6 @@ export const NOTABLE_TYPES: readonly string[] = [
 	"approval.refused",
 	"approval.withdrawn",
 	"approval.blocked",
-	"approvals.closed",
 	"interruption.pending",
 	"images.cleared",
 	"halt.reported",

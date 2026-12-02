@@ -147,6 +147,8 @@ describe("factctl's rooms", () => {
 		expect(taskLines[session + 1]).toBe("    no end recorded [not recorded] [sandbox stop not recorded]");
 		expect(homeLines).toContain("     its decision, options, recommendation and evidence are on the issue, not in the log [not recorded]");
 		expect(homeLines.find(line => line.includes("reply on the issue"))).toEndWith("reply on the issue: /approve until YYYY-MM-DD or /refuse; no expiry until granted [request req-1, event 9]");
+		// t-1 was run by hand: where it is says so, without the state words of a station it isn't followed at.
+		expect((await run("task", "t-1")).out.split("\n")).toContain("lane: lane-a; where it is: Run by hand: nothing recorded after submission [Gates]");
 	});
 
 	test("a deadline an older recording gives as a date is printed in local time, its raw value bracketed", async () => {

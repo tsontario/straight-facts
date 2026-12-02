@@ -409,7 +409,7 @@ describe("the console's rooms", () => {
 			cp("change.submitted", { branch: "sf/t-m", commit: "c1", commits: 1, paths: 1, lockfile_rewritten: false, workspace: "unchanged", pull_request: "https://github.com/owner/repo/pull/3" }),
 			cp("task.run_ended", { reason: "submitted", pull_request: "https://github.com/owner/repo/pull/3", follow_ups: 0 }),
 		]);
-		const merged = '<abbr class="term" title="Its pull request&#39;s squash commit is on main&#39;s first-parent history; the log doesn&#39;t record the merge yet.">Merged</abbr>';
+		const merged = '<abbr class="term" title="Its pull request&#39;s squash commit is on main&#39;s first-parent history.">Merged</abbr>';
 		const lanePage = (await get(console, "/lane/lane-v")).body;
 		expect(lanePage).toContain(`<span class="tag-id">t-m</span>`);
 		expect(lanePage).toContain(merged);
@@ -422,8 +422,15 @@ describe("the console's rooms", () => {
 		await console.stop();
 		rmSync(stateDir, { recursive: true, force: true });
 		writeCheckout(root);
-		const hand = (await get(serve(), "/lane/lane-a")).body;
+		const handConsole = serve();
+		const hand = (await get(handConsole, "/lane/lane-a")).body;
 		expect(hand).toMatch(/t-1<\/span>[\s\S]{0,600}>Run by hand: nothing recorded after submission<\/abbr>/);
+		// On the Flow it is on no station, never at the Checks its state would put it at.
+		const flowPage = (await get(handConsole, "/flow")).body;
+		const rail = /href="\/lane\/lane-a">lane-a<\/a>[\s\S]*?<ol class="rail">([\s\S]*?)<\/ol>/.exec(flowPage)?.[1];
+		expect(rail).toContain(">Checks</abbr>");
+		expect(rail).not.toContain('href="/task/t-1"');
+		expect(flowPage).toMatch(/on no station<\/span><div class="tags"><a class="tag paper" href="\/task\/t-1"/);
 	});
 
 	test("Home briefs in order: the headline, Needs you, Moving now, Waiting to start, Recently, then the lanes", async () => {
