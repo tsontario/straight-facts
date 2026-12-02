@@ -12,7 +12,7 @@ import { HEAD_MOVES, taskState, type TaskState } from "../orchestrator/state";
 import { isRecord } from "../util/guards";
 import type { CharterFile, Checkout, MarkdownFile } from "./checkout";
 import type { LogSnapshot } from "./log";
-import { codeWords, eventSentence, headline, LAMP_TERMS, NOTABLE_TYPES, PROBLEM_WORDS, scopeWords, sentenceCase, stateWords, VERIFIER_ID } from "./phrasebook";
+import { codeWords, eventSentence, gateWords, headline, LAMP_TERMS, NOTABLE_TYPES, PROBLEM_WORDS, scopeWords, sentenceCase, stateWords, VERIFIER_ID } from "./phrasebook";
 import {
 	LAMP_ORDER,
 	NOT_RECORDED,
@@ -29,6 +29,7 @@ import {
 	type GateView,
 	type HaltInForce,
 	type HaltProjection,
+	type HandRunTask,
 	type HeldTask,
 	type HomeProjection,
 	type InterruptionCount,
@@ -118,6 +119,8 @@ const OFF_NORMAL: Readonly<Record<string, readonly string[]>> = {
 const RUNNING_STATES: readonly string[] = ["working", "gating", "verifying"];
 /** States Home's Moving now lists: working, at its checks, or being verified. */
 const MOVING_STATES: readonly string[] = ["working", "submitted", "gating", "verifying"];
+/** What follows a submission once a task's pull request is followed: a check result, a verdict, a merge or a close. */
+const AFTER_SUBMISSION: readonly string[] = ["gate.result", "verification.started", "verification.verdict", "task.verified", "change.merged", "change.closed", "task.closed"];
 /** Enforcement states that count as in force for L-0037 (laws/README.md); anything else, misspellings included, does not. */
 const ENFORCED: readonly string[] = ["runtime", "ci", "review"];
 /**
@@ -148,12 +151,19 @@ export function home(input: ReadModelInput): HomeProjection {
 	const linked = new Set(lanes.flatMap(({ line }) => line.criteria.flatMap(criterion => criterion.pullRequests.map(pr => pr.number))));
 	const movingNow: MovingTask[] = [];
 	const waitingToStart: WaitingTask[] = [];
+	const handRuns: HandRunTask[] = [];
 	for (const { facts, view } of views) {
 		const state = view.state;
 		const last = view.stamps.at(-1);
 		// A task whose squash commit is on main is merged, though the log doesn't record it yet: it is neither moving nor waiting.
 		if (state === undefined || last === undefined || mergedOnMain(checkout, view.tag.pullRequest)) continue;
-		if (MOVING_STATES.includes(state.state)) {
+		const own = controlPlaneEvents(facts.events);
+		const submission = own.findLast(event => event.type === "change.submitted");
+		// Run by hand, with no orchestrator session, and nothing recorded after its submission: nothing follows it, so it isn't moving.
+		const handRun = own.some(event => event.type === "task.run_ended") && !own.some(event => event.type === "task.session_started");
+		if (handRun && submission !== undefined && MOVING_STATES.includes(state.state) && !own.some(event => event.seq > submission.seq && AFTER_SUBMISSION.includes(event.type))) {
+			handRuns.push({ ...taskItem(facts, view), pullRequest: view.tag.pullRequest, seq: submission.seq, ts: submission.ts });
+		} else if (MOVING_STATES.includes(state.state)) {
 			// Since it reached its station: submitted and gating are both at its checks.
 			const arrived = view.stamps.findLast((stamp, index) => stamp.station === last.station && view.stamps[index - 1]?.station !== last.station) ?? last;
 			movingNow.push({ ...taskItem(facts, view), state, station: last.station, seq: arrived.seq, since: arrived.ts, elapsedMs: Math.max(0, asOf.getTime() - Date.parse(arrived.ts)) });
@@ -169,6 +179,7 @@ export function home(input: ReadModelInput): HomeProjection {
 		needsYou: brief.needsYou,
 		movingNow: movingNow.sort((a, b) => a.seq - b.seq),
 		waitingToStart: waitingToStart.sort((a, b) => a.seq - b.seq),
+		handRuns,
 		recently: input.log.events
 			.filter(event => NOTABLE_TYPES.includes(event.type))
 			.slice(-RECENT)
@@ -738,7 +749,7 @@ function failedChecks(own: readonly LoggedEvent[]): LampReason[] {
 		const result = isRecord(event.payload) ? event.payload.result : undefined;
 		if (result !== "passed") {
 			const value = typeof result === "string" ? result : NOT_RECORDED;
-			reasons.push({ color: "amber", text: `The ${gate} check ${value === NOT_RECORDED ? "has no recorded result" : codeWords("gate.result", value)} on its newest commit.`, fact: `gate.result ${gate}: ${value}`, seq: event.seq });
+			reasons.push({ color: "amber", text: value === NOT_RECORDED ? `No result is recorded for ${gateWords(gate)} on its newest commit.` : `${sentenceCase(gateWords(gate))} ${codeWords("gate.result", value)} on its newest commit.`, fact: `gate.result ${gate}: ${value}`, seq: event.seq });
 		}
 	}
 	const verdict = own.findLast(event => event.type === "verification.verdict" && onHead(event));

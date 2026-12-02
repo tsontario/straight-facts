@@ -226,9 +226,11 @@ describe("factctl's rooms", () => {
 			"  2. The Beta lane's wall-clock window is not given, so every task for it is refused. [lane:lane-b: not recorded]",
 			"  3. t-1 asks you to approve: raise the task's budget by $1 and 1000 tokens.",
 		]);
-		const moving = lines.indexOf("moving now: 2");
-		expect(lines[moving + 1]).toStartWith("  t-1: Checks for ");
-		expect(lines[moving + 2]).toStartWith("  t-2: Working for ");
+		// t-1 was run by hand: nothing records its pull request after submission, so it is folded apart, not moving.
+		const moving = lines.indexOf("moving now: 1");
+		expect(lines[moving + 1]).toStartWith("  t-2: Working for ");
+		expect(lines.find(line => line.startsWith("run by hand, nothing recorded after submission: 1"))).toBeDefined();
+		expect(lines).toContain(`  t-1: submitted as pull request #7, ${localTime(eventTime(8))}; “Write the alpha docs.” [event 8]`);
 		expect(lines).toContain("waiting to start: 0");
 		expect(lines).toContain("  Queued tasks start when the orchestrator runs (bun src/orchestrator/cli.ts start).");
 		const recent = lines.indexOf("recently, newest first (the whole log: factctl ledger):");

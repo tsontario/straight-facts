@@ -363,6 +363,14 @@ export interface MovingTask extends TaskItem {
 	readonly elapsedMs: number;
 }
 
+/** A task run by hand that submitted its work, with nothing recorded of its pull request after: no check result, verdict, merge or close. */
+export interface HandRunTask extends TaskItem {
+	readonly pullRequest: Recorded<string>;
+	/** Its newest submission. */
+	readonly seq: number;
+	readonly ts: string;
+}
+
 /** A task queued or held, and since when. */
 export interface WaitingTask extends TaskItem {
 	readonly state: TaskState;
@@ -395,6 +403,8 @@ export interface HomeProjection extends TimedRoom {
 	/** By the time each reached its station, oldest first. */
 	readonly movingNow: readonly MovingTask[];
 	readonly waitingToStart: readonly WaitingTask[];
+	/** Tasks run by hand, before the orchestrator, that submitted, and of which nothing is recorded after: their checks, verdict and close are not followed. */
+	readonly handRuns: readonly HandRunTask[];
 	/** The newest events of the phrasebook's notable types, newest first, at most ten. */
 	readonly recently: readonly LoggedEvent[];
 	/** Open lanes, in priority order, then by id. */

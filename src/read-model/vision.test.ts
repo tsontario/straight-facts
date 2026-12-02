@@ -576,7 +576,7 @@ describe("amber", () => {
 		];
 		const read = input([...VISION_EVENTS, ...extra]);
 		expect(task(read, "t-v4").lamp.reasons.map(reason => reason.color)).toEqual(["green", "green"]);
-		expect(task(read, "t-v2").lamp.reasons).toContainEqual({ color: "amber", text: "The ci check failed on its newest commit.", fact: "gate.result ci: failed", seq: 43 });
+		expect(task(read, "t-v2").lamp.reasons).toContainEqual({ color: "amber", text: "Its ci check failed on its newest commit.", fact: "gate.result ci: failed", seq: 43 });
 		const moved = input([...VISION_EVENTS, ...extra, cp("change.pushed", "t-v1", { branch: "sf/t-v1", commit: "3".repeat(40) }), cp("change.pushed", "t-v2", { branch: "sf/t-v2", commit: "4".repeat(40) })]);
 		expect(task(moved, "t-v1").lamp.reasons.map(reason => reason.fact)).not.toContain("verification.verdict: fail");
 		expect(task(moved, "t-v2").lamp.reasons.map(reason => reason.fact)).not.toContain("gate.result ci: failed");

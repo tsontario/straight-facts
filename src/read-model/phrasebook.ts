@@ -32,6 +32,22 @@ export const STATION_TERMS: Readonly<Record<TaskStation, Term>> = {
 /** A held task waits where it was, but is shown as held: it waits on a halt or a budget, not on its turn. */
 export const HELD_TERM: Term = { name: "Held", definition: "Waiting on a halt to be lifted or on budget to free up before it can go on." };
 
+/** The required checks the orchestrator waits on (decision 0007 §4), by the names the log records. */
+export const GATE_TERMS: Readonly<Record<string, Term>> = {
+	checks: { name: "CI checks", definition: "The repository's required GitHub checks." },
+	"secret-scan": { name: "secret scan", definition: "The scan of a task's pull request for secrets and personal data." },
+	"gate-list": { name: "list of checks", definition: "Working out which checks a task's kind needs before any of them can be waited on." },
+};
+
+/** A required check as the subject of a sentence: "its CI checks", "its secret scan", or "its <name> check" for one the phrasebook doesn't know. */
+export function gateWords(gate: string | undefined): string {
+	if (gate === undefined || gate === NOT_RECORDED) return "a required check";
+	return `its ${GATE_TERMS[gate]?.name ?? `${gate} check`}`;
+}
+
+/** A task run by hand, before the orchestrator, that submitted: nothing follows its pull request after that. */
+export const HAND_RUN_TERM: Term = { name: "Run by hand", definition: "Hand runs predate the orchestrator, which follows only the tasks it runs: nothing records what happened to a hand run's pull request after it was submitted." };
+
 /** A task's station as a newcomer reads it: held when its state is held. */
 export function stationTerm(station: Recorded<TaskStation>, state: Recorded<TaskState>): Term | undefined {
 	if (state !== NOT_RECORDED && state.state === "held") return HELD_TERM;
@@ -443,7 +459,7 @@ export const EVENT_TERMS: Readonly<Record<string, EventTerm>> = {
 		sentence: e => (str(e, "outcome") === "merged" ? `${who(e)} was closed: its pull request was merged.` : `${who(e)} was closed without being done: ${code(e, "reason")}.`),
 	},
 	"task.run_ended": { name: "Hand run ended", definition: "A task run by hand, before the orchestrator, ended.", sentence: e => `${who(e)}: a hand run ended: ${code(e, "reason")}.` },
-	"gate.result": { name: "Check result", definition: "A required check on a task's pull request finished.", sentence: e => `${who(e)}: the ${str(e, "gate") ?? "required"} check ${code(e, "result")}.` },
+	"gate.result": { name: "Check result", definition: "A required check on a task's pull request finished.", sentence: e => `${who(e)}: ${gateWords(str(e, "gate"))} ${code(e, "result")}.` },
 	"verification.started": { name: "Verification started", definition: "An independent verifier started judging a task's work.", sentence: e => `${who(e)}: ${numbered(e, "verification", "verification")} started.` },
 	"verification.run": {
 		name: "Verifier ran a command",
@@ -688,7 +704,8 @@ export function glossary(): readonly { readonly title: string; readonly terms: r
 		{ title: "Lamps", terms: (["white", "green", "amber", "blue", "red"] as const).map(color => LAMP_TERMS[color]) },
 		{ title: "How far a criterion has come", terms: Object.entries(CRITERION_TERMS).map(([internal, term]) => ({ ...term, internal })) },
 		{ title: "How a law is enforced", terms: Object.entries(ENFORCEMENT_TERMS).map(([internal, term]) => ({ ...term, internal })) },
-		{ title: "Other words", terms: OTHER_TERMS },
+		{ title: "Required checks", terms: Object.entries(GATE_TERMS).map(([internal, term]) => ({ ...term, internal })) },
+		{ title: "Other words", terms: [...OTHER_TERMS, HAND_RUN_TERM] },
 		{ title: "What the log records", terms: Object.entries(EVENT_TERMS).map(([internal, term]) => ({ name: term.name, definition: term.definition, internal })) },
 	];
 }

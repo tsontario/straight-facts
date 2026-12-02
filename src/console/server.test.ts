@@ -405,8 +405,10 @@ describe("the console's rooms", () => {
 		const order = ["<h1>3 things need you</h1>", ">Needs you</abbr></h2>", "<h2>Moving now</h2>", "<h2>Waiting to start</h2>", '<h2 class="section-title">Recently</h2>', '<h2 class="section-title">Lanes</h2>', "Merged, linked to no criterion (0)", "Raised, no answer recorded (1)", "Waiting quietly (0)", "3 interruptions recorded"];
 		const at = order.map(fragment => body.indexOf(fragment));
 		expect(at.every((index, i) => index > (at[i - 1] ?? -1))).toBe(true);
-		// Moving now: t-1 at its checks, t-2 working, each with how long it has been there.
-		expect(body).toMatch(/<a class="mono" href="\/task\/t-1">t-1<\/a> <span class="chip"><abbr class="term" title="[^"]*">Checks<\/abbr><\/span> <span>for \d+ (minute|hour)/);
+		// Moving now: t-2 working, with how long it has been there. t-1 was run by hand, and nothing records its pull request after it submitted: folded apart.
+		expect(body).not.toMatch(/<a class="mono" href="\/task\/t-1">t-1<\/a> <span class="chip">/);
+		expect(body).toContain("Run by hand</abbr>: nothing records what happened after submission (1)</summary>");
+		expect(body).toContain('<a class="mono" href="/task/t-1">t-1</a>: submitted as pull request #7,');
 		expect(body).toMatch(/<a class="mono" href="\/task\/t-2">t-2<\/a> <span class="chip"><abbr class="term" title="[^"]*">Working<\/abbr><\/span> <span>for \d+ (minute|hour)/);
 		// Recently: sentences, newest first, the raw event folded; the Ledger has them all.
 		const recent = /<ol class="recent">([\s\S]*?)<\/ol>/.exec(body)?.[1] ?? "";

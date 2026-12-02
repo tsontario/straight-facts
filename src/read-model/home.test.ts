@@ -5,7 +5,7 @@ import { join } from "node:path";
 import type { EventInput } from "../event-log/event-log";
 import { loadCheckout, type CharterFile, type Checkout } from "./checkout";
 import { readLog } from "./log";
-import { NOTABLE_TYPES } from "./phrasebook";
+import { eventSentence, NOTABLE_TYPES } from "./phrasebook";
 import { flow, home, type ReadModelInput } from "./projections";
 import { APPROVER, AS_OF, eventTime, recordLog, VISION_EVENTS, writeVisionCheckout } from "./test-support";
 import { NOT_RECORDED, type NeedsYouItem } from "./types";
@@ -216,6 +216,28 @@ describe("Moving now and Waiting to start", () => {
 		// Submitted, then its checks running: both at its checks, since it submitted.
 		expect(home(input(VISION_EVENTS, { at: 9 })).movingNow.map(task => [task.task, task.station, task.state.state, task.since])).toEqual([["t-v1", "Gates", "submitted", eventTime(9)]]);
 		expect(home(input(VISION_EVENTS, { at: 10 })).movingNow.map(task => [task.task, task.station, task.state.state, task.since])).toEqual([["t-v1", "Gates", "gating", eventTime(9)]]);
+	});
+
+	test("a task run by hand that submitted, with nothing recorded after, is folded apart, never moving; an orchestrator's task at its checks moves", () => {
+		const hand = (id: string): EventInput[] => [
+			recordTask(id),
+			cp("sandbox.started", id, { model: "model-x", sandbox: "img-s", gateway: "img-g", deadline: "2026-12-01T10:30:00.000Z" }),
+			cp("change.submitted", id, { branch: `sf/${id}`, commit: "c1", commits: 1, paths: 1, lockfile_rewritten: false, workspace: "unchanged", pull_request: "https://github.com/owner/repo/pull/70" }),
+			cp("sandbox.stopped", id, { reason: "exited", exit_code: 0, wall_ms: 1000 }),
+			cp("task.run_ended", id, { reason: "submitted", pull_request: "https://github.com/owner/repo/pull/70", follow_ups: 0 }),
+		];
+		const projection = home(input([...VISION_EVENTS.slice(0, 10), ...hand("t-hand")]));
+		expect(projection.handRuns).toEqual([{ task: "t-hand", lane: "lane-v", title: "Do t-hand.", pullRequest: "https://github.com/owner/repo/pull/70", seq: 13, ts: eventTime(13) }]);
+		// t-v1, run by the orchestrator, is at its checks.
+		expect(projection.movingNow.map(task => [task.task, task.station])).toEqual([["t-v1", "Gates"]]);
+		// A check result after its submission: the hand run is followed again, and moves.
+		const checked = home(input([...VISION_EVENTS.slice(0, 10), ...hand("t-hand"), cp("gate.result", "t-hand", { head: "c1", gate: "checks", result: "passed", conclusion: "success" })]));
+		expect([checked.handRuns, checked.movingNow.map(task => task.task)]).toEqual([[], ["t-v1", "t-hand"]]);
+	});
+
+	test("names each required check in plain words", () => {
+		const recently = home(input([...VISION_EVENTS.slice(0, 9), cp("gate.result", "t-v1", { head: "1".repeat(40), gate: "checks", result: "passed" }), cp("gate.result", "t-v1", { head: "1".repeat(40), gate: "secret-scan", result: "failed" }), cp("gate.result", "t-v1", { head: "1".repeat(40), gate: "lint", result: "timed_out" })])).recently;
+		expect(recently.slice(0, 3).map(event => eventSentence(event))).toEqual(["t-v1: its lint check didn't finish within the hour it is given.", "t-v1: its secret scan failed.", "t-v1: its CI checks passed."]);
 	});
 
 	test("Waiting to start holds queued and held tasks, and nothing else", () => {

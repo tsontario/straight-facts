@@ -11,6 +11,8 @@ import {
 	eventSentence,
 	eventTerm,
 	glossary,
+	GATE_TERMS,
+	HAND_RUN_TERM,
 	headline,
 	HELD_TERM,
 	LAMP_TERMS,
@@ -136,7 +138,7 @@ export function homePage(frame: Frame, home: HomeProjection): Html {
 		<section class="grid brief">
 			<article class="card span-6"><h2>Moving now</h2>${
 				home.movingNow.length === 0
-					? html`<p class="dim">Nothing is working, at its checks or being verified.</p>`
+					? html`<p class="dim">Nothing is moving.</p>`
 					: html`<ul class="brief-list">${home.movingNow.map(
 							task => html`<li><a class="mono" href="${href(roomPath("task", task.task), frame.at)}">${task.task}</a> ${stationChip(task.station, task.state)} <span>for ${elapsedWords(task.elapsedMs)}</span><span class="brief-title">${task.title === NOT_RECORDED ? undefined : task.title}</span>${details([["since", html`${time(task.since)} · ${eventLink(task.seq, task.task)}`]])}</li>`,
 						)}</ul>`
@@ -166,6 +168,14 @@ export function homePage(frame: Frame, home: HomeProjection): Html {
 				: html`<ul class="closed-lanes">${home.closedLanes.map(
 						lane => html`<li><a href="${href(roomPath("lane", lane.id), frame.at)}">${lane.title === NOT_RECORDED ? lane.id : lane.title}</a> <span class="dim">${lane.id} · ${criterionTerm(lane.closed, "lane closed").name}</span></li>`,
 					)}</ul>`
+		}
+		${
+			home.handRuns.length === 0
+				? undefined
+				: html`<details class="card"><summary class="dim">${term(HAND_RUN_TERM)}: nothing records what happened after submission (${home.handRuns.length})</summary>
+			<p class="dim">${HAND_RUN_TERM.definition}</p>
+			<ul class="quiet-list">${home.handRuns.map(task => html`<li><a class="mono" href="${href(roomPath("task", task.task), frame.at)}">${task.task}</a>: submitted as ${task.pullRequest === NOT_RECORDED ? "a pull request" : pullRequestText(task.pullRequest)}, ${time(task.ts)}${task.title === NOT_RECORDED ? undefined : html` <span class="dim">· ${task.title}</span>`}${details([["submitted at", eventLink(task.seq, task.task)]])}</li>`)}</ul>
+		</details>`
 		}
 		<details class="card"><summary class="dim">Merged, linked to no criterion (${home.unlinked.length})</summary>
 			${
@@ -344,7 +354,7 @@ export function taskPage(frame: Frame, projection: TaskProjection): Html {
 					projection.gates.length === 0
 						? html`<p class="dim">No check result recorded.</p>`
 						: html`<article class="card"><table class="mini"><thead><tr><th scope="col">check</th><th scope="col">result</th></tr></thead><tbody>${projection.gates.map(
-								gate => html`<tr><td class="mono">${gate.gate === NOT_RECORDED ? "a check" : gate.gate}</td><td>${gate.result === NOT_RECORDED ? "no result recorded" : html`<span class="result result-${gate.result}">${codeWords("gate.result", gate.result)}</span>`}</td></tr>`,
+								gate => html`<tr><td>${gate.gate === NOT_RECORDED ? "a check" : GATE_TERMS[gate.gate] === undefined ? html`<span class="mono">${gate.gate}</span>` : term(GATE_TERMS[gate.gate] as Term)}</td><td>${gate.result === NOT_RECORDED ? "no result recorded" : html`<span class="result result-${gate.result}">${codeWords("gate.result", gate.result)}</span>`}</td></tr>`,
 							)}</tbody></table>${details([["each result's commit and event", html`<ul class="raw-list">${projection.gates.map(gate => html`<li>${shown(gate.gate)}: ${shown(gate.result)} on <span class="mono">${shown(gate.head, head => head.slice(0, 12))}</span> · ${eventLink(gate.seq, projection.id)}</li>`)}</ul>`]])}</article>`
 				}
 				<h2 class="section-title">${term(STATION_TERMS.Assay)}</h2>
@@ -872,7 +882,7 @@ function interruptionCard(frame: Frame, slip: InterruptionSlip, lead: string): H
 function laneRow(frame: Frame, row: LaneRow): Html {
 	return html`<article class="card lane-row">
 		<div class="lane-row-head">${lampWith(row.lamp.color)} <a class="lane-row-title" href="${href(roomPath("lane", row.id), frame.at)}">${row.title === NOT_RECORDED ? row.id : row.title}</a> <span class="mono dim">${row.id}</span>
-			<span class="push"><span class="num" title="Recorded spend: what the model proxy recorded as spent">${usd(row.budget.spent.nanoUsd)} of ${usd(row.budget.total.nanoUsd)} spent</span><span>${row.window === NOT_RECORDED ? "no wall-clock window" : `${row.window.daysLeft} days left`}</span></span></div>
+			<span class="push"><span class="num">${term({ name: "recorded spend", definition: "What the model proxy recorded as spent; spend made outside it is not counted." })} ${usd(row.budget.spent.nanoUsd)} of ${usd(row.budget.total.nanoUsd)}</span><span>${row.window === NOT_RECORDED ? "no wall-clock window" : `${row.window.daysLeft} days left`}</span></span></div>
 		<div class="lane-row-progress"><meter class="gauge mini" min="0" max="${Math.max(row.criteria, 1)}" value="${row.built}" title="criteria built"></meter><span>${row.built} of ${row.criteria} criteria ${term({ ...CRITERION_TERMS.built, name: "built" })}</span></div>
 		${row.open.length === 0 ? undefined : html`<p class="dim lane-row-open">Still open: ${row.open.map((criterion, index) => html`${index === 0 ? undefined : " · "}${criterion.number}. ${new Html(inline(criterion.title))}`)}</p>`}
 	</article>`;
