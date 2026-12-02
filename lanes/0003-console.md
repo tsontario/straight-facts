@@ -36,8 +36,9 @@ Today the factory's state is spread over pull requests and a terminal. Finding i
    - Required CI tests show each refusal, that its pages name no other host, and that a sandbox can't reach it.
 6. **The console says, in plain words, what needs the approver.** Someone new to the factory can tell from the home page, in plain words, what needs them, what is moving and what just happened. Built by [decision 0008](../docs/decisions/0008-console-briefing.md) steps 1 and 2.
    - Every station, lamp, event type and refusal code either surface shows has a plain-words name and a one-line definition, and the raw facts behind each sentence stay one click away.
-   - A required CI test shows that every event type in `docs/events.md` and every refusal code has a sentence.
+   - A required CI test reads `docs/events.md` and shows that every event type, and every code and reason value it documents, has a sentence.
    - A required CI test shows that a verified task awaiting merge, an open approval request and a halt in force each appear under "Needs you", and that a task still in progress does not.
+   - A required CI test shows that Moving now lists only tasks working, at their checks or being verified, and that Recently lists only notable events, newest first, at most ten.
 
 ## Scope
 
