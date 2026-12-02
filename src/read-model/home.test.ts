@@ -213,6 +213,9 @@ describe("Moving now and Waiting to start", () => {
 			["t-v1", "Assay", "verifying"],
 			["t-v2", "Gates", "gating"],
 		]);
+		// Submitted, then its checks running: both at its checks, since it submitted.
+		expect(home(input(VISION_EVENTS, { at: 9 })).movingNow.map(task => [task.task, task.station, task.state.state, task.since])).toEqual([["t-v1", "Gates", "submitted", eventTime(9)]]);
+		expect(home(input(VISION_EVENTS, { at: 10 })).movingNow.map(task => [task.task, task.station, task.state.state, task.since])).toEqual([["t-v1", "Gates", "gating", eventTime(9)]]);
 	});
 
 	test("Waiting to start holds queued and held tasks, and nothing else", () => {

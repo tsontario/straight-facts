@@ -59,8 +59,8 @@ import {
 	type WindowGauge,
 } from "../read-model/types";
 import type { TaskState } from "../orchestrator/state";
-import { html, type Fragment, type Html } from "./html";
-import { markdown } from "./markdown";
+import { html, Html, type Fragment } from "./html";
+import { inline, markdown } from "./markdown";
 
 /**
  * The console's pages (decision 0005 §4, and the design brief): each draws one projection
@@ -210,7 +210,7 @@ export function flowPage(frame: Frame, flow: FlowProjection): Html {
 			<article class="card span-4"><h2>Supervision</h2>${supervisionCard(flow.supervision)}</article>
 		</section>
 		${flow.halts.map(halt => html`<div class="banner banner-bad">${lampMark("red")} ${haltSentence(halt)}${details([["event", eventLink(halt.seq)]])}</div>`)}
-		${flow.needsYou > 0 ? html`<a class="banner" href="${href("/", frame.at)}">${lampWith("blue")} ${headline(flow.needsYou)}: see Home</a>` : undefined}
+		${flow.needsYou > 0 ? html`<a class="banner" href="${href("/", frame.at)}">${lampMark("blue")} ${headline(flow.needsYou)}: see Home</a>` : undefined}
 		${firstReason(flow.lamp)}
 		${flow.lamp.reasons.length > 1 ? html`<details class="card"><summary class="dim">Every reason the factory's lamp says ${LAMP_TERMS[flow.lamp.color].name} (${flow.lamp.reasons.length})</summary>${reasons(flow.lamp)}</details>` : undefined}
 		<h2 class="section-title">Lanes</h2>
@@ -246,8 +246,6 @@ export function lanePage(frame: Frame, projection: LaneProjection): Html {
 				${charter.goal === NOT_RECORDED ? html`<p>The charter has no Goal section.</p>` : html`<div class="md">${markdown(charter.goal)}</div>`}
 				<h3>Success criteria</h3>
 				${line.criteria.length === 0 ? html`<p>The charter numbers no success criteria.</p>` : html`${progressStrip(line)}<ol class="vcriteria">${line.criteria.map(criterion => criterionBlock(frame, line, criterion, true))}</ol>`}
-				${line.upkeep.length === 0 ? undefined : html`<p class="faint upkeep">Upkeep, serving no criterion: ${line.upkeep.map(id => html`<a class="mono" href="${href(roomPath("task", id), frame.at)}">${id}</a> `)}</p>`}
-				${line.servesNotRecorded.length === 0 ? undefined : html`<p class="faint upkeep">Recorded before tasks named the criteria they serve: ${line.servesNotRecorded.map(id => html`<a class="mono" href="${href(roomPath("task", id), frame.at)}">${id}</a> `)}</p>`}
 				<h3>Scope</h3>
 				${charter.scope === NOT_RECORDED ? html`<p>The charter has no Scope section.</p>` : html`<div class="md">${markdown(charter.scope)}</div>`}
 			</article>
@@ -875,8 +873,8 @@ function laneRow(frame: Frame, row: LaneRow): Html {
 	return html`<article class="card lane-row">
 		<div class="lane-row-head">${lampWith(row.lamp.color)} <a class="lane-row-title" href="${href(roomPath("lane", row.id), frame.at)}">${row.title === NOT_RECORDED ? row.id : row.title}</a> <span class="mono dim">${row.id}</span>
 			<span class="push"><span class="num" title="Recorded spend: what the model proxy recorded as spent">${usd(row.budget.spent.nanoUsd)} of ${usd(row.budget.total.nanoUsd)} spent</span><span>${row.window === NOT_RECORDED ? "no wall-clock window" : `${row.window.daysLeft} days left`}</span></span></div>
-		<div class="lane-row-progress"><meter class="gauge mini" min="0" max="${Math.max(row.criteria, 1)}" value="${row.built}" title="criteria built"></meter><span>${row.built} of ${row.criteria} criteria ${term(CRITERION_TERMS.built)}</span></div>
-		${row.open.length === 0 ? undefined : html`<p class="dim lane-row-open">Still open: ${row.open.map((criterion, index) => html`${index === 0 ? undefined : " · "}${criterion.number}. ${criterion.title}`)}</p>`}
+		<div class="lane-row-progress"><meter class="gauge mini" min="0" max="${Math.max(row.criteria, 1)}" value="${row.built}" title="criteria built"></meter><span>${row.built} of ${row.criteria} criteria ${term({ ...CRITERION_TERMS.built, name: "built" })}</span></div>
+		${row.open.length === 0 ? undefined : html`<p class="dim lane-row-open">Still open: ${row.open.map((criterion, index) => html`${index === 0 ? undefined : " · "}${criterion.number}. ${new Html(inline(criterion.title))}`)}</p>`}
 	</article>`;
 }
 
@@ -1009,9 +1007,12 @@ function issueText(issue: number): string {
 	return `approvals issue #${issue}`;
 }
 
-/** The reason that lights the lamp, the first of its colour, on one line, its raw fact and event folded. */
+/**
+ * The reason that lights the lamp, the first of its colour, on one line, its raw fact and event folded.
+ * Blue's one reason is that something needs the approver, which the banner linking to Home says.
+ */
 function firstReason(lamp: Lamp): Fragment {
-	if (lamp.color === "white" || lamp.color === "green") return undefined;
+	if (lamp.color === "white" || lamp.color === "green" || lamp.color === "blue") return undefined;
 	const reason = lamp.reasons.find(candidate => candidate.color === lamp.color);
 	if (reason === undefined) return undefined;
 	return html`<div class="banner reason-line">${lampMark(reason.color)}<span>${reason.text}</span>${details([
