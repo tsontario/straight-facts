@@ -591,15 +591,15 @@ describe("amber", () => {
 			cp("gate.result", "t-v5", { head, gate: "ci", result: "timed_out", conclusion: null }),
 			cp("verification.verdict", "t-v5", { verification: 1, session: "t-v5--v1", head, criteria: ["not_checkable"], gates: [], outcome: "criteria", reasons_sha256: "i", comment: "https://github.com/owner/repo/pull/13#issuecomment-4", comment_id: 4, earlier: [] }),
 			cp("model.refused", "t-v5--v1", { code: "over_budget", count: 1 }),
-			cp("change.conflicted", "t-v5", { code: "merge" }),
-			cp("sandbox.kill_failed", "t-v5", { code: "docker" }),
+			cp("change.conflicted", "t-v5", { branch: "sf/t-v5", head, main: "6".repeat(40), reason: "conflict" }),
+			cp("sandbox.kill_failed", "t-v5", { reason: "deadline" }),
 		];
 		const facts = (events: readonly EventInput[]): (string | undefined)[] => task(input([...VISION_EVENTS, ...events]), "t-v5").lamp.reasons.filter(reason => reason.color === "amber").map(reason => reason.fact);
-		expect(facts(open).sort()).toEqual(["change.conflicted: merge", "gate.result ci: timed_out", "model.refused: over_budget", "sandbox.kill_failed: docker", "verification.verdict: criteria"]);
+		expect(facts(open).sort()).toEqual(["change.conflicted: conflict", "gate.result ci: timed_out", "model.refused: over_budget", "sandbox.kill_failed: deadline", "verification.verdict: criteria"]);
 		// Synced, the conflict is past; the verifier's refusal and the failed kill are not.
-		expect(facts([...open, cp("change.synced", "t-v5", { commit: head })]).sort()).toEqual(["gate.result ci: timed_out", "model.refused: over_budget", "sandbox.kill_failed: docker", "verification.verdict: criteria"]);
+		expect(facts([...open, cp("change.synced", "t-v5", { commit: head })]).sort()).toEqual(["gate.result ci: timed_out", "model.refused: over_budget", "sandbox.kill_failed: deadline", "verification.verdict: criteria"]);
 		// Submitted again, every refusal is past, but a failed kill stays lit while the task is open.
-		expect(facts([...open, cp("change.submitted", "t-v5", { branch: "sf/t-v5", commit: head, pull_request: "https://github.com/owner/repo/pull/13" })]).sort()).toEqual(["gate.result ci: timed_out", "sandbox.kill_failed: docker", "verification.verdict: criteria"]);
+		expect(facts([...open, cp("change.submitted", "t-v5", { branch: "sf/t-v5", commit: head, pull_request: "https://github.com/owner/repo/pull/13" })]).sort()).toEqual(["gate.result ci: timed_out", "sandbox.kill_failed: deadline", "verification.verdict: criteria"]);
 		// Each says in words what happened: the verifier's refused model call, under the task.
 		expect(task(input([...VISION_EVENTS, ...open]), "t-v5").lamp.reasons.map(reason => reason.text)).toContain(
 			"A model call was refused: the task's, its lane's or the factory's budget can't cover the call. This clears once it submits work, asks for approval or gets a verdict.",

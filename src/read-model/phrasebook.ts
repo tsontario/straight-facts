@@ -43,7 +43,7 @@ export const STATION_ORDER: readonly Station[] = ["Orders", "Cells", "Gates", "A
 
 /** Each lamp's plain name and meaning: colour is never the only signal. */
 export const LAMP_TERMS: Readonly<Record<LampColor, Term>> = {
-	white: { name: "Idle", definition: "Nothing is running here, and nothing needs anyone." },
+	white: { name: "Idle", definition: "No work is under way here, nothing is refused or held, and nothing needs you." },
 	green: { name: "Running", definition: "Work is under way, and nothing is wrong." },
 	blue: { name: "Needs you", definition: "Something on Home's Needs you list waits on the approver." },
 	amber: { name: "Hit a problem", definition: "Something was refused or failed, and the work hasn't got past it yet." },
@@ -108,7 +108,7 @@ export function stateWords(state: Recorded<TaskState>): string {
 		case "submitted":
 			return "its work is submitted";
 		case "gating":
-			return "its checks are running";
+			return "its checks are reporting";
 		case "verifying":
 			return "the verifier is judging it";
 		case "done":
@@ -125,13 +125,23 @@ const SESSION_ENDS: Readonly<Record<string, string>> = {
 	deadline: "it ran out of time",
 	budget: "it ran out of budget",
 	halted: "a halt stopped it",
-	failed: "it failed to start, or stopped by itself; it is retried",
-	lost: "the orchestrator running it crashed; it is retried",
+	failed: "it failed to start, or stopped by itself",
+	lost: "the orchestrator running it crashed",
 	interrupted: "the orchestrator was shut down while it ran",
 	lane_window: "its lane's wall-clock window closed",
 	factory_window: "the factory's wall-clock window closed",
 	closed: "its pull request was merged or closed",
 	image_flagged: "the latest security rescan doesn't clear the sandbox images; it waits for one that does",
+};
+
+/** How a hand run ended (docs/events.md `task.run_ended`): no orchestrator ran it. */
+const RUN_ENDS: Readonly<Record<string, string>> = {
+	submitted: "it submitted its work",
+	no_submission: "the agent stopped without submitting",
+	deadline: "it ran out of time",
+	halted: "a halt stopped it",
+	failed: "it failed to start, or stopped by itself",
+	interrupted: "the run was interrupted",
 };
 
 const WINDOWS_AND_BUDGETS: Readonly<Record<string, string>> = {
@@ -178,7 +188,7 @@ export const CODE_WORDS: Readonly<Record<string, Readonly<Record<string, string>
 		factory_budget: "what its next session may spend doesn't fit in what remains of the factory's budget",
 	},
 	"task.session_ended": SESSION_ENDS,
-	"task.run_ended": SESSION_ENDS,
+	"task.run_ended": RUN_ENDS,
 	"task.closed": {
 		merged: "its pull request is merged",
 		not_done: "it was closed without being done",
@@ -426,11 +436,11 @@ export const EVENT_TERMS: Readonly<Record<string, EventTerm>> = {
 		sentence: e => `${who(e)}: ${numbered(e, "session", "session")} started${purposeWords(str(e, "purpose"))}.`,
 	},
 	"task.session_ended": { name: "Session ended", definition: "An agent session on a task ended.", sentence: e => `${who(e)}: ${numbered(e, "session", "session")} ended: ${code(e, "reason")}.` },
-	"task.held": { name: "Task held", definition: "The orchestrator holds a task until a halt is lifted or budget frees up.", sentence: e => `${who(e)} is held: ${code(e)}.` },
+	"task.held": { name: "Task held", definition: "The orchestrator holds a task until a halt is lifted or budget frees up.", sentence: e => `${who(e)} was held: ${code(e)}.` },
 	"task.closed": {
 		name: "Task closed",
 		definition: "The orchestrator closed a task for good.",
-		sentence: e => (str(e, "outcome") === "merged" ? `${who(e)} is closed: its pull request is merged.` : `${who(e)} was closed without being done: ${code(e, "reason")}.`),
+		sentence: e => (str(e, "outcome") === "merged" ? `${who(e)} was closed: its pull request was merged.` : `${who(e)} was closed without being done: ${code(e, "reason")}.`),
 	},
 	"task.run_ended": { name: "Hand run ended", definition: "A task run by hand, before the orchestrator, ended.", sentence: e => `${who(e)}: a hand run ended: ${code(e, "reason")}.` },
 	"gate.result": { name: "Check result", definition: "A required check on a task's pull request finished.", sentence: e => `${who(e)}: the ${str(e, "gate") ?? "required"} check ${code(e, "result")}.` },
@@ -456,14 +466,14 @@ export const EVENT_TERMS: Readonly<Record<string, EventTerm>> = {
 	},
 	"verification.verdict_refused": { name: "Verdict refused", definition: "A verdict the verifier gave was refused, and not posted.", sentence: e => `${who(e)}: a verdict the verifier gave was refused: ${code(e)}.` },
 	"verification.ended": { name: "Verification ended", definition: "A verifier session ended.", sentence: e => `${who(e)}: ${numbered(e, "verification", "verification")} ended: ${code(e, "reason")}.` },
-	"task.verified": { name: "Task verified", definition: "A task's work passed its checks and its verdict; its pull request awaits the approver.", sentence: e => `${who(e)} is verified: its pull request awaits your review.` },
+	"task.verified": { name: "Task verified", definition: "A task's work passed its checks and its verdict; its pull request awaits the approver.", sentence: e => `${who(e)} was verified, and its pull request went to you for review.` },
 	"launch.refused": { name: "Launch refused", definition: "A session's sandbox was not launched.", sentence: e => `${who(e)}: a session was not launched: ${code(e)}.` },
 	"image.pin_stale": {
 		name: "Image pin out of date",
 		definition: "A sandbox image's pin is more than 31 days old; tasks still start.",
-		sentence: e => `The ${str(e, "image") ?? "sandbox"} image's pin is ${num(e, "age_days") ?? "more than 31"} days old and should be refreshed.`,
+		sentence: e => `The ${str(e, "image") ?? "sandbox"} image's pin was ${num(e, "age_days") ?? "more than 31"} days old.`,
 	},
-	"interruption.pending": { name: "Decision asked for", definition: "The factory asks the approver to decide something.", sentence: e => `The factory asks you to decide: ${code(e, "category")}.` },
+	"interruption.pending": { name: "Decision asked for", definition: "The factory asks the approver to decide something.", sentence: e => `The factory asked you to decide: ${code(e, "category")}.` },
 	"images.cleared": { name: "Images cleared", definition: "A security rescan cleared the sandbox images, so sessions may start.", sentence: () => "A security rescan cleared the sandbox images." },
 	"sandbox.started": { name: "Sandbox started", definition: "A sandbox started for a session.", sentence: e => `${who(e)}: a sandbox started${purposeWords(str(e, "purpose"))}.` },
 	"sandbox.stopped": { name: "Sandbox stopped", definition: "A session's sandbox stopped.", sentence: e => `${who(e)}: its sandbox stopped: ${code(e, "reason")}.` },
@@ -472,7 +482,10 @@ export const EVENT_TERMS: Readonly<Record<string, EventTerm>> = {
 	"model.call": {
 		name: "Model call",
 		definition: "A model call went through the model proxy, and its spend was recorded.",
-		sentence: e => `${who(e)}: a model call; recorded spend $${((num(e, "cost_nano_usd") ?? 0) / 1_000_000_000).toFixed(2)}.`,
+		sentence: e => {
+			const cost = num(e, "cost_nano_usd");
+			return `${who(e)}: a model call; recorded spend ${cost === undefined ? "not recorded" : `$${(cost / 1_000_000_000).toFixed(2)}`}.`;
+		},
 	},
 	"model.refused": { name: "Model call refused", definition: "The model proxy refused a model call.", sentence: e => `${who(e)}: a model call was refused: ${code(e)}.` },
 	"change.refused": { name: "Submission refused", definition: "The control plane refused to publish a task's work.", sentence: e => `${who(e)}: its work was not submitted: ${code(e)}.` },
@@ -480,7 +493,7 @@ export const EVENT_TERMS: Readonly<Record<string, EventTerm>> = {
 	"change.submitted": { name: "Work submitted", definition: "A task's work was submitted as a pull request.", sentence: e => `${who(e)}: its work was submitted as ${pullRequestWords(str(e, "pull_request"))}.` },
 	"change.delivered": { name: "Main delivered", definition: "main was delivered into a running session, at the agent's request.", sentence: e => `${who(e)}: main was delivered into its session.` },
 	"change.synced": { name: "Branch caught up", definition: "A task's branch was brought up to date with main.", sentence: e => `${who(e)}: its branch was brought up to date with main.` },
-	"change.conflicted": { name: "Conflict with main", definition: "A task's branch can't be brought up to date with main cleanly.", sentence: e => `${who(e)}: its branch can't be brought up to date with main: ${code(e, "reason")}.` },
+	"change.conflicted": { name: "Conflict with main", definition: "A task's branch can't be brought up to date with main cleanly.", sentence: e => `${who(e)}: its branch couldn't be brought up to date with main: ${code(e, "reason")}.` },
 	"change.merged": { name: "Pull request merged", definition: "A task's pull request was merged.", sentence: e => `${who(e)}: ${pullRequestWords(str(e, "pull_request"))} was merged.` },
 	"change.closed": { name: "Pull request closed", definition: "A task's pull request was closed without merging.", sentence: e => `${who(e)}: ${pullRequestWords(str(e, "pull_request"))} was closed without merging.` },
 	"change.commented": { name: "Closing comment", definition: "The factory said on a closed task's pull request that it is no longer kept up to date.", sentence: e => `${who(e)}: the factory commented on ${pullRequestWords(str(e, "pull_request"))} that the task is closed.` },
@@ -488,7 +501,7 @@ export const EVENT_TERMS: Readonly<Record<string, EventTerm>> = {
 	"approval.requested": {
 		name: "Approval requested",
 		definition: "An agent asks the approver to approve a reserved action, on an approvals issue.",
-		sentence: e => `${who(e)} asks you to approve: ${actionWords(e)}${num(e, "issue") === undefined ? "" : ` (approvals issue #${num(e, "issue")})`}.`,
+		sentence: e => `${who(e)} asked you to approve: ${actionWords(e)}${num(e, "issue") === undefined ? "" : ` (approvals issue #${num(e, "issue")})`}.`,
 	},
 	"approval.granted": { name: "Approval granted", definition: "The approver approved a request.", sentence: e => `${e.actor} approved ${who(e)}'s request${str(e, "until") === undefined ? "" : ` until ${str(e, "until")}`}.` },
 	"approval.refused": { name: "Approval refused", definition: "The approver refused a request.", sentence: e => `${e.actor} refused ${who(e)}'s request.` },
@@ -650,7 +663,7 @@ export function taskLead(task: TaskProjection): string {
 		case "submitted":
 			return `Its work is submitted as ${pullRequest}.`;
 		case "gating":
-			return `Its work is submitted as ${pullRequest}, and its checks are running.`;
+			return `Its work is submitted as ${pullRequest}, and its checks are reporting.`;
 		case "closed":
 			return state.outcome === "merged" ? `Merged: ${pullRequest} is in main.` : `${sentenceCase(stateWords(state))}.`;
 		default:

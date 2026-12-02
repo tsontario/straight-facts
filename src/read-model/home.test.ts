@@ -3,12 +3,12 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { EventInput } from "../event-log/event-log";
-import { loadCheckout, type Checkout } from "./checkout";
+import { loadCheckout, type CharterFile, type Checkout } from "./checkout";
 import { readLog } from "./log";
 import { NOTABLE_TYPES } from "./phrasebook";
 import { flow, home, type ReadModelInput } from "./projections";
 import { APPROVER, AS_OF, eventTime, recordLog, VISION_EVENTS, writeVisionCheckout } from "./test-support";
-import { NOT_RECORDED, type CharterFile, type NeedsYouItem } from "./types";
+import { NOT_RECORDED, type NeedsYouItem } from "./types";
 
 /**
  * Home, the briefing (decision 0008 §1), as the read model gives it: each thing that needs the

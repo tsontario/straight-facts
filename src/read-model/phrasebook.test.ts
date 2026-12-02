@@ -71,6 +71,7 @@ describe("the phrasebook", () => {
 			"t-tests-0001: its request for approval was refused: the request's text mentioned a person or another repository.",
 		);
 		expect(eventSentence(event("verification.verdict", { outcome: "pass", criteria: ["met", "met", "met"] }))).toBe("t-1: the verifier's verdict: passed, 3 of 3 criteria met.");
+		expect(eventSentence(event("verification.verdict", { outcome: "fail", criteria: ["met", "not_met", "not_checkable"] }))).toMatch(/, 1 of 3 criteria met\.$/);
 		expect(eventSentence(event("sandbox.started", { purpose: "run" }, "t-1--v1--r2"))).toBe("A command the verifier of t-1 ran: a sandbox started for a verifier's command.");
 		expect(eventSentence(event("halt.raised", { scope: "lane:lane-a", reason: "beta misbehaves" }, null))).toBe("control-plane raised a halt of lane lane-a: “beta misbehaves”.");
 		expect(codeWords("change.refused", "a_new_code")).toBe("a reason this console has no words for (a_new_code)");
@@ -95,5 +96,35 @@ describe("the phrasebook", () => {
 			if (zone === undefined) delete process.env.TZ;
 			else process.env.TZ = zone;
 		}
+	});
+
+	test("says what an event recorded, in the past tense: it may no longer hold", () => {
+		expect(eventSentence(event("task.verified", { head: "h", verification: 1 }))).toBe("t-1 was verified, and its pull request went to you for review.");
+		expect(eventSentence(event("approval.requested", { request: "r", issue: 4, action: "x" }))).toStartWith("t-1 asked you to approve: ");
+		expect(eventSentence(event("task.held", { code: "halted" }))).toBe("t-1 was held: a halt covers its lane, its repository or the factory.");
+		expect(eventSentence(event("image.pin_stale", { image: "sandbox", age_days: 40 }))).toBe("The sandbox image's pin was 40 days old.");
+		expect(eventSentence(event("interruption.pending", { category: "image_pin_stale" }))).toStartWith("The factory asked you to decide: ");
+		expect(eventSentence(event("task.closed", { outcome: "merged", reason: "merged" }))).toBe("t-1 was closed: its pull request was merged.");
+		expect(eventSentence(event("change.conflicted", { reason: "conflict" }))).toStartWith("t-1: its branch couldn't be brought up to date with main: ");
+	});
+
+	test("says only what was recorded of how a session or hand run ended", () => {
+		// A failed or lost session may be the third, which closes the task: no sentence says it is retried.
+		for (const reason of ["failed", "lost"]) expect(eventSentence(event("task.session_ended", { reason }))).not.toContain("retried");
+		// A hand run had no orchestrator.
+		for (const reason of ["failed", "interrupted"]) {
+			const said = eventSentence(event("task.run_ended", { reason }));
+			expect([said.includes("retried"), said.includes("orchestrator")]).toEqual([false, false]);
+		}
+		expect(eventSentence(event("task.run_ended", { reason: "interrupted" }))).toBe("t-1: a hand run ended: the run was interrupted.");
+	});
+
+	test("says a model call's spend is not recorded when its cost is missing, never $0.00", () => {
+		expect(eventSentence(event("model.call", {}))).toBe("t-1: a model call; recorded spend not recorded.");
+		expect(eventSentence(event("model.call", { cost_nano_usd: 390_000_000 }))).toBe("t-1: a model call; recorded spend $0.39.");
+	});
+
+	test("calls a lamp idle only when nothing is under way, refused, held or needs you", () => {
+		expect(LAMP_TERMS.white).toEqual({ name: "Idle", definition: "No work is under way here, nothing is refused or held, and nothing needs you." });
 	});
 });

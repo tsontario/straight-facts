@@ -708,9 +708,16 @@ function offNormal(facts: TaskFacts): LampReason[] {
 		const clearedBy = OFF_NORMAL[event.type];
 		if (event.seq <= since || clearedBy === undefined) continue;
 		const past = events.some(later => later.seq > event.seq && clearedBy.includes(later.type) && (later.type !== "sandbox.started" || later.task === event.task));
-		if (!past) reasons.push({ color: "amber", text: PROBLEM_WORDS[event.type]?.(event) ?? eventSentence(event), fact: `${event.type}${isRecord(event.payload) && typeof event.payload.code === "string" ? `: ${event.payload.code}` : ""}`, seq: event.seq });
+		if (!past) reasons.push({ color: "amber", text: PROBLEM_WORDS[event.type]?.(event) ?? eventSentence(event), fact: factOf(event), seq: event.seq });
 	}
 	return reasons;
+}
+
+/** An event's raw fact: its type, and its refusal code or, for events that record one instead, its reason. */
+function factOf(event: LoggedEvent): string {
+	const payload = isRecord(event.payload) ? event.payload : {};
+	const code = typeof payload.code === "string" ? payload.code : typeof payload.reason === "string" ? payload.reason : undefined;
+	return code === undefined ? event.type : `${event.type}: ${code}`;
 }
 
 /**
