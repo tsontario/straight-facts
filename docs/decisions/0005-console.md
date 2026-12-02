@@ -113,6 +113,8 @@ The console is organised by how work moves, not by kinds of record.
 | Dock | its pull request waits for an approver's review ([L-0039](../../laws/L-0039-merge-authority.md)) | Its arrival is: `task.verified`. Reviews are not events. |
 | Main | it is merged | Yes, since decision 0007's step 4: `change.merged`, which the orchestrator follows with `task.closed`, outcome `merged`. |
 
+The surfaces show these stations, and the lamps below, by the plain names of [decision 0008](0008-console-briefing.md) §2: Queued (or Held), Working, Checks, Verifying, Awaiting your review and Merged; the internal names stay in the events and the JSON.
+
 **Two views of one lane.**
 
 - The Vision, the console's home, shows every lane by what its charter asks: each success criterion with the work linked to it, and how far that work has come (§6). Work that serves no criterion is listed apart, as upkeep.

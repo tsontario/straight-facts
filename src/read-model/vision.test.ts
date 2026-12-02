@@ -424,7 +424,7 @@ describe("a verifier's session and runs", () => {
 			["t-v1", "t-v1--v1", 12],
 			["t-v1", "t-v1--v1--r1", 15],
 		]);
-		expect(task(running, "t-v1").lamp.reasons).toContainEqual({ color: "green", text: "t-v1--v1 session started; no stop recorded", seq: 12 });
+		expect(task(running, "t-v1").lamp.reasons).toContainEqual({ color: "green", text: "Its verifier's sandbox is running: no stop is recorded.", fact: "t-v1--v1 sandbox.started; no sandbox.stopped", seq: 12 });
 	});
 });
 
@@ -459,10 +459,10 @@ describe("a task's stations, at each event", () => {
 		const conflicted = cp("change.conflicted", "t-v2", { branch: "sf/t-v2", head: "2".repeat(40), main: "8".repeat(40) });
 		const read = input([...VISION_EVENTS, conflicted]);
 		expect([task(read, "t-v2").state, task(read, "t-v2").station]).toEqual([{ state: "queued" }, "Gates"]);
-		expect(task(read, "t-v2").lamp.reasons).toContainEqual({ color: "green", text: "conflict session queued", seq: 41 });
+		expect(task(read, "t-v2").lamp.reasons).toContainEqual({ color: "green", text: "Queued for a session to resolve its conflict with main.", fact: "conflict session queued", seq: 41 });
 		// A conflict on a head the branch has moved past queues nothing, and says nothing.
 		const moved = input([...VISION_EVENTS, cp("change.pushed", "t-v2", { branch: "sf/t-v2", commit: "7".repeat(40) }), conflicted]);
-		expect(task(moved, "t-v2").lamp.reasons.map(reason => reason.text)).not.toContain("conflict session queued");
+		expect(task(moved, "t-v2").lamp.reasons.map(reason => reason.fact)).not.toContain("conflict session queued");
 		// Queued after a session that submitted nothing, it still waits at its gates; a conflict on another head is no conflict session.
 		const requeued = input([
 			...VISION_EVENTS,
@@ -471,7 +471,7 @@ describe("a task's stations, at each event", () => {
 			cp("change.conflicted", "t-v2", { branch: "sf/t-v2", head: "6".repeat(40), main: "8".repeat(40) }),
 		]);
 		expect([task(requeued, "t-v2").state, task(requeued, "t-v2").station]).toEqual([{ state: "queued" }, "Gates"]);
-		expect(task(requeued, "t-v2").lamp.reasons.map(reason => reason.text)).not.toContain("conflict session queued");
+		expect(task(requeued, "t-v2").lamp.reasons.map(reason => reason.fact)).not.toContain("conflict session queued");
 		// Work never submitted waits at Orders: t-v4's refused launch queued it.
 		expect([task(read, "t-v4").state, task(read, "t-v4").station]).toEqual([{ state: "queued" }, "Orders"]);
 	});
@@ -535,30 +535,41 @@ describe("amber", () => {
 		const read = input();
 		// t-v2's refused submission is past: it submitted since. t-v1's refused run is past: a verdict came.
 		expect(task(read, "t-v2").lamp).toEqual({ color: "white", reasons: [] });
-		expect(task(read, "t-v1").lamp.reasons.map(reason => reason.text)).not.toContain("verification.run_refused: busy");
-		expect(task({ ...read, log: readLog(logPath, 18) }, "t-v1").lamp.reasons).toContainEqual({ color: "amber", text: "verification.run_refused: busy", seq: 18 });
-		expect(task({ ...read, log: readLog(logPath, 26) }, "t-v2").lamp.reasons).toContainEqual({ color: "amber", text: "change.refused: empty", seq: 25 });
+		expect(task(read, "t-v1").lamp.reasons.map(reason => reason.fact)).not.toContain("verification.run_refused: busy");
+		expect(task({ ...read, log: readLog(logPath, 18) }, "t-v1").lamp.reasons).toContainEqual({
+			color: "amber",
+			text: "A command its verifier asked to run was refused: another run of this verification was under way. This clears once the verifier gives a verdict.",
+			fact: "verification.run_refused: busy",
+			seq: 18,
+		});
+		expect(task({ ...read, log: readLog(logPath, 26) }, "t-v2").lamp.reasons).toContainEqual({
+			color: "amber",
+			text: "Its work was not submitted: the sandbox had no new commits. This clears once it submits work, asks for approval or gets a verdict.",
+			fact: "change.refused: empty",
+			seq: 25,
+		});
 		// History stays on the task page.
 		expect(task(read, "t-v2").events.map(event => event.type)).toContain("change.refused");
 	});
 
 	test("stays lit for a refusal that blocks the task, a failed verdict, and a task closed not done", () => {
 		const read = input();
-		expect(task(read, "t-v4").lamp).toEqual({ color: "amber", reasons: [{ color: "amber", text: "launch.refused: image_flagged", seq: 39 }] });
-		expect(task(read, "t-v1").lamp).toEqual({
-			color: "amber",
-			reasons: [
-				{ color: "amber", text: "verdict: fail", seq: 19 },
-				{ color: "green", text: "verifying", seq: 11 },
-			],
-		});
-		expect(task(read, "t-v3").lamp).toEqual({ color: "amber", reasons: [{ color: "amber", text: "closed, not done: lane_window", seq: 36 }] });
+		const facts = (id: string, read2 = read): (string | number | undefined)[][] => task(read2, id).lamp.reasons.map(reason => [reason.color, reason.fact, reason.seq]);
+		expect(task(read, "t-v4").lamp.color).toBe("amber");
+		expect(facts("t-v4")).toEqual([["amber", "launch.refused: image_flagged", 39]]);
+		expect(task(read, "t-v4").lamp.reasons[0]?.text).toBe("A session was not launched: the latest security rescan doesn't clear the sandbox images, or couldn't be read. This clears once a session starts.");
+		expect(task(read, "t-v1").lamp.color).toBe("amber");
+		expect(facts("t-v1")).toEqual([
+			["amber", "verification.verdict: fail", 19],
+			["green", "verifying", 11],
+		]);
+		expect(task(read, "t-v3").lamp).toEqual({ color: "amber", reasons: [{ color: "amber", text: "Closed without being done: its lane's wall-clock window closed.", fact: "task.closed: not_done, lane_window", seq: 36 }] });
 	});
 
 	test("clears a launch refusal once a sandbox of the task starts, and a failed gate or verdict once the head moves", () => {
 		// A sandbox of another session, its verifier's, doesn't get the doer past its refused launch.
 		const verifierOnly = input([...VISION_EVENTS, cp("sandbox.started", "t-v4--v1", { model: "model-y" })]);
-		expect(task(verifierOnly, "t-v4").lamp.reasons).toContainEqual({ color: "amber", text: "launch.refused: image_flagged", seq: 39 });
+		expect(task(verifierOnly, "t-v4").lamp.reasons.map(reason => reason.fact)).toContain("launch.refused: image_flagged");
 		const extra = [
 			cp("task.session_started", "t-v4", { role: "doer", session: 2, purpose: "retry", minutes: 20 }),
 			cp("sandbox.started", "t-v4", { model: "model-x" }),
@@ -566,10 +577,10 @@ describe("amber", () => {
 		];
 		const read = input([...VISION_EVENTS, ...extra]);
 		expect(task(read, "t-v4").lamp.reasons.map(reason => reason.color)).toEqual(["green", "green"]);
-		expect(task(read, "t-v2").lamp.reasons).toContainEqual({ color: "amber", text: "gate ci: failed", seq: 43 });
+		expect(task(read, "t-v2").lamp.reasons).toContainEqual({ color: "amber", text: "The ci check failed on its newest commit.", fact: "gate.result ci: failed", seq: 43 });
 		const moved = input([...VISION_EVENTS, ...extra, cp("change.pushed", "t-v1", { branch: "sf/t-v1", commit: "3".repeat(40) }), cp("change.pushed", "t-v2", { branch: "sf/t-v2", commit: "4".repeat(40) })]);
-		expect(task(moved, "t-v1").lamp.reasons.map(reason => reason.text)).not.toContain("verdict: fail");
-		expect(task(moved, "t-v2").lamp.reasons.map(reason => reason.text)).not.toContain("gate ci: failed");
+		expect(task(moved, "t-v1").lamp.reasons.map(reason => reason.fact)).not.toContain("verification.verdict: fail");
+		expect(task(moved, "t-v2").lamp.reasons.map(reason => reason.fact)).not.toContain("gate.result ci: failed");
 	});
 
 	test("lights for a verdict or gate that didn't pass, whatever the outcome, and for refusals under a verifier's id; a conflict clears only once synced, a failed kill never", () => {
@@ -584,11 +595,15 @@ describe("amber", () => {
 			cp("change.conflicted", "t-v5", { code: "merge" }),
 			cp("sandbox.kill_failed", "t-v5", { code: "docker" }),
 		];
-		const texts = (events: readonly EventInput[]): string[] => task(input([...VISION_EVENTS, ...events]), "t-v5").lamp.reasons.filter(reason => reason.color === "amber").map(reason => reason.text);
-		expect(texts(open).sort()).toEqual(["change.conflicted: merge", "gate ci: timed_out", "model.refused: over_budget", "sandbox.kill_failed: docker", "verdict: criteria"]);
+		const facts = (events: readonly EventInput[]): (string | undefined)[] => task(input([...VISION_EVENTS, ...events]), "t-v5").lamp.reasons.filter(reason => reason.color === "amber").map(reason => reason.fact);
+		expect(facts(open).sort()).toEqual(["change.conflicted: merge", "gate.result ci: timed_out", "model.refused: over_budget", "sandbox.kill_failed: docker", "verification.verdict: criteria"]);
 		// Synced, the conflict is past; the verifier's refusal and the failed kill are not.
-		expect(texts([...open, cp("change.synced", "t-v5", { commit: head })]).sort()).toEqual(["gate ci: timed_out", "model.refused: over_budget", "sandbox.kill_failed: docker", "verdict: criteria"]);
+		expect(facts([...open, cp("change.synced", "t-v5", { commit: head })]).sort()).toEqual(["gate.result ci: timed_out", "model.refused: over_budget", "sandbox.kill_failed: docker", "verification.verdict: criteria"]);
 		// Submitted again, every refusal is past, but a failed kill stays lit while the task is open.
-		expect(texts([...open, cp("change.submitted", "t-v5", { branch: "sf/t-v5", commit: head, pull_request: "https://github.com/owner/repo/pull/13" })]).sort()).toEqual(["gate ci: timed_out", "sandbox.kill_failed: docker", "verdict: criteria"]);
+		expect(facts([...open, cp("change.submitted", "t-v5", { branch: "sf/t-v5", commit: head, pull_request: "https://github.com/owner/repo/pull/13" })]).sort()).toEqual(["gate.result ci: timed_out", "sandbox.kill_failed: docker", "verification.verdict: criteria"]);
+		// Each says in words what happened: the verifier's refused model call, under the task.
+		expect(task(input([...VISION_EVENTS, ...open]), "t-v5").lamp.reasons.map(reason => reason.text)).toContain(
+			"A model call was refused: the task's, its lane's or the factory's budget can't cover the call. This clears once it submits work, asks for approval or gets a verdict.",
+		);
 	});
 });

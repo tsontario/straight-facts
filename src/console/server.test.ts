@@ -108,6 +108,11 @@ function parseAnswer(raw: Buffer): Answer {
 }
 
 const get = (console: RunningConsole, path: string, headers?: Record<string, string>): Promise<Answer> => send(console.port, "GET", path, headers);
+const NOT_RECORDED_TEXT = "not recorded";
+/** A page as it shows before anyone opens a fold: every raw-facts `<details>` taken out. */
+const unfolded = (body: string): string => body.replace(/<details class="raw">[\s\S]*?<\/details>/g, "");
+/** The words a page shows, without its tags and their attributes. */
+const visibleText = (body: string): string => body.replace(/<[^>]*>/g, " ");
 
 /** The token in the Stop page's form, as a browser would send it. */
 async function tokenFromStopPage(console: RunningConsole): Promise<string> {
@@ -229,7 +234,7 @@ describe("the console's guards", () => {
 			else process.env.DOCKER_HOST = saved;
 		}
 		expect(answer.status).toBe(500);
-		expect(answer.body).toContain(`recorded as halt.raised. But it did not finish: docker ps failed`);
+		expect(answer.body).toContain(`, and recorded (event ${readLog(logPath).head}). But it did not finish: docker ps failed`);
 		expect(answer.body).not.toContain("No halt raised");
 		expect(readLog(logPath).events.at(-1)?.type).toBe("halt.raised");
 	});
@@ -286,31 +291,59 @@ describe("the console's guards", () => {
 });
 
 describe("the console's rooms", () => {
-	test("every room renders from a recorded log, with what the log lacks shown as not recorded", async () => {
+	test("every room renders from a recorded log, in plain words, with what the log lacks folded as not recorded", async () => {
 		const console = serve();
+		const queued = '<abbr class="term" title="Recorded by the approver and waiting for a session to start work on it.">Queued</abbr>';
 		const expected: Record<string, readonly string[]> = {
-			"/": ["Vision", "lane-a", "Alpha works.", "main's history: <span class=\"nr\">not recorded</span>", "met: not recorded", "Printed by <code>bun src/factctl/factctl.ts vision</code>"],
-			"/flow": ["Flow", "lane-a", "Orders", "Assay", "Write the alpha docs.", "Halt in force on <span class=\"mono\">lane:lane-b</span>", "2 decisions wait on you", "54</span> <span class=\"dim\">days left", "quiet", "<span>recorded spend</span><span class=\"num\">$0.15 of $100.00</span>", "Printed by <code>bun src/factctl/factctl.ts flow</code>"],
-			"/lane/lane-a": ["Alpha works.", "Make alpha.", "Alpha only.", "12</span> <span class=\"dim\">days left"],
-			"/task/t-1": ["Write the alpha docs.", "docs are linked", "verdict: not recorded", "Gates", "<span>pull request #7</span>", "event 11"],
-			"/task/t-2": ["stop <span class=\"nr\">not recorded</span>"],
-			"/desk": ["Approve: raise the task&#39;s budget by $1 and 1000 tokens?", "<code class=\"reply\">/approve until YYYY-MM-DD</code>", "<code class=\"reply\">/refuse</code>", "approvals issue #41", "Repin the sandbox image?", "&quot;age_days&quot;: 40"],
-			"/ledger": ["The hash chain verifies: 21 events", "halt.raised", "beta misbehaves"],
-			"/rules": ["L-0001", "Core", "L-0037 waits on", "A-0002", "The first decision"],
-			"/stop": ["<option value=\"lane:lane-a\">lane:lane-a</option>", "t-2</a> · lane lane-a · repository owner/repo", "This console does not lift a halt"],
+			"/": ["Vision", "lane-a", "Alpha works.", "Nothing yet.", "Printed by <code>bun src/factctl/factctl.ts vision</code>"],
+			"/flow": ["Flow", "lane-a", queued, "Write the alpha docs.", "A halt of lane lane-b is in force, raised by", "2 decisions wait on you", "54</span> <span class=\"dim\">days left", "<span class=\"num\">$0.15 of $100.00</span>", "Printed by <code>bun src/factctl/factctl.ts flow</code>"],
+			"/lane/lane-a": ["Alpha works.", "Make alpha.", "Alpha only.", "12</span> <span class=\"dim\">days left", "Not recorded yet: breaker state and recent defects"],
+			"/task/t-1": ["Write the alpha docs.", "docs are linked", "No verdict is recorded yet.", ">Checks</abbr>", "Pull request #7.", "event 11"],
+			"/task/t-2": ['stop <abbr class="nr"', "No end is recorded yet."],
+			"/desk": ["Approve: raise the task&#39;s budget by $1 and 1000 tokens?", "<code class=\"reply\">/approve until YYYY-MM-DD</code>", "<code class=\"reply\">/refuse</code>", "approvals issue #41", "no expiry until granted", "Repin the sandbox image?", "&quot;age_days&quot;: 40"],
+			"/ledger": ["The record is intact: 21 events", ">Halt raised</abbr>", "raised a halt of lane lane-b: “beta misbehaves”."],
+			"/rules": ["L-0001", "Core", "supervision waits on it", "A-0002", "The first decision", "Glossary", "<dt>Awaiting your review</dt>"],
+			"/stop": ["<option value=\"lane:lane-a\">lane lane-a</option>", "t-2</a> · lane lane-a · repository owner/repo", "This console does not lift a halt"],
 		};
 		for (const [path, fragments] of Object.entries(expected)) {
 			const answer = await get(console, path);
 			expect([path, answer.status, answer.headers["content-type"]]).toEqual([path, 200, "text/html; charset=utf-8"]);
-			for (const fragment of fragments) expect([path, answer.body.includes(fragment)]).toEqual([path, true]);
+			for (const fragment of fragments) expect([path, fragment, answer.body.includes(fragment)]).toEqual([path, fragment, true]);
 		}
-		for (const path of ["/", "/flow", "/lane/lane-a", "/task/t-2", "/desk", "/rules"]) {
-			expect([path, (await get(console, path)).body.includes('<span class="nr">not recorded</span>')]).toEqual([path, true]);
+		// What isn't recorded is still shown, never as 0, but only in a fold under its item (decision 0008 §3).
+		for (const path of ["/", "/flow", "/lane/lane-a", "/lane/lane-b", "/lane/lane-c", "/task/t-1", "/task/t-2", "/task/t-3", "/desk", "/rules", "/ledger", "/stop"]) {
+			const { body } = await get(console, path);
+			expect([path, unfolded(body).includes(NOT_RECORDED_TEXT)]).toEqual([path, false]);
 		}
+		for (const path of ["/", "/lane/lane-a", "/task/t-2", "/desk"]) expect([path, (await get(console, path)).body.includes(`<abbr class="nr"`)]).toEqual([path, true]);
 		const lamp = await get(console, "/favicon.svg");
 		expect([lamp.headers["content-type"], lamp.body]).toEqual(["image/svg+xml", '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect x="5" y="5" width="22" height="22" rx="2" fill="#ff5a5f"/></svg>']);
-		expect((await get(console, "/")).body).toContain("<title>■ stopped · Vision · straight-facts</title>");
-		expect((await get(console, "/flow")).body).toContain("<title>■ stopped · Flow · straight-facts</title>");
+		expect((await get(console, "/")).body).toContain("<title>■ Stopped · Vision · straight-facts</title>");
+		expect((await get(console, "/flow")).body).toContain("<title>■ Stopped · Flow · straight-facts</title>");
+		// A fold holds only facts there are: none is drawn empty, and no row is left blank.
+		for (const path of ["/", "/flow", "/lane/lane-a", "/task/t-1", "/task/t-2", "/desk", "/rules", "/ledger", "/stop"]) {
+			const { body } = await get(console, path);
+			expect([path, body.includes('<dl class="raw-facts"></dl>'), body.includes("<dd></dd>")]).toEqual([path, false, false]);
+		}
+	});
+
+	test("no page shows a station's or a lamp's internal name, and each plain term carries its definition", async () => {
+		writeVisionCheckout(root);
+		const console = serve(VISION_EVENTS);
+		const internal = /\b(Orders|Cells|Gates|Assay|Dock)\b|off normal|\bquiet\b/;
+		for (const path of ["/", "/flow", "/lane/lane-v", "/task/t-v1", "/task/t-v2", "/task/t-v4", "/desk", "/ledger", "/rules", "/stop"]) {
+			const shown = visibleText((await get(console, path)).body);
+			expect([path, internal.exec(shown)?.[0]]).toEqual([path, undefined]);
+		}
+		const flowPage = (await get(console, "/flow")).body;
+		for (const [name, definition] of [
+			["Verifying", "An independent verifier is judging its work against its acceptance criteria."],
+			["Awaiting your review", "Verified: its pull request waits for the approver to review and merge it."],
+			["Merged", "Its pull request is merged into main."],
+		]) {
+			expect(flowPage).toContain(`<abbr class="term" title="${definition}">${name}</abbr>`);
+		}
+		expect(flowPage).toContain('<abbr class="lamp-word word-amber" title="Something was refused or failed, and the work hasn&#39;t got past it yet.">Hit a problem</abbr>');
 	});
 
 	test("only the Vision, the Flow and the Desk reload themselves, and not in a replay", async () => {
@@ -320,7 +353,7 @@ describe("the console's rooms", () => {
 			expect([path, (await get(console, path)).body.includes(refresh)]).toEqual([path, reloads]);
 		}
 		const replay = await get(console, "/?at=8");
-		expect(replay.body).toContain("replay · event 8 of 21");
+		expect(replay.body).toContain("replay · as of event 8 of 21");
 		expect(replay.body).not.toContain('http-equiv="refresh"');
 		expect(replay.body).toContain("Printed by <code>bun src/factctl/factctl.ts vision --at 8</code>");
 		expect((await get(console, "/flow?at=8")).body).toContain("Printed by <code>bun src/factctl/factctl.ts flow --at 8</code>");
@@ -328,9 +361,11 @@ describe("the console's rooms", () => {
 		expect((await get(console, "/?at=-1")).status).toBe(400);
 	});
 
-	test("the Flow shows the first reason for a lamp that isn't idle or running, with its event", async () => {
+	test("the Flow shows the first reason for a lamp that isn't idle or running as a sentence, its raw fact and event folded", async () => {
 		const { body } = await get(serve(), "/flow");
-		expect(body).toContain('<div class="banner reason-line"><span class="lamp lamp-red" aria-hidden="true"></span><span>halt in force: lane:lane-b</span><a class="num" href="/ledger?at=17">event 17</a></div>');
+		expect(body).toContain(
+			'<div class="banner reason-line"><span class="lamp lamp-red" aria-hidden="true"></span><span>A halt of lane lane-b is in force.</span><details class="raw"><summary>Details</summary><dl class="raw-facts"><dt>as recorded</dt><dd><span class="mono">halt in force: lane:lane-b</span></dd><dt>event</dt><dd><a href="/ledger?at=17">event 17</a></dd></dl></details></div>',
+		);
 	});
 
 	test("an id with spaces or a slash links to its own page", async () => {
@@ -350,15 +385,31 @@ describe("the console's rooms", () => {
 		];
 		const console = serve([...recorded("t-1"), ...recorded("t-2"), ...recorded("t-3")]);
 		const { body } = await get(console, "/flow");
-		expect(body).toContain('<section class="station-group"><h3 class="station-name">Orders · 3</h3><div class="tag-grid">');
+		expect(body).toContain('<section class="station-group"><h3 class="station-name">Queued · 3</h3><div class="tag-grid">');
 		expect(body).toContain('<span class="chip">3 tasks</span>');
+	});
+
+	test("a held task is shown as Held, with its reason, wherever its station is", async () => {
+		const cp = { actor: "control-plane", lane: "lane-a", task: "t-1" } as const;
+		const console = serve([
+			EVENTS[0] as EventInput,
+			{ ...cp, type: "task.session_started", payload: { role: "doer", session: 1, purpose: "work", minutes: 20 } },
+			{ ...cp, type: "change.submitted", payload: { commit: "c1", pull_request: "https://github.com/owner/repo/pull/7" } },
+			{ ...cp, type: "task.session_ended", payload: { role: "doer", session: 1, reason: "submitted", minutes: 1 } },
+			{ ...cp, type: "task.held", payload: { code: "lane_budget" } },
+		]);
+		const held = '<abbr class="term" title="Waiting on a halt to be lifted or on budget to free up before it can go on.">Held</abbr>';
+		const page = (await get(console, "/task/t-1")).body;
+		expect(page).toContain(`<span class="sub"><span class="chip">${held}</span></span>`);
+		expect(page).toContain("Held: what its next session may spend doesn&#39;t fit in what remains of its lane&#39;s budget.");
+		expect((await get(console, "/lane/lane-a")).body).toContain("Held · held: what its next session may spend");
 	});
 
 	test("the traveler shows a deadline an older recording gives as a date", async () => {
 		const first = EVENTS[0] as EventInput;
 		const { deadline_minutes: _, ...older } = first.payload as Record<string, never>;
 		const console = serve([{ ...first, payload: { ...older, deadline: "2026-11-30T22:33:00.000Z" } }]);
-		expect((await get(console, "/task/t-1")).body).toContain("<dt>deadline</dt><dd>by 2026-11-30 22:33 UTC, as recorded</dd>");
+		expect((await get(console, "/task/t-1")).body).toContain("<dt>time allowed</dt><dd>until 2026-11-30 22:33 UTC, as recorded</dd>");
 	});
 
 	test("each JSON answer is what factctl --json prints for the same log and position", async () => {
@@ -434,9 +485,9 @@ describe("the console's rooms", () => {
 	test("a halt it was asked to show is shown in force, or as since lifted", async () => {
 		const console = serve();
 		const inForce = await get(console, "/stop?raised=17");
-		expect(inForce.body).toContain("(event 17): recorded as halt.raised. It is in force");
+		expect(inForce.body).toContain(", and recorded (event 17). It is in force");
 		const lifted = await get(console, "/stop?raised=18");
-		expect(lifted.body).toContain("(event 18): recorded as halt.raised. It has since been lifted.");
+		expect(lifted.body).toContain(", and recorded (event 18). It has since been lifted.");
 		expect(lifted.body).not.toContain("It is in force");
 		expect((await get(console, "/stop?raised=3")).body).not.toContain("recorded as halt.raised");
 	});
@@ -460,7 +511,7 @@ describe("the console's rooms", () => {
 		}
 	});
 
-	test("the Vision shows each criterion's status and evidence, and never says met", async () => {
+	test("the Vision shows each criterion's status and evidence, says met once per lane, and an empty criterion says nothing yet once", async () => {
 		writeVisionCheckout(root);
 		const console = serve(VISION_EVENTS);
 		const { body } = await get(console, "/");
@@ -468,23 +519,35 @@ describe("the console's rooms", () => {
 			'<li class="vcriterion status-none">',
 			'<li class="vcriterion status-progress">',
 			'<li class="vcriterion status-built">',
-			'<span class="stamp status-built">built</span>',
-			"met: not recorded",
+			'<span class="stamp status-built"><abbr class="term" title="Every decision step this criterion cites has a merged pull request that builds it.">Built</abbr></span>',
 			'<li class="step built" title="First"><span class="pip" aria-hidden="true"></span><span class="step-n">step 1</span><span class="step-by">#2</span></li>',
 			'<span class="step-by">#5 (2a)</span>',
 			'<span class="step-by">not built</span>',
-			'<span class="pr-n">#3</span><span class="pr-title">Write the vision docs</span><span class="pr-date">2026-11-23</span><span class="pr-via">Serves</span>',
-			'<span class="verdict-chip verdict-fail">verdict 1: fail</span>',
+			'<li title="linked by: Serves"><span class="pr-n">#3</span><span class="pr-title">Write the vision docs</span><span class="pr-date">2026-11-23</span></li>',
+			'<span class="verdict-chip verdict-fail">verdict 1: failed</span>',
 			"Upkeep, serving no criterion",
 			'<span class="mono">#3</span> Serves: lane-zz #1: no lane charter has the id lane-zz',
-			"Read from the checkout's <span class=\"mono\">main</span>",
+			"read from the checkout's <span class=\"mono\">main</span>",
 		]) {
 			expect([fragment, body.includes(fragment)]).toEqual([fragment, true]);
 		}
-		expect(body).not.toMatch(/stamp[^"]*">met</);
-		// The verifier's session and run are no tasks of their own, on any room.
-		for (const path of ["/", "/flow", "/lane/lane-v"]) expect([path, (await get(console, path)).body.includes("t-v1--v1</")]).toEqual([path, false]);
-		// Gates and Assay are recorded now: no station is drawn as partly recorded.
+		expect(body).not.toMatch(/stamp[^"]*">(<abbr[^>]*>)?[Mm]et</);
+		expect(body).not.toContain("met: not recorded");
+		// At most once per lane, and never per criterion: a closed lane says it closed instead, and a lane with no criteria says nothing of met.
+		const cards = body.split('<article class="paper charter-card">').slice(1);
+		expect(cards.map(card => card.split("is recorded by the approver closing the lane").length - 1).filter(count => count > 1)).toEqual([]);
+		expect(body).toContain("is recorded by the approver closing the lane");
+		// An empty criterion says so once, in two words.
+		expect(body).not.toContain("No work linked");
+		const criteria = body.split('<li class="vcriterion').slice(1).map(chunk => chunk.split("\n\t</li>")[0] ?? "");
+		const nothingYet = '<p class="evidence-none">Nothing yet.</p>';
+		expect(criteria.filter(criterion => criterion.includes(nothingYet)).length).toBeGreaterThan(0);
+		for (const criterion of criteria) expect(criterion.split(nothingYet).length - 1 + (criterion.includes('<div class="evidence-list">') ? 1 : 0)).toBe(1);
+		// The verifier's session and run are no tasks of their own, on any room: on the Ledger, their events link to their task.
+		for (const path of ["/", "/flow", "/lane/lane-v"]) expect([path, (await get(console, path)).body.includes("t-v1--v1")]).toEqual([path, false]);
+		expect((await get(console, "/ledger")).body).not.toContain('href="/task/t-v1--v1');
+		expect((await get(console, "/ledger")).body).toContain('<a href="/task/t-v1">t-v1</a> <span class="dim">(its verifier)</span>');
+		// Every station is recorded now: none is drawn as partly recorded.
 		expect((await get(console, "/flow")).body).not.toContain("partly recorded");
 	});
 
@@ -496,14 +559,15 @@ describe("the console's rooms", () => {
 		for (const path of ["/", "/lane/lane-v"]) expect([path, (await get(console, path)).body.includes("Replay: charters")]).toEqual([path, false]);
 	});
 
-	test("a task recorded before serves is shown apart from upkeep, its serves not recorded", async () => {
+	test("a task recorded before serves is shown apart from upkeep, in words", async () => {
 		writeVisionCheckout(root);
 		const old = { type: "task.recorded", actor: APPROVER, lane: "lane-v", task: "t-old", payload: { repo: "Owner/Repo", kind: "docs", base: "c0ffee", model: "model-x", budget: { money_usd: 3, tokens: 3_000_000 }, deadline_minutes: 20, acceptance: ["done"], instructions: "Do t-old." } };
 		const console = serve([...VISION_EVENTS, old]);
 		const vision = (await get(console, "/")).body;
-		expect(vision).toContain('recorded before <code>serves</code>: <a class="mono" href="/task/t-old">t-old</a>');
+		expect(vision).toContain('Recorded before tasks named the criteria they serve: <a class="mono" href="/task/t-old">t-old</a>');
 		expect(vision).toContain('Upkeep, serving no criterion: <a class="mono" href="/task/t-v3">t-v3</a> </p>');
-		expect((await get(console, "/lane/lane-v")).body).toContain("recorded before <code>serves</code>: t-old</p>");
+		expect((await get(console, "/lane/lane-v")).body).toContain("Recorded before tasks named the criteria they serve: t-old</p>");
+		expect((await get(console, "/task/t-old")).body).toContain("<dt>serves</dt><dd>recorded before tasks named the criteria they serve</dd>");
 	});
 
 	test("a closed lane's criteria say the lane closed, on its charter's date, and none is counted not started", async () => {
@@ -511,9 +575,12 @@ describe("the console's rooms", () => {
 		const charter = join(root, "lanes/0004-vision.md");
 		writeFileSync(charter, readFileSync(charter, "utf8").replace("status: open", "status: closed\nclosed: 2026-11-29"));
 		const console = serve(VISION_EVENTS);
-		for (const path of ["/", "/lane/lane-v"]) expect([path, (await get(console, path)).body.includes('<span class="stamp status-none">lane closed 2026-11-29</span>')]).toEqual([path, true]);
-		expect((await get(console, "/lane/lane-v")).body).not.toContain('">not started</span>');
-		expect((await get(console, "/lane/lane-v")).body).toContain("7 criteria: 7 lane closed 2026-11-29; met: not recorded");
+		const stamp = '<span class="stamp status-none"><abbr class="term" title="The lane&#39;s charter is closed; no status is worked out from its work.">Lane closed 2026-11-29</abbr></span>';
+		for (const path of ["/", "/lane/lane-v"]) expect([path, (await get(console, path)).body.includes(stamp)]).toEqual([path, true]);
+		expect((await get(console, "/lane/lane-v")).body).not.toContain(">Not started</abbr>");
+		expect((await get(console, "/lane/lane-v")).body).toContain("7 criteria; lane closed 2026-11-29");
+		// A closed lane says it closed: nothing of met.
+		expect((await get(console, "/lane/lane-v")).body).not.toContain("is recorded by the approver closing the lane");
 	});
 
 	test("a lane's charter is drawn as Markdown: escaped, with its links as text and no address off the console", async () => {
@@ -542,28 +609,34 @@ describe("the console's rooms", () => {
 		expect(markdown("- one\n  continued\n- two\n    - deep\n- three").toString()).toBe("<ul><li>one continued</li><li>two<ul><li>deep</li></ul></li><li>three</li></ul>");
 	});
 
-	test("the traveler shows each criterion's verdict, the verifier's session and runs, the gates and the doer's sessions", async () => {
+	test("the traveler shows each criterion's verdict, the verifier's session and runs under Verifying, the checks and the doer's sessions, in words", async () => {
 		writeVisionCheckout(root);
 		const console = serve(VISION_EVENTS);
 		const { body } = await get(console, "/task/t-v1");
 		for (const fragment of [
 			'<span class="stamp verdict-met">met</span>',
 			'<span class="stamp verdict-not_met">not met</span>',
-			'verification 1 · <a href="/ledger?task=t-v1&amp;at=19">event 19</a> · its comment is on the pull request',
-			"<dt>serves</dt><dd>#5</dd>",
-			'<span class="session-n">session 1</span><span class="chip">work</span>',
+			"Judged by verification 1, whose comment is on the pull request.",
+			'<dt>verdict</dt><dd><a href="/ledger?task=t-v1&amp;at=19">event 19</a></dd>',
+			"<dt>serves</dt><dd>criterion 5</dd>",
+			'<span class="session-n">Session 1</span><span class="chip">to do the work</span>',
 			"5.0 min of 20 allowed",
-			"submitted, 5.0 min used",
-			'<span class="session-n">verification 1</span><span class="mono dim">t-v1--v1</span>',
+			"Ended: it submitted its work.",
+			'<span class="session-n">Verification 1</span>',
+			'<dt>verifier session</dt><dd><span class="mono">t-v1--v1</span>; its runs are <span class="mono">t-v1--v1--r&lt;m&gt;</span></dd>',
 			"$0.05 of $1.00",
-			"run 1: exit 1 · 4 s",
-			"verification.run_refused: busy",
+			"run 1: failed, exit code 1 · 4 s",
+			"A command it asked to run was refused: another run of this verification was under way.",
 			'<span class="result result-passed">passed</span>',
-			'<a class="chip" href="/ledger?task=t-v1--v1--r1&amp;at=15"><span class="num">15</span> <span class="family-sandbox">sandbox.started</span> <span class="dim">--v1--r1</span></a>',
+			'<a class="chip" href="/ledger?task=t-v1--v1--r1&amp;at=15"><span class="num">15</span> <span class="family-sandbox" title="sandbox.started">Sandbox started</span> <span class="dim">--v1--r1</span></a>',
 		]) {
 			expect([fragment, body.includes(fragment)]).toEqual([fragment, true]);
 		}
+		// The verifier's session is under Verifying, after the heading.
+		expect(body.indexOf("t-v1--v1")).toBeGreaterThan(body.indexOf(">Verifying</abbr></h2>"));
 		expect((await get(console, "/task/t-v1--v1")).status).toBe(404);
+		// A verified task leads with its verdict and the pull request that awaits review.
+		expect((await get(console, "/task/t-v2")).body).toContain('<p class="lede">Verified: 1 of 1 criteria met. Pull request #12 awaits your review.</p>');
 	});
 
 	test("with no event log, the rooms say so, the Stop page still offers the halt, and nothing is created", async () => {
@@ -572,7 +645,7 @@ describe("the console's rooms", () => {
 		expect([home.status, home.body.includes("No event log yet"), home.body.includes('<span class="pill">no event log</span>')]).toEqual([200, true, true]);
 		expect((await get(console, "/rules")).status).toBe(200);
 		const stop = await get(console, "/stop");
-		expect(stop.body).toContain('<option value="lane:lane-b">lane:lane-b</option>');
+		expect(stop.body).toContain('<option value="lane:lane-b">lane lane-b</option>');
 		expect((await get(console, "/api/vision.json")).status).toBe(404);
 		expect(existsSync(stateDir)).toBe(false);
 	});
@@ -725,7 +798,7 @@ describe.skipIf(!dockerAvailable)("the console and a running sandbox", () => {
 		const answer = await haltForm(console, { token: await tokenFromStopPage(console), scope, by: APPROVER, reason: "" });
 		expect([answer.status, answer.headers.location]).toEqual([303, "/stop?raised=1"]);
 		expect(readLog(logPath).events.map(event => [event.type, event.payload])).toEqual([["halt.raised", { scope, reason: "" }]]);
-		expect((await get(console, "/stop?raised=1")).body).toContain(`Halt raised on <span class="mono">${scope}</span> by ${APPROVER}`);
+		expect((await get(console, "/stop?raised=1")).body).toContain(`Halt raised on repository ${scope.slice(5)} by ${APPROVER}`);
 	}, 60_000);
 
 	test("a charter that doesn't load keeps neither the Stop page nor the halt from working", async () => {
@@ -758,7 +831,7 @@ describe.skipIf(!dockerAvailable)("the console and a running sandbox", () => {
 		expect([answer.status, answer.headers.location]).toEqual([303, `/stop?raised=${EVENTS.length + 1}`]);
 		// The redirect makes a reload a GET: it shows the halt, and sends nothing again.
 		const shown = await get(console, answer.headers.location ?? "");
-		expect(shown.body).toContain(`Halt raised on <span class="mono">lane:${lane}</span> by ${APPROVER}`);
+		expect(shown.body).toContain(`Halt raised on lane ${lane} by ${APPROVER}`);
 		expect(readLog(logPath).head).toBe(EVENTS.length + 1);
 		const exited = await Promise.race([proc.exited, Bun.sleep(60_000).then(() => "still running")]);
 		expect(exited).not.toBe("still running");

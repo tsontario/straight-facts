@@ -16,8 +16,10 @@ import type { TaskState } from "../orchestrator/state";
  * 2: the task projection's `recorded.deadline`, and each lit lane's own first reason on the Floor's lamp.
  * 3: the Vision; each lane's criteria with their status and evidence; the Floor renamed the Flow; a task's
  * verifier sessions and runs folded into it; its doer sessions, gates, verifications, verdicts and close.
+ * 4: a lamp reason's `text` is a plain sentence from the phrasebook (decision 0008 §2), and its `fact` the raw
+ * event type and code behind it.
  */
-export const PROJECTION_VERSION = 3;
+export const PROJECTION_VERSION = 4;
 
 export const NOT_RECORDED = "not recorded";
 export type NotRecorded = typeof NOT_RECORDED;
@@ -27,35 +29,15 @@ export type Recorded<T> = T | NotRecorded;
 /** The five lamps of decision 0005 §4. */
 export type LampColor = "white" | "green" | "blue" | "amber" | "red";
 
-/** Each lamp's word: colour is never the only signal. */
-export const LAMP_WORDS: Readonly<Record<LampColor, string>> = {
-	white: "idle",
-	green: "running",
-	blue: "needs you",
-	amber: "off normal",
-	red: "stopped",
-};
-
-/**
- * How a closed lane's criteria are shown, both surfaces alike: closed on the charter's date,
- * or, when the charter records none, closed, and where to look.
- */
-export function laneClosedWords(closed: Recorded<string>): string {
-	return closed === NOT_RECORDED ? "lane closed; its charter records no closed date: see the pull request that closed it in main's history" : `lane closed ${closed}`;
-}
-
-/** A criterion's status as both surfaces word it: a closed lane's says the charter's closed date, when it records one. */
-export function criterionStatusWords(closed: Recorded<string> | null, status: Recorded<CriterionStatus>): string {
-	return status === "lane closed" && closed !== null && closed !== NOT_RECORDED ? `lane closed ${closed}` : status;
-}
-
-/** Lamps from least to most urgent; a lamp shows the most urgent of its reasons. */
+/** Lamps from least to most urgent; a lamp shows the most urgent of its reasons. Their plain words are the phrasebook's `LAMP_TERMS`. */
 export const LAMP_ORDER: readonly LampColor[] = ["white", "green", "amber", "blue", "red"];
 
-/** One fact that lights a lamp, with the event it comes from when there is one. */
+/** One fact that lights a lamp, as a sentence, with the raw fact and the event it comes from when there are ones. */
 export interface LampReason {
 	readonly color: LampColor;
 	readonly text: string;
+	/** The event type and code, or the state, behind the sentence, as the log names them. */
+	readonly fact?: string;
 	readonly seq?: number;
 }
 
