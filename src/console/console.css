@@ -1962,6 +1962,10 @@ details.raw[open] > summary::before {
 	font-size: 15px;
 }
 
+.glossary {
+	padding: 16px 18px;
+}
+
 .glossary h3 {
 	margin-top: 14px;
 }

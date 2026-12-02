@@ -91,7 +91,7 @@ export function taskText(projection: TaskProjection): string {
 			? `recorded: ${NOT_RECORDED}`
 			: lines(
 					`recorded by ${recorded.by}, ${localTime(recorded.ts)} [event ${recorded.seq}]: ${recorded.title}`,
-					`repository: ${recorded.repo}; kind: ${recorded.kind}; model: ${recorded.model}; minutes allowed: ${recorded.deadlineMinutes}; deadline: ${recorded.deadline} [base ${recorded.base}]`,
+					`repository: ${recorded.repo}; kind: ${recorded.kind}; model: ${recorded.model}${recorded.deadlineMinutes === NOT_RECORDED ? "" : `; minutes allowed: ${recorded.deadlineMinutes}`}${recorded.deadline === NOT_RECORDED ? "" : `; deadline: ${localTime(recorded.deadline)}`} [base ${recorded.base}${recorded.deadlineMinutes === NOT_RECORDED ? `; minutes allowed ${NOT_RECORDED}` : ""}${recorded.deadline === NOT_RECORDED ? `; deadline ${NOT_RECORDED}` : `; deadline ${recorded.deadline}`}]`,
 					`serves: ${recorded.serves === NOT_RECORDED ? `recorded before tasks named the criteria they serve [${NOT_RECORDED}]` : recorded.serves.length === 0 ? "no criterion (upkeep)" : recorded.serves.map(number => `criterion ${number}`).join(", ")}`,
 					"acceptance criteria:",
 					...recorded.acceptance.map(
@@ -103,7 +103,7 @@ export function taskText(projection: TaskProjection): string {
 							})`,
 					),
 				),
-		`recorded spend against its budget: ${projection.budget === NOT_RECORDED ? NOT_RECORDED : budgetText(projection.budget)}`,
+		`budget: ${projection.budget === NOT_RECORDED ? `no spend recorded [budget ${NOT_RECORDED}]` : budgetText(projection.budget)}`,
 		"where it has been:",
 		...projection.stamps.map(stamp => `  ${stationText(stamp.station, stamp.state)}: ${stateWords(stamp.state)}, ${localTime(stamp.ts)} [event ${stamp.seq}]`),
 		"sessions:",
@@ -120,17 +120,17 @@ export function taskText(projection: TaskProjection): string {
 		"verifications:",
 		...projection.verifications.map(verification =>
 			lines(
-				`  verification ${verification.number}, started ${localTime(verification.ts)}: recorded spend against its cap ${verification.budget === NOT_RECORDED ? NOT_RECORDED : budgetText(verification.budget)} [event ${verification.seq}; session ${verification.session}; commit ${verification.head}; model ${verification.model}]`,
+				`  verification ${verification.number}, started ${localTime(verification.ts)}: cap: ${verification.budget === NOT_RECORDED ? `no spend recorded [cap ${NOT_RECORDED}]` : budgetText(verification.budget)} [event ${verification.seq}; session ${verification.session}; commit ${verification.head}; model ${verification.model}]`,
 				`    commands run: ${verification.runs.length === 0 ? "none" : verification.runs.map(run => `${run.run}: ${run.timedOut ? "timed out" : run.exitCode === 0 ? "succeeded" : run.exitCode === null ? "stopped" : `failed, exit code ${run.exitCode}`} [event ${run.seq}]`).join(", ")}`,
 				...verification.refusals.map(refusal => `    refused: ${codeWords(refusal.type, refusal.code)} [${refusal.type}: ${refusal.code}, event ${refusal.seq}]`),
-				`    verdict: ${verification.verdict === NOT_RECORDED ? NOT_RECORDED : `${codeWords("verification.verdict", verification.verdict.outcome)} [${verification.verdict.criteria.join(", ")}; event ${verification.verdict.seq}]`}`,
-				`    ended: ${verification.ended === NOT_RECORDED ? NOT_RECORDED : `${codeWords("verification.ended", verification.ended.reason)} [event ${verification.ended.seq}]`}`,
+				`    verdict: ${verification.verdict === NOT_RECORDED ? `none yet [${NOT_RECORDED}]` : `${codeWords("verification.verdict", verification.verdict.outcome)} [${verification.verdict.criteria.join(", ")}; event ${verification.verdict.seq}]`}`,
+				`    ended: ${verification.ended === NOT_RECORDED ? `no end recorded [${NOT_RECORDED}]` : `${codeWords("verification.ended", verification.ended.reason)} [event ${verification.ended.seq}]`}`,
 			),
 		),
-		`verified: ${projection.verified === NOT_RECORDED ? NOT_RECORDED : `by verification ${projection.verified.verification} [head ${projection.verified.head}, event ${projection.verified.seq}]`}`,
-		`closed: ${projection.closed === NOT_RECORDED ? NOT_RECORDED : `${projection.closed.outcome === "merged" ? "merged" : codeWords("task.closed", projection.closed.reason)} [event ${projection.closed.seq}]`}`,
-		`pull request: ${projection.pullRequest === NOT_RECORDED ? NOT_RECORDED : pullRequestWords(projection.pullRequest)}`,
-		`hand run ended: ${projection.endReason === NOT_RECORDED ? NOT_RECORDED : codeWords("task.run_ended", projection.endReason)}`,
+		projection.verified === NOT_RECORDED ? undefined : `verified: by verification ${projection.verified.verification} [head ${projection.verified.head}, event ${projection.verified.seq}]`,
+		projection.closed === NOT_RECORDED ? undefined : `closed: ${projection.closed.outcome === "merged" ? "merged" : codeWords("task.closed", projection.closed.reason)} [event ${projection.closed.seq}]`,
+		projection.pullRequest === NOT_RECORDED ? undefined : `pull request: ${pullRequestWords(projection.pullRequest)}`,
+		projection.endReason === NOT_RECORDED ? undefined : `hand run ended: ${codeWords("task.run_ended", projection.endReason)} [${projection.endReason}]`,
 		`events: ${projection.events.map(event => `${event.seq} ${event.type}${event.task === projection.id ? "" : ` (${event.task})`}`).join(", ")}`,
 	);
 }

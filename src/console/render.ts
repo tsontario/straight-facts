@@ -573,8 +573,27 @@ function taskTag(frame: Frame, tag: TaskTag, withStation: boolean): Html {
 	return html`<a class="tag paper" href="${href(roomPath("task", tag.id), frame.at)}">
 		<span class="tag-head"><span class="tag-id">${tag.id}</span>${lampWith(tag.lamp.color)}</span>
 		<span class="tag-title">${tag.title === NOT_RECORDED ? NEVER_RECORDED.name : tag.title}</span>
-		${withStation ? html`<span class="tag-title">${(stationTerm(tag.station, tag.state) ?? NEVER_RECORDED).name} · ${stateWords(tag.state)}</span>` : undefined}
+		${withStation ? html`<span class="tag-title">${where(tag)}</span>` : undefined}
 	</a>`;
+}
+
+/**
+ * Where a task is, on a tag or chip: its station's plain name, its definition on hover, and
+ * what its state adds that the name doesn't already say.
+ */
+function where(tag: TaskTag): Html {
+	const station = term(stationTerm(tag.station, tag.state) ?? NEVER_RECORDED);
+	const state = tag.state;
+	if (state === NOT_RECORDED) return station;
+	const detail =
+		state.state === "held"
+			? codeWords("task.held", state.code)
+			: state.state === "closed" && state.outcome !== "merged"
+				? codeWords("task.closed", state.reason)
+				: state.state === "submitted" || state.state === "gating"
+					? stateWords(state)
+					: undefined;
+	return detail === undefined ? station : html`${station} · ${detail}`;
 }
 
 /** A lane on the Vision: its charter's criteria, each with its status and the work linked to it. */
@@ -678,7 +697,7 @@ function decisionLine(decision: DecisionProgress): Html {
 /** A task linked to a criterion, as one line on paper: its lamp, id, station and state, and its verdicts. */
 function workChip(frame: Frame, tag: TaskTag): Html {
 	return html`<a class="work" href="${href(roomPath("task", tag.id), frame.at)}">
-		${lampWith(tag.lamp.color)}<span class="work-id">${tag.id}</span><span class="work-at">${(stationTerm(tag.station, tag.state) ?? NEVER_RECORDED).name} · ${stateWords(tag.state)}</span>
+		${lampWith(tag.lamp.color)}<span class="work-id">${tag.id}</span><span class="work-at">${where(tag)}</span>
 		${tag.verdicts.map(verdict => html`<span class="verdict-chip verdict-${verdict.outcome === NOT_RECORDED ? "none" : verdict.outcome}">verdict ${verdict.verification}: ${verdict.outcome === NOT_RECORDED ? "no outcome recorded" : codeWords("verification.verdict", verdict.outcome)}</span>`)}
 		${tag.pullRequest === NOT_RECORDED ? undefined : html`<span class="work-pr">${pullRequestText(tag.pullRequest)}</span>`}
 	</a>`;

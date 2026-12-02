@@ -138,8 +138,10 @@ describe("factctl's rooms", () => {
 		// Met is said once, never per criterion.
 		expect(visionLines.filter(line => line.includes("met: not recorded"))).toEqual([]);
 		const taskLines = (await run("task", "t-2")).out.split("\n");
-		expect(taskLines).toContain("pull request: not recorded");
-		expect(taskLines).toContain("hand run ended: not recorded");
+		// What the log lacks sits only in the bracketed raw facts (decision 0008 §3); lines with nothing to say are left out.
+		expect(taskLines.filter(line => line.replace(/\[[^\]]*\]/g, "").includes("not recorded"))).toEqual([]);
+		expect(taskLines.filter(line => /^(pull request|hand run ended|closed|verified):/.test(line))).toEqual([]);
+		expect(taskLines.filter(line => line.includes("recorded spend") && line.indexOf("recorded spend") !== line.lastIndexOf("recorded spend"))).toEqual([]);
 		const session = taskLines.findIndex(line => line.startsWith("  a session, started"));
 		expect(taskLines[session]).toEndWith("[event 13; model model-x; number, purpose and minutes allowed not recorded]");
 		expect(taskLines[session + 1]).toBe("    no end recorded [not recorded] [sandbox stop not recorded]");
@@ -148,12 +150,23 @@ describe("factctl's rooms", () => {
 		expect(deskLines).toContain("    reply on the issue: /approve until YYYY-MM-DD or /refuse; no expiry until granted");
 	});
 
+	test("a deadline an older recording gives as a date is printed in local time, its raw value bracketed", async () => {
+		const first = EVENTS[0];
+		if (first === undefined) throw new Error("no first event");
+		const { deadline_minutes: _, ...older } = first.payload as Record<string, unknown>;
+		logPath = join(dir, "state", "older.sqlite");
+		recordLog(logPath, [{ ...first, payload: { ...older, deadline: "2026-11-30T22:33:00.000Z" } }]);
+		const line = (await run("task", "t-1")).out.split("\n").find(text => text.startsWith("repository: "));
+		expect(line).toContain("; deadline: 2026-11-30 22:33 UTC [");
+		expect(line).toEndWith("; minutes allowed not recorded; deadline 2026-11-30T22:33:00.000Z]");
+	});
+
 	test("the ledger prints every event with the chain verified", async () => {
 		const result = await run("ledger");
 		const lines = result.out.split("\n");
 		expect(lines.slice(0, 2)).toEqual(["21 events; record intact [hash chain verified, 21 events]", "21 of 21 matching events"]);
 		expect(lines[2]).toBe(`1  ${localTime(eventTime(1))}  ${APPROVER} recorded the task t-1.  [task.recorded  ${APPROVER}  lane-a  t-1  ${JSON.stringify(logged()[0]?.payload)}]`);
-		expect(lines[16]).toBe(`15  ${localTime(eventTime(15))}  The factory asks you to decide: a sandbox image's pin is more than 31 days old.  [interruption.pending  control-plane  -  -  ${JSON.stringify(logged()[14]?.payload)}]`);
+		expect(lines[16]).toBe(`15  ${localTime(eventTime(15))}  The factory asked you to decide: a sandbox image's pin is more than 31 days old.  [interruption.pending  control-plane  -  -  ${JSON.stringify(logged()[14]?.payload)}]`);
 	});
 
 	test("the ledger reports a broken chain, and exits 1", async () => {

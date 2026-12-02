@@ -366,6 +366,10 @@ describe("the console's rooms", () => {
 		expect(body).toContain(
 			'<div class="banner reason-line"><span class="lamp lamp-red" aria-hidden="true"></span><span>A halt of lane lane-b is in force.</span><details class="raw"><summary>Details</summary><dl class="raw-facts"><dt>as recorded</dt><dd><span class="mono">halt in force: lane:lane-b</span></dd><dt>event</dt><dd><a href="/ledger?at=17">event 17</a></dd></dl></details></div>',
 		);
+		// Every reason, listed under it, folds its raw fact and event the same way.
+		expect(body).toContain(
+			'<li><span class="lamp lamp-red" aria-hidden="true"></span><span>A halt of lane lane-b is in force.<details class="raw"><summary>Details</summary><dl class="raw-facts"><dt>as recorded</dt><dd><span class="mono">halt in force: lane:lane-b</span></dd><dt>event</dt><dd><a href="/ledger?at=17">event 17</a></dd></dl></details></span></li>',
+		);
 	});
 
 	test("an id with spaces or a slash links to its own page", async () => {
@@ -402,7 +406,7 @@ describe("the console's rooms", () => {
 		const page = (await get(console, "/task/t-1")).body;
 		expect(page).toContain(`<span class="sub"><span class="chip">${held}</span></span>`);
 		expect(page).toContain("Held: what its next session may spend doesn&#39;t fit in what remains of its lane&#39;s budget.");
-		expect((await get(console, "/lane/lane-a")).body).toContain("Held · held: what its next session may spend");
+		expect((await get(console, "/lane/lane-a")).body).toContain('<abbr class="term" title="Waiting on a halt to be lifted or on budget to free up before it can go on.">Held</abbr> · what its next session may spend');
 	});
 
 	test("the traveler shows a deadline an older recording gives as a date", async () => {
@@ -637,6 +641,8 @@ describe("the console's rooms", () => {
 		expect((await get(console, "/task/t-v1--v1")).status).toBe(404);
 		// A verified task leads with its verdict and the pull request that awaits review.
 		expect((await get(console, "/task/t-v2")).body).toContain('<p class="lede">Verified: 1 of 1 criteria met. Pull request #12 awaits your review.</p>');
+		// On the Vision its chip names its station, defined on hover, once: the state adds nothing to it.
+		expect((await get(console, "/")).body).toContain(`<span class="work-id">t-v2</span><span class="work-at"><abbr class="term" title="Verified: its pull request waits for the approver to review and merge it.">Awaiting your review</abbr></span>`);
 	});
 
 	test("with no event log, the rooms say so, the Stop page still offers the halt, and nothing is created", async () => {
