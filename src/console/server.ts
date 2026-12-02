@@ -6,11 +6,12 @@ import { raiseHaltAsApprover } from "../halt/halt";
 import { CheckoutError, loadCheckout } from "../read-model/checkout";
 import { readInput } from "../read-model/input";
 import { ReplayError } from "../read-model/log";
-import { desk, flow, halt, lane, ledger, ProjectionError, rules, task, vision, type ReadModelInput } from "../read-model/projections";
+import { flow, halt, home, lane, ledger, ProjectionError, rules, task, type ReadModelInput } from "../read-model/projections";
 import type { LedgerFilter } from "../read-model/types";
 import type { Html } from "./html";
-import { deskPage, errorPage, faviconSvg, flowPage, lanePage, ledgerPage, missingLogPage, rulesPage, stopPage, taskPage, visionPage, type FaultPart, type Frame, type HaltResult, type Room } from "./render";
+import { errorPage, faviconSvg, flowPage, homePage, lanePage, ledgerPage, missingLogPage, rulesPage, stopPage, taskPage, type FaultPart, type Frame, type HaltResult, type Room } from "./render";
 import { isRecord } from "../util/guards";
+import { headline, sentenceCase, unreadableWords } from "../read-model/phrasebook";
 
 /**
  * The console's server (decision 0005 §3): it serves the read model's projections as
@@ -105,11 +106,14 @@ export function startConsole(options: ConsoleOptions): RunningConsole {
 		const url = new URL(request.url);
 		if (request.method === "POST" && url.pathname === "/stop") return raise(request);
 		if (request.method !== "GET") throw new Refusal(405, "the console only reads, except a halt from its Stop page");
+		// Home replaced the Desk and the Vision (decision 0008 §4): their addresses lead there.
+		if (url.pathname === "/desk" || url.pathname === "/vision") return new Response(null, { status: 303, headers: { ...SECURITY_HEADERS, location: `/${url.search}` } });
 		const at = eventParam(url, "at");
 		if (url.pathname === "/console.css") return new Response(stylesheet, { headers: { ...SECURITY_HEADERS, "content-type": "text/css; charset=utf-8" } });
 		if (url.pathname === "/favicon.svg") {
 			const state = await readState(at);
-			const color = state.kind === "read" ? flow(state.read).lamp.color : state.kind === "fault" ? "amber" : undefined;
+			// A state that can't be read needs the approver (decision 0008 §1): the lamp is blue, never idle.
+			const color = state.kind === "read" ? flow(state.read).lamp.color : state.kind === "fault" ? "blue" : undefined;
 			return new Response(faviconSvg(color), { headers: { ...SECURITY_HEADERS, "content-type": "image/svg+xml" } });
 		}
 		const api = /^\/api\/(.+)\.json$/.exec(url.pathname)?.[1];
@@ -126,11 +130,10 @@ export function startConsole(options: ConsoleOptions): RunningConsole {
 			if (room === "rules") return respond(200, rules(await loadCheckout(options.checkoutRoot)));
 			const single = parts.length === 1;
 			const named = parts.length === 2 && id !== undefined && id !== "";
-			if (!((single && ["vision", "flow", "desk", "halt", "ledger"].includes(kind ?? "")) || (named && (kind === "lane" || kind === "task")))) return respond(404, { error: "no such room" });
+			if (!((single && ["home", "flow", "halt", "ledger"].includes(kind ?? "")) || (named && (kind === "lane" || kind === "task")))) return respond(404, { error: "no such room" });
 			const read = await readInput({ ...options, at });
-			if (kind === "vision") return respond(200, vision(read));
+			if (kind === "home") return respond(200, home(read));
 			if (kind === "flow") return respond(200, flow(read));
-			if (kind === "desk") return respond(200, desk(read));
 			if (kind === "halt") return respond(200, halt(read));
 			if (kind === "ledger") return respond(200, ledger(read.log, ledgerFilter(url, undefined)));
 			if (kind === "lane") return respond(200, lane(read, decodeURIComponent(id ?? "")));
@@ -152,20 +155,19 @@ export function startConsole(options: ConsoleOptions): RunningConsole {
 				return html(rulesPage(frameOf(state, at), rules(await loadCheckout(options.checkoutRoot))));
 			} catch (error) {
 				if (!(error instanceof CheckoutError)) throw error;
-				return html(faultPage(at, error.message), 500);
+				return html(faultPage(at, "checkout", error.message), 500);
 			}
 		}
 		const room = roomOf(path);
 		const state = await readState(at);
-		if (state.kind === "fault") return html(faultPage(at, state.message), 500);
+		if (state.kind === "fault") return html(faultPage(at, state.part, state.message), 500);
 		const frame = frameOf(state, at);
 		if (room === undefined) return html(errorPage(frame, "Nothing here", "No room has this address."), 404);
 		if (state.kind === "missing") return html(missingLogPage(frame, room));
 		const { read } = state;
 		try {
-			if (path === "/") return html(visionPage(frame, vision(read)));
+			if (path === "/") return html(homePage(frame, home(read)));
 			if (path === "/flow") return html(flowPage(frame, frame.flow ?? flow(read)));
-			if (path === "/desk") return html(deskPage(frame, desk(read)));
 			if (path === "/ledger") return html(ledgerPage(frame, ledger(read.log, ledgerFilter(url, LEDGER_PAGE))));
 			const id = decodeURIComponent(path.split("/")[2] ?? "");
 			if (room === "lane") return html(lanePage(frame, lane(read, id)));
@@ -193,8 +195,9 @@ export function startConsole(options: ConsoleOptions): RunningConsole {
 		return state.kind === "fault" ? { flow: undefined, at, fault: state.message } : { flow: undefined, at };
 	}
 
-	function faultPage(at: number | undefined, message: string): Html {
-		return errorPage({ flow: undefined, at, fault: message }, "The factory's state can't be read", `${message}. Nothing on this console shows the factory until it can be read. The Stop page says whether a halt can still be raised.`);
+	/** A log or checkout that can't be read is one thing that needs the approver (decision 0008 §1), and the only one that can be shown. */
+	function faultPage(at: number | undefined, part: FaultPart, message: string): Html {
+		return errorPage({ flow: undefined, at, fault: message }, headline(1), `${unreadableWords(part)} ${sentenceCase(message)}. Nothing on this console shows the factory until it can be read. The Stop page says whether a halt can still be raised.`);
 	}
 
 	/**
@@ -298,9 +301,8 @@ function sameToken(given: string, token: string): boolean {
 }
 
 function roomOf(path: string): Room | undefined {
-	if (path === "/") return "vision";
+	if (path === "/") return "home";
 	if (path === "/flow") return "flow";
-	if (path === "/desk") return "desk";
 	if (path === "/ledger") return "ledger";
 	if (/^\/lane\/[^/]+$/.test(path)) return "lane";
 	if (/^\/task\/[^/]+$/.test(path)) return "task";

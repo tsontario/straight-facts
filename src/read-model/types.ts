@@ -18,8 +18,10 @@ import type { TaskState } from "../orchestrator/state";
  * verifier sessions and runs folded into it; its doer sessions, gates, verifications, verdicts and close.
  * 4: a lamp reason's `text` is a plain sentence from the phrasebook (decision 0008 §2), and its `fact` the raw
  * event type and code behind it.
+ * 5: Home, the briefing (decision 0008 §1), replaces the Vision and the Desk; the Flow's `waitingOnYou` becomes
+ * `needsYou`, Home's Needs you count, and the factory's lamp is blue exactly when that count isn't 0.
  */
-export const PROJECTION_VERSION = 4;
+export const PROJECTION_VERSION = 5;
 
 export const NOT_RECORDED = "not recorded";
 export type NotRecorded = typeof NOT_RECORDED;
@@ -230,7 +232,7 @@ export interface HaltInForce {
 	readonly ts: string;
 }
 
-/** A lane as the Vision and the Flow show it: the five things L-0032 §1 names, its criteria, budget, window and tasks. */
+/** A lane as the Flow and its own page show it: the five things L-0032 §1 names, its criteria, budget, window and tasks. */
 export interface LaneLine {
 	readonly id: string;
 	readonly title: Recorded<string>;
@@ -294,26 +296,120 @@ export interface FlowProjection extends TimedRoom {
 	readonly stations: readonly StationColumn[];
 	/** In priority order, then by id. */
 	readonly lanes: readonly LaneLine[];
-	/** How many decision slips wait on the approver: the Desk's `waitingOnYou`. */
-	readonly waitingOnYou: number;
+	/** How many things need the approver: the length of Home's Needs you list. The lamp is blue exactly when it isn't 0, unless red. */
+	readonly needsYou: number;
 	readonly interruptions: InterruptionCount;
 }
 
+/** A task's facts as Home lists it. */
+interface TaskItem {
+	readonly task: string;
+	readonly lane: Recorded<string>;
+	/** The first line of its instructions. */
+	readonly title: Recorded<string>;
+}
+
+/** A task the orchestrator holds for a budget, which only an approver can raise (L-0027 §5). */
+export interface HeldTask extends TaskItem {
+	readonly code: "lane_budget" | "factory_budget";
+	/** The `task.held` that holds it. */
+	readonly seq: number;
+	readonly ts: string;
+}
+
 /**
- * The Vision, the console's home: each lane by what its charter asks, each success criterion
- * with the work linked to it (decision 0005 §6). Work is linked by the lines on the work itself:
- * a task's `serves`, and a merged pull request's `Serves:` and `Builds:` lines.
+ * One thing that needs the approver (decision 0008 §1), and nothing in progress:
+ * - `review`: a task verified and not closed, its pull request awaiting the approver's review, until the log records
+ *   the merge or `main`'s first-parent history holds its squash commit;
+ * - `approval`: an open approval request;
+ * - `interruption`: an `image_flagged` interruption with no `images.cleared` after it, or a `budget_hold` while a task
+ *   of its reference is held with its code, those tasks listed in it;
+ * - `halt`: a halt in force;
+ * - `held`: a task held for a budget whose hold no uncleared `budget_hold` interruption covers;
+ * - `lane_built`: an open lane whose every criterion is built, to close once the approver has checked they're met;
+ * - `budget_spent`: an open lane's or the factory's money or tokens spent;
+ * - `window`: an open lane's or the factory's wall-clock window closed or not given;
+ * - `chain_broken`: the log's hash chain doesn't verify.
+ * A log or checkout that can't be read gives no projection: the surfaces say that it needs the approver.
  */
-export interface VisionProjection extends TimedRoom {
-	readonly room: "vision";
+export type NeedsYouItem =
+	| (TaskItem & {
+			readonly kind: "review";
+			readonly pullRequest: Recorded<string>;
+			/** How many criteria the newest verdict found met, of how many it judged. */
+			readonly met: Recorded<{ readonly met: number; readonly of: number }>;
+			/** Recorded spend against its budget: its working sessions'. */
+			readonly budget: Recorded<BudgetGauge>;
+			/** Its `task.verified`. */
+			readonly seq: number;
+			readonly ts: string;
+	  })
+	| ApprovalSlip
+	| InterruptionSlip
+	| (HaltInForce & { readonly kind: "halt" })
+	| (HeldTask & { readonly kind: "held" })
+	| { readonly kind: "lane_built"; readonly lane: string; readonly title: Recorded<string>; readonly criteria: number }
+	| { readonly kind: "budget_spent"; readonly scope: string; readonly title: Recorded<string>; readonly budget: BudgetGauge }
+	| { readonly kind: "window"; readonly scope: string; readonly title: Recorded<string>; readonly window: Recorded<WindowGauge> }
+	| { readonly kind: "chain_broken"; readonly seq: number; readonly reason: string };
+
+/** A task working, at its checks or being verified, and since when it has been at that station. */
+export interface MovingTask extends TaskItem {
+	readonly state: TaskState;
+	readonly station: TaskStation;
+	/** The event that brought it to its station. */
+	readonly seq: number;
+	readonly since: string;
+	readonly elapsedMs: number;
+}
+
+/** A task queued or held, and since when. */
+export interface WaitingTask extends TaskItem {
+	readonly state: TaskState;
+	readonly seq: number;
+	readonly since: string;
+}
+
+/** An open lane as one row of Home: its criteria built of the total, those still open, its spend and its days left. */
+export interface LaneRow {
+	readonly id: string;
+	readonly title: Recorded<string>;
+	readonly lamp: Lamp;
+	readonly criteria: number;
+	readonly built: number;
+	/** The criteria not built, by their short titles. */
+	readonly open: readonly { readonly number: number; readonly title: string; readonly status: Recorded<CriterionStatus> }[];
+	readonly budget: BudgetGauge;
+	readonly window: Recorded<WindowGauge>;
+}
+
+/**
+ * Home, the console's front page and `factctl home`: a briefing of what needs the approver, what is
+ * moving, what waits to start and what just happened, then the lanes (decision 0008 §1). The full
+ * view of a lane, each criterion with the work linked to it, is its own page.
+ */
+export interface HomeProjection extends TimedRoom {
+	readonly room: "home";
+	/** In order: the log, halts, windows, budgets, holds and images, approval requests, reviews, lanes to close. */
+	readonly needsYou: readonly NeedsYouItem[];
+	/** By the time each reached its station, oldest first. */
+	readonly movingNow: readonly MovingTask[];
+	readonly waitingToStart: readonly WaitingTask[];
+	/** The newest events of the phrasebook's notable types, newest first, at most ten. */
+	readonly recently: readonly LoggedEvent[];
+	/** Open lanes, in priority order, then by id. */
+	readonly lanes: readonly LaneRow[];
+	readonly closedLanes: readonly { readonly id: string; readonly title: Recorded<string>; readonly closed: Recorded<string> }[];
 	/** The history read, as of the checkout: not recorded when the checkout isn't a git checkout, or git can't read it. */
 	readonly history: Recorded<{ readonly ref: string; readonly head: string; readonly commits: number; readonly pullRequests: number }>;
-	/** In priority order, then by id. */
-	readonly lanes: readonly LaneLine[];
 	/** Merged pull requests linked to no lane's criterion, newest first. */
 	readonly unlinked: readonly { readonly number: number; readonly title: string; readonly date: string }[];
 	/** Links that name no lane, criterion, decision or step the checkout has, and link lines that don't parse. */
 	readonly problems: readonly { readonly pullRequest: number; readonly problem: string }[];
+	/** Interruptions no recorded fact answers, such as a stale image pin's: shown apart, never counted as needing you. */
+	readonly raisedNoAnswer: readonly InterruptionSlip[];
+	readonly waitingQuietly: readonly QuietItem[];
+	readonly interruptions: InterruptionCount;
 }
 
 /** A lane's own screen: its charter as written, and its line with its criteria. */
@@ -485,12 +581,17 @@ export interface ApprovalSlip {
 	readonly cites: readonly string[];
 }
 
-/** An `interruption.pending` event. No event records an answer to one. */
+/**
+ * An `interruption.pending` event. No event answers one: an `image_flagged` one is cleared by the next
+ * `images.cleared`, and a `budget_hold` one once no task of its reference is still held with its code.
+ */
 export interface InterruptionSlip {
 	readonly kind: "interruption";
 	readonly seq: number;
 	readonly ts: string;
 	readonly category: Recorded<string>;
+	/** `lane:<id>` or `factory` for a `budget_hold`; an image reference, or `rescan.yml`, for an image. */
+	readonly reference: Recorded<string>;
 	readonly decision: Recorded<string>;
 	readonly options: Recorded<readonly string[]>;
 	readonly recommendation: Recorded<string>;
@@ -499,9 +600,9 @@ export interface InterruptionSlip {
 	readonly issue: Recorded<number>;
 	readonly replies: NotRecorded;
 	readonly expires: NotRecorded;
+	/** For a `budget_hold`: the tasks of its reference held with its code now, listed in it rather than on their own. */
+	readonly held: readonly HeldTask[];
 }
-
-export type DecisionSlip = ApprovalSlip | InterruptionSlip;
 
 /** A granted request not yet carried out: nothing waits on the approver. */
 export interface QuietItem {
@@ -510,14 +611,6 @@ export interface QuietItem {
 	readonly issue: number;
 	readonly approver: string;
 	readonly until: string;
-}
-
-/** The Desk: what waits on the approver, and what waits quietly. */
-export interface DeskProjection extends LogRoom {
-	readonly room: "desk";
-	readonly waitingOnYou: readonly DecisionSlip[];
-	readonly waitingQuietly: readonly QuietItem[];
-	readonly interruptions: InterruptionCount;
 }
 
 /** Which events the Ledger lists; every given field must match. */
@@ -591,4 +684,4 @@ export interface RulesProjection {
 	readonly decisions: readonly DecisionEntry[];
 }
 
-export type Projection = VisionProjection | FlowProjection | LaneProjection | TaskProjection | DeskProjection | LedgerProjection | HaltProjection | RulesProjection;
+export type Projection = HomeProjection | FlowProjection | LaneProjection | TaskProjection | LedgerProjection | HaltProjection | RulesProjection;

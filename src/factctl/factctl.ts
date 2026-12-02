@@ -8,9 +8,9 @@ import { HaltError, raiseHaltAsApprover } from "../halt/halt";
 import { CHECKOUT_ROOT, CheckoutError, loadCheckout } from "../read-model/checkout";
 import { readInput } from "../read-model/input";
 import { ReplayError } from "../read-model/log";
-import { desk, flow, halt, lane, ledger, ProjectionError, rules, task, vision } from "../read-model/projections";
+import { flow, halt, home, lane, ledger, ProjectionError, rules, task } from "../read-model/projections";
 import type { LedgerFilter, Projection } from "../read-model/types";
-import { deskText, flowText, haltText, laneProjectionText, ledgerText, rulesText, taskText, visionText } from "./text";
+import { flowText, haltText, homeText, laneProjectionText, ledgerText, rulesText, taskText } from "./text";
 
 /**
  * `factctl`, the control plane's command line (decision 0005 §2): one entry point with a
@@ -26,11 +26,10 @@ import { deskText, flowText, haltText, laneProjectionText, ledgerText, rulesText
 
 export const USAGE = [
 	"usage: bun src/factctl/factctl.ts <command> [--json]",
-	"  vision [--at <event>]",
+	"  home [--at <event>]",
 	"  flow [--at <event>]",
 	"  lane <lane id> [--at <event>]",
 	"  task <task id> [--at <event>]",
-	"  desk [--at <event>]",
 	"  ledger [--type <type>] [--task <task id>] [--lane <lane id>] [--limit <n>] [--at <event>]",
 	"  rules",
 	"  halt status [--at <event>]",
@@ -63,11 +62,10 @@ const OPTIONS = {
 
 /** Which options each command takes, besides `--json`. */
 const ACCEPTS: Readonly<Record<string, readonly string[]>> = {
-	vision: ["at"],
+	home: ["at"],
 	flow: ["at"],
 	lane: ["at"],
 	task: ["at"],
-	desk: ["at"],
 	ledger: ["at", "type", "task", "lane", "limit"],
 	rules: [],
 	"halt status": ["at"],
@@ -151,16 +149,14 @@ async function run(args: readonly string[], context: FactctlContext): Promise<nu
 	const input = await readInput({ ...context, at: values.at === undefined ? undefined : eventNumber(values.at) });
 	const snapshot = input.log;
 	switch (command) {
-		case "vision":
-			return print(vision(input), visionText, values.json, context);
+		case "home":
+			return print(home(input), homeText, values.json, context);
 		case "flow":
 			return print(flow(input), flowText, values.json, context);
 		case "lane":
 			return print(lane(input, argument as string), laneProjectionText, values.json, context);
 		case "task":
 			return print(task(input, argument as string), taskText, values.json, context);
-		case "desk":
-			return print(desk(input), deskText, values.json, context);
 		case "ledger":
 			return print(ledger(snapshot, ledgerFilter(values)), ledgerText, values.json, context);
 		default:

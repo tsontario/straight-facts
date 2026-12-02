@@ -142,6 +142,7 @@ The surfaces show these stations, and the lamps below, by the plain names of [de
 | Red | stopped: a halt, a tripped breaker, a spent budget |
 
 - Blue means "needs the approver" and nothing else. It is lit only for the four reasons of L-0032 §2.
+  - Amended by [decision 0008](0008-console-briefing.md) §2: blue is lit exactly when Home's Needs you list isn't empty, and the header, page title and icon follow it.
 - A refusal lights amber until the task gets past it: a later submission, approval request or verdict, or, for a launch refused, a sandbox of the same session starting. A refusal that blocks the task stays lit. The task's page and the ledger keep every refusal.
 
 **Quiet lanes fold.** A lane where nothing needs the approver and nothing is off normal is drawn as one line of text.
@@ -159,9 +160,13 @@ The surfaces show these stations, and the lamps below, by the plain names of [de
 | Ledger | the event log, filtered, with the result of verifying its chain | `factctl ledger` | Today. |
 | Rulebook | every law with its enforcement state, the five laws L-0037 waits on, amendments and decisions | `factctl rules` | Today, from git. |
 
+Home replaces the Vision and the Desk at `/`, and `factctl home` replaces `factctl vision` and `factctl desk` ([decision 0008](0008-console-briefing.md) §4). The Vision's view of each lane, criterion by criterion, is on the lane's own screen.
+
 The design names three later rooms and does not design them: the plant (images, pins and gateways), the proving ground (evaluation suites and experiments), and the library (shared memory).
 
 ### 5. The Desk and attention
+
+Since [decision 0008](0008-console-briefing.md) §1, the Desk's lists are on Home: what waits on the approver in its Needs you list, and what waits quietly in a fold.
 
 - **Two lists.**
   - "Waiting on you" holds the interruptions recorded under L-0032 §2. Each is drawn as a slip with the decision, the options, the factory's recommendation and the evidence (L-0032 §3), and the date it expires.

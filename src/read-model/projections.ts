@@ -12,35 +12,40 @@ import { HEAD_MOVES, taskState, type TaskState } from "../orchestrator/state";
 import { isRecord } from "../util/guards";
 import type { CharterFile, Checkout, MarkdownFile } from "./checkout";
 import type { LogSnapshot } from "./log";
-import { codeWords, eventSentence, LAMP_TERMS, PROBLEM_WORDS, scopeWords, sentenceCase, stateWords, VERIFIER_ID } from "./phrasebook";
+import { codeWords, eventSentence, headline, LAMP_TERMS, NOTABLE_TYPES, PROBLEM_WORDS, scopeWords, sentenceCase, stateWords, VERIFIER_ID } from "./phrasebook";
 import {
 	LAMP_ORDER,
 	NOT_RECORDED,
 	OFF_THE_LINE,
 	PROJECTION_VERSION,
 	type AmendmentEntry,
+	type ApprovalSlip,
 	type BudgetGauge,
 	type CriteriaCount,
 	type CriterionProgress,
 	type DecisionEntry,
 	type DecisionProgress,
-	type DecisionSlip,
-	type DeskProjection,
 	type FlowProjection,
 	type GateView,
 	type HaltInForce,
 	type HaltProjection,
+	type HeldTask,
+	type HomeProjection,
 	type InterruptionCount,
+	type InterruptionSlip,
 	type Lamp,
 	type LampColor,
 	type LampReason,
 	type LaneLine,
+	type LaneRow,
 	type LaneProjection,
 	type LawEntry,
 	type LedgerFilter,
 	type LedgerProjection,
 	type LogPosition,
 	type MergedPullRequest,
+	type MovingTask,
+	type NeedsYouItem,
 	type QuietItem,
 	type Recorded,
 	type RulesProjection,
@@ -53,7 +58,7 @@ import {
 	type TaskStation,
 	type TaskTag,
 	type VerificationView,
-	type VisionProjection,
+	type WaitingTask,
 	type WindowGauge,
 } from "./types";
 
@@ -111,6 +116,8 @@ const OFF_NORMAL: Readonly<Record<string, readonly string[]>> = {
 };
 /** States in which a task's work is under way. */
 const RUNNING_STATES: readonly string[] = ["working", "gating", "verifying"];
+/** States Home's Moving now lists: working, at its checks, or being verified. */
+const MOVING_STATES: readonly string[] = ["working", "submitted", "gating", "verifying"];
 /** Enforcement states that count as in force for L-0037 (laws/README.md); anything else, misspellings included, does not. */
 const ENFORCED: readonly string[] = ["runtime", "ci", "review"];
 /**
@@ -125,47 +132,82 @@ const NANO_PER_USD = 1_000_000_000;
 const TITLE_LIMIT = 80;
 const CONTROL_PLANE = "control-plane";
 
-export function vision(input: ReadModelInput): VisionProjection {
+/** How many of the newest notable events Home's Recently lists. */
+const RECENT = 10;
+
+/** Home, the briefing (decision 0008 §1): what needs the approver, what is moving and waiting, what just happened, and the lanes. */
+export function home(input: ReadModelInput): HomeProjection {
 	const replay = replayLog(input);
-	const { checkout } = input;
-	const lanes = sortLanes(checkout.lanes).map(charter => laneLine(replay, charter));
+	const { checkout, asOf } = input;
+	const charters = sortLanes(checkout.lanes);
+	const lanes = charters.map(charter => ({ charter, line: laneLine(replay, charter) }));
+	const views = taskViews(replay);
+	const brief = briefing(replay, views, lanes);
 	const history = checkout.history;
 	const pullRequests = history === NOT_RECORDED ? [] : history.pullRequests;
-	const linked = new Set(lanes.flatMap(line => line.criteria.flatMap(criterion => criterion.pullRequests.map(pr => pr.number))));
+	const linked = new Set(lanes.flatMap(({ line }) => line.criteria.flatMap(criterion => criterion.pullRequests.map(pr => pr.number))));
+	const movingNow: MovingTask[] = [];
+	const waitingToStart: WaitingTask[] = [];
+	for (const { facts, view } of views) {
+		const state = view.state;
+		const last = view.stamps.at(-1);
+		// A task whose squash commit is on main is merged, though the log doesn't record it yet: it is neither moving nor waiting.
+		if (state === undefined || last === undefined || mergedOnMain(checkout, view.tag.pullRequest)) continue;
+		if (MOVING_STATES.includes(state.state)) {
+			// Since it reached its station: submitted and gating are both at its checks.
+			const arrived = view.stamps.findLast((stamp, index) => stamp.station === last.station && view.stamps[index - 1]?.station !== last.station) ?? last;
+			movingNow.push({ ...taskItem(facts, view), state, station: last.station, seq: arrived.seq, since: arrived.ts, elapsedMs: Math.max(0, asOf.getTime() - Date.parse(arrived.ts)) });
+		} else if (state.state === "queued" || state.state === "held") {
+			waitingToStart.push({ ...taskItem(facts, view), state, seq: last.seq, since: last.ts });
+		}
+	}
 	return {
 		version: PROJECTION_VERSION,
-		room: "vision",
+		room: "home",
 		log: position(input.log),
-		asOf: input.asOf.toISOString(),
+		asOf: asOf.toISOString(),
+		needsYou: brief.needsYou,
+		movingNow: movingNow.sort((a, b) => a.seq - b.seq),
+		waitingToStart: waitingToStart.sort((a, b) => a.seq - b.seq),
+		recently: input.log.events
+			.filter(event => NOTABLE_TYPES.includes(event.type))
+			.slice(-RECENT)
+			.reverse(),
+		lanes: lanes.filter(({ charter }) => charter.charter.open).map(({ line }) => laneRow(line)),
+		closedLanes: lanes.filter(({ charter }) => !charter.charter.open).map(({ line }) => ({ id: line.id, title: line.title, closed: line.closed ?? NOT_RECORDED })),
 		history: history === NOT_RECORDED ? NOT_RECORDED : { ref: history.ref, head: history.head, commits: history.commits, pullRequests: pullRequests.length },
-		lanes,
 		unlinked: pullRequests.filter(pr => !linked.has(pr.number)).map(pr => ({ number: pr.number, title: pr.title, date: pr.date })),
 		problems: [
 			...pullRequests.flatMap(pr => linkProblems(checkout, pr).map(problem => ({ pullRequest: pr.number, problem }))),
-			...lanes.flatMap(line => line.criteria.flatMap(criterion => criterion.problems.map(problem => ({ pullRequest: 0, problem: `${line.id} criterion ${criterion.number}: ${problem}` })))),
+			...lanes.flatMap(({ line }) => line.criteria.flatMap(criterion => criterion.problems.map(problem => ({ pullRequest: 0, problem: `${line.id} criterion ${criterion.number}: ${problem}` })))),
 			...checkout.historyProblems,
 		],
+		raisedNoAnswer: brief.raisedNoAnswer,
+		waitingQuietly: brief.waitingQuietly,
+		interruptions: brief.interruptions,
 	};
 }
 
 export function flow(input: ReadModelInput): FlowProjection {
 	const replay = replayLog(input);
 	const { checkout, asOf } = input;
-	const lanes = sortLanes(checkout.lanes).map(charter => laneLine(replay, charter));
+	const charters = sortLanes(checkout.lanes);
+	const lanes = charters.map(charter => ({ charter, line: laneLine(replay, charter) }));
 	const budget = gauge(checkout.factoryBudget, replay.ledger.spent("factory"));
 	const window = windowGauge(checkout.factoryWindow, asOf);
-	const desk = deskSlips(replay);
+	const brief = briefing(replay, taskViews(replay), lanes);
+	const needsYou = brief.needsYou.length;
 	const reasons: LampReason[] = [
 		...replay.halts.map(haltReason),
 		...budgetReasons("The factory's", budget, window, true),
-		...desk.waitingOnYou
-			.filter(slip => slip.kind === "interruption")
-			.map(slip => ({ color: "blue" as const, text: `You are asked to decide: ${codeWords("interruption.pending", slip.category)}. No answer is recorded.`, fact: `interruption.pending: ${slip.category}`, seq: slip.seq })),
-		// Each lit lane by the first of its own reasons that gives its colour, with that reason's event.
-		...lanes.flatMap(lane => {
-			if (lane.lamp.color === "white") return [];
-			const first = lane.lamp.reasons.find(reason => reason.color === lane.lamp.color);
-			return [{ ...first, color: lane.lamp.color, text: `${lane.id}: ${first?.text ?? LAMP_TERMS[lane.lamp.color].name}` }];
+		// Blue is lit exactly when Home's Needs you list isn't empty (decision 0008 §2), so no other reason is blue here.
+		...(needsYou === 0 ? [] : [{ color: "blue" as const, text: `${headline(needsYou)}: see Home.`, fact: `needs you: ${needsYou}` }]),
+		// Each lit lane by the first of its own reasons, but blue, that gives its colour, with that reason's event.
+		...lanes.flatMap(({ line }) => {
+			const own = lamp(line.lamp.reasons.filter(reason => reason.color !== "blue"));
+			if (own.color === "white") return [];
+			const first = own.reasons.find(reason => reason.color === own.color);
+			return [{ ...first, color: own.color, text: `${line.id}: ${first?.text ?? LAMP_TERMS[own.color].name}` }];
 		}),
 	];
 	return {
@@ -178,9 +220,9 @@ export function flow(input: ReadModelInput): FlowProjection {
 		factory: { budget, window },
 		supervision: supervision(checkout.laws),
 		stations: STATIONS,
-		lanes,
-		waitingOnYou: desk.waitingOnYou.length,
-		interruptions: desk.interruptions,
+		lanes: lanes.map(({ line }) => line),
+		needsYou,
+		interruptions: brief.interruptions,
 	};
 }
 
@@ -281,11 +323,6 @@ export function task(input: ReadModelInput, id: string): TaskProjection {
 		endReason: isRecord(endReason) ? text(endReason.reason) : NOT_RECORDED,
 		events: [...facts.events, ...facts.verifier].sort((a, b) => a.seq - b.seq).map(event => ({ seq: event.seq, type: event.type, actor: event.actor, task: event.task ?? id })),
 	};
-}
-
-export function desk(input: ReadModelInput): DeskProjection {
-	const slips = deskSlips(replayLog(input));
-	return { version: PROJECTION_VERSION, room: "desk", log: position(input.log), ...slips };
 }
 
 /** The log up to `at`, filtered. */
@@ -856,11 +893,122 @@ function verificationViews(replay: Replay, facts: TaskFacts): VerificationView[]
 		});
 }
 
-/** The Desk's lists and the interruption count. */
-function deskSlips(replay: Replay): Pick<DeskProjection, "waitingOnYou" | "waitingQuietly" | "interruptions"> {
+/** Every task an event names, with its view, in the order each was first named. */
+interface TaskEntry {
+	readonly facts: TaskFacts;
+	readonly view: TaskView;
+}
+
+function taskViews(replay: Replay): TaskEntry[] {
+	return [...replay.tasks.values()].map(facts => ({ facts, view: taskView(replay, facts) }));
+}
+
+function taskItem(facts: TaskFacts, view: TaskView): { readonly task: string; readonly lane: Recorded<string>; readonly title: Recorded<string> } {
+	return { task: facts.id, lane: facts.lane ?? NOT_RECORDED, title: view.tag.title };
+}
+
+/** An open lane as one row of Home. */
+function laneRow(line: LaneLine): LaneRow {
+	return {
+		id: line.id,
+		title: line.title,
+		lamp: line.lamp,
+		criteria: line.criteria.length,
+		built: line.progress.built,
+		open: line.criteria.filter(criterion => criterion.status !== "built").map(criterion => ({ number: criterion.number, title: criterion.title, status: criterion.status })),
+		budget: line.budget,
+		window: line.window,
+	};
+}
+
+/** What Home and the Flow both need: the Needs you list, and the interruptions apart from it. */
+interface Briefing {
+	readonly needsYou: readonly NeedsYouItem[];
+	readonly raisedNoAnswer: readonly InterruptionSlip[];
+	readonly waitingQuietly: readonly QuietItem[];
+	readonly interruptions: InterruptionCount;
+}
+
+/**
+ * Exactly what decision 0008 §1 says needs the approver, from the log and the checkout, and nothing in progress.
+ * An interruption is listed only while a recorded fact shows it unanswered: an `image_flagged` one until the next
+ * `images.cleared`, a `budget_hold` one while a task of its reference is held with its code, those tasks listed in
+ * it. An `image_pin_stale` one, which nothing answers, and any other, is raised with no answer recorded.
+ */
+function briefing(replay: Replay, views: readonly TaskEntry[], lanes: readonly { readonly charter: CharterFile; readonly line: LaneLine }[]): Briefing {
+	const { log, checkout, asOf } = replay.input;
+	const { events } = log;
+	const slips = decisionSlips(replay);
+	const held: HeldTask[] = views.flatMap(({ facts, view }) => {
+		const state = view.state;
+		if (state?.state !== "held" || state.code === "halted") return [];
+		const hold = controlPlaneEvents(facts.events).findLast(event => event.type === "task.held");
+		return [{ ...taskItem(facts, view), code: state.code, seq: hold?.seq ?? 0, ts: hold?.ts ?? "" }];
+	});
+	const referenceOf = (task: HeldTask): string => (task.code === "factory_budget" ? "factory" : `lane:${task.lane}`);
+	const cleared = (seq: number): boolean => events.some(event => event.type === "images.cleared" && event.actor === CONTROL_PLANE && event.seq > seq);
+	const listed = new Set<string>();
+	const holds: InterruptionSlip[] = [];
+	const images: InterruptionSlip[] = [];
+	const raisedNoAnswer: InterruptionSlip[] = [];
+	for (const slip of slips.pending) {
+		if (slip.category === "image_flagged") {
+			if (!cleared(slip.seq)) images.push(slip);
+		} else if (slip.category === "budget_hold") {
+			const reference = slip.reference;
+			const tasks = held.filter(task => referenceOf(task) === reference);
+			if (reference === NOT_RECORDED || listed.has(reference) || tasks.length === 0) continue;
+			listed.add(reference);
+			holds.push({ ...slip, held: tasks });
+		} else {
+			raisedNoAnswer.push(slip);
+		}
+	}
+	const factory = { scope: "factory", title: NOT_RECORDED, budget: gauge(checkout.factoryBudget, replay.ledger.spent("factory")), window: windowGauge(checkout.factoryWindow, asOf) };
+	const scopes = [factory, ...lanes.filter(({ charter }) => charter.charter.open).map(({ line }) => ({ scope: `lane:${line.id}`, title: line.title, budget: line.budget, window: line.window }))];
+	const reviews: NeedsYouItem[] = views.flatMap(({ facts, view }) => {
+		// Its squash commit on main's first-parent history clears it before the log records the merge.
+		if (view.state?.state !== "done" || mergedOnMain(checkout, view.tag.pullRequest)) return [];
+		const own = controlPlaneEvents(facts.events);
+		const verified = own.findLast(event => event.type === "task.verified");
+		const verdict = own.findLast(event => event.type === "verification.verdict");
+		const criteria = verdict && isRecord(verdict.payload) && Array.isArray(verdict.payload.criteria) ? verdict.payload.criteria : undefined;
+		const payload = facts.recorded && isRecord(facts.recorded.payload) ? facts.recorded.payload : {};
+		const budget = taskBudget(payload.budget);
+		return [
+			{
+				kind: "review" as const,
+				...taskItem(facts, view),
+				pullRequest: view.tag.pullRequest,
+				met: criteria === undefined ? NOT_RECORDED : { met: criteria.filter(value => value === "met").length, of: criteria.length },
+				budget: budget ? gauge(budget, replay.ledger.spent({ task: facts.id })) : NOT_RECORDED,
+				seq: verified?.seq ?? 0,
+				ts: verified?.ts ?? "",
+			},
+		];
+	});
+	const needsYou: NeedsYouItem[] = [
+		...(log.chain.ok ? [] : [{ kind: "chain_broken" as const, seq: log.chain.seq, reason: log.chain.reason }]),
+		...replay.halts.map(halt => ({ kind: "halt" as const, ...halt })),
+		...scopes.filter(scope => scope.window === NOT_RECORDED || !scope.window.open).map(scope => ({ kind: "window" as const, scope: scope.scope, title: scope.title, window: scope.window })),
+		...scopes.filter(scope => scope.budget.remaining.nanoUsd <= 0 || scope.budget.remaining.tokens <= 0).map(scope => ({ kind: "budget_spent" as const, scope: scope.scope, title: scope.title, budget: scope.budget })),
+		...holds,
+		...held.filter(task => !listed.has(referenceOf(task))).map(task => ({ kind: "held" as const, ...task })),
+		...images,
+		...slips.approvals,
+		...reviews,
+		...lanes
+			.filter(({ charter, line }) => charter.charter.open && line.criteria.length > 0 && line.criteria.every(criterion => criterion.status === "built"))
+			.map(({ line }) => ({ kind: "lane_built" as const, lane: line.id, title: line.title, criteria: line.criteria.length })),
+	];
+	return { needsYou, raisedNoAnswer, waitingQuietly: slips.waitingQuietly, interruptions: slips.interruptions };
+}
+
+/** Open approval requests and every interruption as slips, granted requests waiting quietly, and the interruption count. */
+function decisionSlips(replay: Replay): { readonly approvals: readonly ApprovalSlip[]; readonly pending: readonly InterruptionSlip[]; readonly waitingQuietly: readonly QuietItem[]; readonly interruptions: InterruptionCount } {
 	const { events } = replay.input.log;
 	const requested = controlPlane(events, "approval.requested");
-	const waitingOnYou: DecisionSlip[] = openRequests(replay.channel).map(record => {
+	const approvals: ApprovalSlip[] = openRequests(replay.channel).map(record => {
 		// The request's first record, as `channelState` counts only that one.
 		const event = requested.find(candidate => isRecord(candidate.payload) && candidate.payload.request === record.request);
 		return {
@@ -885,17 +1033,17 @@ function deskSlips(replay: Replay): Pick<DeskProjection, "waitingOnYou" | "waiti
 	for (const event of controlPlane(events, "interruption.delivered")) {
 		if (isRecord(event.payload) && typeof event.payload.interruption === "number" && typeof event.payload.issue === "number") deliveries.set(event.payload.interruption, event.payload.issue);
 	}
-	const pending = controlPlane(events, "interruption.pending");
-	for (const event of pending) {
+	const pending = controlPlane(events, "interruption.pending").map((event): InterruptionSlip => {
 		const payload = isRecord(event.payload) ? event.payload : {};
 		const options = Array.isArray(payload.options) ? payload.options.filter(option => typeof option === "string") : [];
 		// A payload's fields are JSON: `isRecord` only forgot it.
 		const evidence = payload.evidence as JsonValue | undefined;
-		waitingOnYou.push({
+		return {
 			kind: "interruption",
 			seq: event.seq,
 			ts: event.ts,
 			category: text(payload.category),
+			reference: text(payload.reference),
 			decision: text(payload.decision),
 			options: Array.isArray(payload.options) && options.length === payload.options.length ? options : NOT_RECORDED,
 			recommendation: text(payload.recommendation),
@@ -903,8 +1051,9 @@ function deskSlips(replay: Replay): Pick<DeskProjection, "waitingOnYou" | "waiti
 			issue: deliveries.get(event.seq) ?? NOT_RECORDED,
 			replies: NOT_RECORDED,
 			expires: NOT_RECORDED,
-		});
-	}
+			held: [],
+		};
+	});
 	const waitingQuietly: QuietItem[] = [];
 	for (const record of replay.channel.requests.values()) {
 		if (record.closed || record.outcome !== undefined || record.decision?.kind !== "granted") continue;
@@ -913,7 +1062,7 @@ function deskSlips(replay: Replay): Pick<DeskProjection, "waitingOnYou" | "waiti
 	const approvalRequests = requested.length;
 	const haltReports = controlPlane(events, "halt.reported").length;
 	const interruptions: InterruptionCount = { total: approvalRequests + pending.length + haltReports, approvalRequests, pending: pending.length, haltReports, time: NOT_RECORDED };
-	return { waitingOnYou: waitingOnYou.sort((a, b) => a.seq - b.seq), waitingQuietly, interruptions };
+	return { approvals: approvals.sort((a, b) => a.seq - b.seq), pending, waitingQuietly, interruptions };
 }
 
 /** Requests waiting on an approver: no decision, no outcome, issue not closed. */
@@ -970,6 +1119,12 @@ function windowGauge(window: Window | undefined, asOf: Date): Recorded<WindowGau
 function taskBudget(value: unknown): Amount | undefined {
 	if (!isRecord(value) || typeof value.money_usd !== "number" || typeof value.tokens !== "number") return undefined;
 	return { nanoUsd: Math.round(value.money_usd * NANO_PER_USD), tokens: value.tokens };
+}
+
+/** Whether main's first-parent history holds the pull request's squash commit, ending "(#N)": it is merged, whether or not the log records it yet. */
+function mergedOnMain(checkout: Checkout, pullRequest: Recorded<string>): boolean {
+	const number = pullRequest === NOT_RECORDED ? undefined : /\/pull\/(\d+)$/.exec(pullRequest)?.[1];
+	return number !== undefined && checkout.history !== NOT_RECORDED && checkout.history.pullRequests.some(pr => pr.number === Number(number));
 }
 
 /** The repository the task's recording names, in lowercase as halt scopes are. */

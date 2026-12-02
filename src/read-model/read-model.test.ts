@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { EventLog, type EventInput } from "../event-log/event-log";
 import { CHECKOUT_ROOT, loadCheckout, type Checkout } from "./checkout";
 import { readLog, ReplayError } from "./log";
-import { desk, flow, halt, lane, ledger, ProjectionError, rules, STATIONS, SUPERVISING_LAWS, task, type ReadModelInput } from "./projections";
+import { flow, halt, home, lane, ledger, ProjectionError, rules, STATIONS, SUPERVISING_LAWS, task, type ReadModelInput } from "./projections";
 import { APPROVER, AS_OF, EVENTS, eventTime, PULL_REQUEST, recordLog, writeCheckout } from "./test-support";
 import { NOT_RECORDED, type LaneLine, type TaskTag } from "./types";
 
@@ -163,7 +163,7 @@ const laneC: LaneLine = {
 describe("the read model, rebuilt from a recorded log", () => {
 	test("the Flow: every lane's line, the factory's halt, budget, supervision and lamp", () => {
 		expect(flow(input())).toEqual({
-			version: 4,
+			version: 5,
 			room: "flow",
 			log: { at: 21, head: 21, atTime: eventTime(21), chain: chain21 },
 			asOf: AS_OF.toISOString(),
@@ -171,8 +171,9 @@ describe("the read model, rebuilt from a recorded log", () => {
 				color: "red",
 				reasons: [
 					{ color: "red", text: "A halt of lane lane-b is in force.", fact: "halt in force: lane:lane-b", seq: 17 },
-					{ color: "blue", text: "You are asked to decide: a sandbox image's pin is more than 31 days old. No answer is recorded.", fact: "interruption.pending: image_pin_stale", seq: 15 },
-					{ color: "blue", text: "lane-a: t-1: It asks for your approval on approvals issue #41.", fact: "approval.requested: req-1" },
+					// Blue for Home's Needs you, and only for it: the halt, lane-b's missing window and t-1's approval request.
+					{ color: "blue", text: "3 things need you: see Home.", fact: "needs you: 3" },
+					{ color: "green", text: "lane-a: t-2: A session is working on it.", fact: "working", seq: 13 },
 					{ color: "red", text: "lane-b: A halt of lane lane-b is in force.", fact: "halt in force: lane:lane-b", seq: 17 },
 				],
 			},
@@ -194,7 +195,7 @@ describe("the read model, rebuilt from a recorded log", () => {
 			},
 			stations: STATIONS,
 			lanes: [laneA, laneB, laneC],
-			waitingOnYou: 2,
+			needsYou: 3,
 			interruptions: { total: 3, approvalRequests: 1, pending: 1, haltReports: 1, time: NOT_RECORDED },
 		});
 	});
@@ -203,7 +204,8 @@ describe("the read model, rebuilt from a recorded log", () => {
 		const projection = flow({ ...input(8), asOf: new Date(eventTime(8)) });
 		expect(projection.log).toEqual({ at: 8, head: 21, atTime: eventTime(8), chain: chain21 });
 		expect(projection.halts).toEqual([]);
-		expect(projection.waitingOnYou).toBe(0);
+		// lane-b's charter gives no window: it needs the approver from the start.
+		expect(projection.needsYou).toBe(1);
 		expect(projection.interruptions.total).toBe(0);
 		expect(projection.lanes[0]?.tasks).toEqual([
 			{
@@ -228,7 +230,7 @@ describe("the read model, rebuilt from a recorded log", () => {
 	test("a lane's screen: its line and its charter as written", () => {
 		const projection = lane(input(), "lane-a");
 		expect(projection).toEqual({
-			version: 4,
+			version: 5,
 			room: "lane",
 			log: { at: 21, head: 21, atTime: eventTime(21), chain: chain21 },
 			asOf: AS_OF.toISOString(),
@@ -248,7 +250,7 @@ describe("the read model, rebuilt from a recorded log", () => {
 
 	test("a task's traveler: what was recorded, each state with its event, sessions, spend and pull request", () => {
 		expect(task(input(), "t-1")).toEqual({
-			version: 4,
+			version: 5,
 			room: "task",
 			log: { at: 21, head: 21, atTime: eventTime(21), chain: chain21 },
 			asOf: AS_OF.toISOString(),
@@ -333,58 +335,67 @@ describe("the read model, rebuilt from a recorded log", () => {
 		expect(() => task(input(), "t-9")).toThrow(new ProjectionError("no event names task t-9"));
 	});
 
-	test("the Desk: open requests and interruptions as slips, granted ones waiting quietly, and the count", () => {
+	test("Home: what needs you, what moves, what waits quietly, what is raised with no answer, and the count", () => {
 		const granted: EventInput[] = [
 			...EVENTS,
 			{ type: "approval.requested", actor: "control-plane", lane: "lane-a", task: "t-2", payload: { request: "req-2", issue: 44, action: { kind: "budget_raise", money_usd: 2, tokens: 0 }, cites: [] } },
 			{ type: "approval.granted", actor: APPROVER, lane: "lane-a", task: "t-2", payload: { request: "req-2", comment: 900, until: "2026-12-05" } },
 		];
-		expect(desk(input(undefined, granted))).toEqual({
-			version: 4,
-			room: "desk",
-			log: { at: 23, head: 23, atTime: eventTime(23), chain: { ok: true, count: 23 } },
-			waitingOnYou: [
-				{
-					kind: "approval",
-					request: "req-1",
-					task: "t-1",
-					lane: "lane-a",
-					seq: 9,
-					ts: eventTime(9),
-					issue: 41,
-					action: "raise the task's budget by $1 and 1000 tokens",
-					decision: NOT_RECORDED,
-					options: NOT_RECORDED,
-					recommendation: NOT_RECORDED,
-					evidence: NOT_RECORDED,
-					replies: ["/approve until YYYY-MM-DD", "/refuse"],
-					expires: NOT_RECORDED,
-					cites: [],
-				},
-				{
-					kind: "interruption",
-					seq: 15,
-					ts: eventTime(15),
-					category: "image_pin_stale",
-					decision: "Repin the sandbox image?",
-					options: ["Repin now", "Wait"],
-					recommendation: "Repin now",
-					evidence: { age_days: 40 },
-					issue: 42,
-					replies: NOT_RECORDED,
-					expires: NOT_RECORDED,
-				},
-			],
-			waitingQuietly: [{ request: "req-2", task: "t-2", issue: 44, approver: APPROVER, until: "2026-12-05" }],
-			interruptions: { total: 4, approvalRequests: 2, pending: 1, haltReports: 1, time: NOT_RECORDED },
-		});
+		const projection = home(input(undefined, granted));
+		expect([projection.version, projection.room, projection.log, projection.asOf]).toEqual([5, "home", { at: 23, head: 23, atTime: eventTime(23), chain: { ok: true, count: 23 } }, AS_OF.toISOString()]);
+		expect(projection.needsYou).toEqual([
+			{ kind: "halt", scope: "lane:lane-b", by: APPROVER, reason: "beta misbehaves", seq: 17, ts: eventTime(17) },
+			{ kind: "window", scope: "lane:lane-b", title: "Beta", window: NOT_RECORDED },
+			{
+				kind: "approval",
+				request: "req-1",
+				task: "t-1",
+				lane: "lane-a",
+				seq: 9,
+				ts: eventTime(9),
+				issue: 41,
+				action: "raise the task's budget by $1 and 1000 tokens",
+				decision: NOT_RECORDED,
+				options: NOT_RECORDED,
+				recommendation: NOT_RECORDED,
+				evidence: NOT_RECORDED,
+				replies: ["/approve until YYYY-MM-DD", "/refuse"],
+				expires: NOT_RECORDED,
+				cites: [],
+			},
+		]);
+		// Nothing answers a stale image pin's interruption: it is raised with no answer, and needs you for nothing.
+		expect(projection.raisedNoAnswer).toEqual([
+			{
+				kind: "interruption",
+				seq: 15,
+				ts: eventTime(15),
+				category: "image_pin_stale",
+				reference: "img-s",
+				decision: "Repin the sandbox image?",
+				options: ["Repin now", "Wait"],
+				recommendation: "Repin now",
+				evidence: { age_days: 40 },
+				issue: 42,
+				replies: NOT_RECORDED,
+				expires: NOT_RECORDED,
+				held: [],
+			},
+		]);
+		expect(projection.waitingQuietly).toEqual([{ request: "req-2", task: "t-2", issue: 44, approver: APPROVER, until: "2026-12-05" }]);
+		expect(projection.interruptions).toEqual({ total: 4, approvalRequests: 2, pending: 1, haltReports: 1, time: NOT_RECORDED });
+		expect(projection.lanes.map(row => [row.id, row.criteria, row.built, row.open.map(criterion => criterion.number)])).toEqual([
+			["lane-a", 2, 0, [1, 2]],
+			["lane-b", 0, 0, []],
+		]);
+		expect(projection.closedLanes).toEqual([{ id: "lane-c", title: "Gamma", closed: NOT_RECORDED }]);
 		// Before its delivery, an interruption has no issue.
-		expect(desk(input(15)).waitingOnYou.at(-1)).toMatchObject({ kind: "interruption", issue: NOT_RECORDED });
+		expect(home(input(15)).raisedNoAnswer.at(-1)).toMatchObject({ kind: "interruption", issue: NOT_RECORDED });
 	});
 
 	test("the Stop room: the halts in force, the scopes, and the sessions a halt would stop", () => {
 		expect(halt(input())).toEqual({
-			version: 4,
+			version: 5,
 			room: "halt",
 			log: { at: 21, head: 21, atTime: eventTime(21), chain: chain21 },
 			inForce: [{ scope: "lane:lane-b", by: APPROVER, reason: "beta misbehaves", seq: 17, ts: eventTime(17) }],
@@ -482,7 +493,7 @@ describe("the read model, rebuilt from a recorded log", () => {
 
 	test("every projection is plain JSON: what --json prints is the projection itself", () => {
 		const read = input();
-		for (const projection of [flow(read), lane(read, "lane-a"), task(read, "t-1"), desk(read), ledger(read.log), halt(read), rules(checkout)]) {
+		for (const projection of [home(read), flow(read), lane(read, "lane-a"), task(read, "t-1"), ledger(read.log), halt(read), rules(checkout)]) {
 			expect(JSON.parse(JSON.stringify(projection))).toEqual(projection);
 		}
 	});

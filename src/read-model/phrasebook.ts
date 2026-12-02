@@ -2,7 +2,7 @@ import { describeAction, parseAction } from "../approvals/requests";
 import type { LoggedEvent } from "../event-log/event-log";
 import type { TaskState } from "../orchestrator/state";
 import { isRecord } from "../util/guards";
-import { NOT_RECORDED, OFF_THE_LINE, type CriterionStatus, type LampColor, type Recorded, type Station, type TaskProjection, type TaskStation } from "./types";
+import { NOT_RECORDED, OFF_THE_LINE, type BudgetGauge, type CriterionStatus, type LampColor, type NeedsYouItem, type Recorded, type Station, type TaskProjection, type TaskStation } from "./types";
 
 /**
  * The phrasebook (decision 0008 §2): the plain words both surfaces use for what the log
@@ -45,7 +45,7 @@ export const STATION_ORDER: readonly Station[] = ["Orders", "Cells", "Gates", "A
 export const LAMP_TERMS: Readonly<Record<LampColor, Term>> = {
 	white: { name: "Idle", definition: "Nothing is running here, and nothing needs anyone." },
 	green: { name: "Running", definition: "Work is under way, and nothing is wrong." },
-	blue: { name: "Needs you", definition: "Something waits on the approver's decision." },
+	blue: { name: "Needs you", definition: "Something on Home's Needs you list waits on the approver." },
 	amber: { name: "Hit a problem", definition: "Something was refused or failed, and the work hasn't got past it yet." },
 	red: { name: "Stopped", definition: "A halt, a spent budget or a closed window stops work here." },
 };
@@ -515,6 +515,107 @@ export function eventSentence(event: LoggedEvent): string {
 /** An event type's plain name and definition; a type it doesn't know is named as the log names it. */
 export function eventTerm(type: string): Term {
 	return EVENT_TERMS[type] ?? { name: type, definition: "An event type this console has no words for." };
+}
+
+/**
+ * The event types Home's Recently lists (decision 0008 §1): a task's lifecycle; its work submitted, its pull
+ * request merged, closed or in conflict with main; check results; verdicts; approvals; interruptions; halts.
+ * Never model calls, sandboxes, reserved actions, pushes or the commands a verifier runs.
+ */
+export const NOTABLE_TYPES: readonly string[] = [
+	"task.refused",
+	"task.recorded",
+	"task.session_started",
+	"task.session_ended",
+	"task.held",
+	"task.closed",
+	"task.run_ended",
+	"task.verified",
+	"change.submitted",
+	"change.merged",
+	"change.closed",
+	"change.conflicted",
+	"gate.result",
+	"verification.verdict",
+	"approval.request_refused",
+	"approval.requested",
+	"approval.granted",
+	"approval.refused",
+	"approval.withdrawn",
+	"approval.blocked",
+	"interruption.pending",
+	"halt.reported",
+	"halt.raised",
+	"halt.lifted",
+];
+
+/** Home's headline: how many things need the approver. */
+export function headline(count: number): string {
+	return count === 0 ? "Nothing needs you" : `${count} ${count === 1 ? "thing needs" : "things need"} you`;
+}
+
+/** How long something has been where it is, in the largest two units that say it: "4 minutes", "2 hours 5 minutes", "3 days 1 hour". */
+export function elapsedWords(ms: number): string {
+	const minutes = Math.floor(ms / 60_000);
+	const unit = (count: number, word: string): string => `${count} ${word}${count === 1 ? "" : "s"}`;
+	if (minutes < 1) return "less than a minute";
+	if (minutes < 60) return unit(minutes, "minute");
+	const hours = Math.floor(minutes / 60);
+	if (hours < 24) return minutes % 60 === 0 ? unit(hours, "hour") : `${unit(hours, "hour")} ${unit(minutes % 60, "minute")}`;
+	const days = Math.floor(hours / 24);
+	return hours % 24 === 0 ? unit(days, "day") : `${unit(days, "day")} ${unit(hours % 24, "hour")}`;
+}
+
+/** What the note under Waiting to start says: the log records no orchestrator starting or stopping, so Home says nothing of whether one runs. */
+export const QUEUED_NOTE = "Queued tasks start when the orchestrator runs (bun src/orchestrator/cli.ts start).";
+
+/** What a log or checkout that can't be read means for the approver: it needs them, and nothing else can be shown. */
+export function unreadableWords(part: "log" | "checkout"): string {
+	return part === "log" ? "The event log can't be read, so nothing the factory recorded can be shown." : "The checkout can't be read, so no charter, law or decision can be shown.";
+}
+
+/** Whose budget or window a scope's is: the factory's, or a lane's by its title. */
+function whose(scope: string, title: Recorded<string>): string {
+	if (scope === "factory") return "The factory's";
+	return `The ${title === NOT_RECORDED ? scopeWords(scope) : `${title} lane`}'s`;
+}
+
+/** Which part of a spent budget is spent: its money, its tokens, or both. */
+function spentWords(budget: BudgetGauge): string {
+	const money = budget.remaining.nanoUsd <= 0;
+	const tokens = budget.remaining.tokens <= 0;
+	return money && tokens ? "money and token budget are" : money ? "money budget is" : "token budget is";
+}
+
+/**
+ * One thing that needs the approver, as the sentence that leads its item on Home and in `factctl home`.
+ * What it shows besides, the title, the criteria met and the spend, each surface draws from the item.
+ */
+export function needsYouSentence(item: NeedsYouItem): string {
+	switch (item.kind) {
+		case "review":
+			return `${sentenceCase(item.pullRequest === NOT_RECORDED ? `the pull request of ${item.task}` : pullRequestWords(item.pullRequest))} is verified and awaits your review.`;
+		case "approval":
+			return `${item.task} asks you to approve: ${item.action}.`;
+		case "interruption":
+			return item.category === "budget_hold"
+				? `${whose(item.reference === NOT_RECORDED ? "factory" : item.reference, NOT_RECORDED)} budget can't cover the next session of ${item.held.length === 1 ? "a task, which is" : `${item.held.length} tasks, which are`} held until an approver decides.`
+				: `You are asked to decide: ${codeWords("interruption.pending", item.category)}.`;
+		case "halt":
+			return `A halt of ${scopeWords(item.scope)} is in force, since ${localTime(item.ts)}. It is lifted on the approval channel: reply /lift on its approvals issue.`;
+		case "held":
+			return `${item.task} is held: ${codeWords("task.held", item.code)}. Only an approver can raise the budget.`;
+		case "lane_built":
+			return `${item.title === NOT_RECORDED ? item.lane : item.title}: all ${item.criteria} criteria built. Close the lane once you've checked they're met.`;
+		case "budget_spent":
+			return `${whose(item.scope, item.title)} ${spentWords(item.budget)} spent.`;
+		case "window":
+			return item.window === NOT_RECORDED
+				? `${whose(item.scope, item.title)} wall-clock window is not given, so every task for it is refused.`
+				: `${whose(item.scope, item.title)} wall-clock window closed on ${item.window.closes}, so every task for it is refused.`;
+		case "chain_broken":
+			return `The event log's record is broken at event ${item.seq}: its hash chain doesn't verify, so an event in it was changed or removed.`;
+	}
 }
 
 /**

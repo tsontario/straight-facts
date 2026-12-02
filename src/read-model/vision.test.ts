@@ -6,7 +6,7 @@ import type { EventInput } from "../event-log/event-log";
 import { loadCheckout, type Checkout } from "./checkout";
 import { mergedPullRequests, parseCarried } from "./history";
 import { readLog } from "./log";
-import { flow, halt, lane, namedDecisions, ProjectionError, task, vision, type ReadModelInput } from "./projections";
+import { flow, halt, home, lane, namedDecisions, ProjectionError, task, type ReadModelInput } from "./projections";
 import { APPROVER, AS_OF, eventTime, recordLog, taskAtEachEvent, VISION_EVENTS, writeCheckout, writeVisionCheckout } from "./test-support";
 import { NOT_RECORDED, type CriterionProgress, type LaneLine, type MergedPullRequest } from "./types";
 
@@ -32,7 +32,7 @@ function input(events: readonly EventInput[] = VISION_EVENTS, at?: number): Read
 	return { log: readLog(logPath, at), checkout, asOf: AS_OF };
 }
 
-const laneV = (read: ReadModelInput): LaneLine | undefined => vision(read).lanes.find(line => line.id === "lane-v");
+const laneV = (read: ReadModelInput): LaneLine | undefined => lane(read, "lane-v").lane;
 const criterion = (read: ReadModelInput, number: number): CriterionProgress | undefined => laneV(read)?.criteria.find(entry => entry.number === number);
 const cp = (type: string, task: string, payload: EventInput["payload"]): EventInput => ({ type, actor: "control-plane", lane: "lane-v", task, payload });
 
@@ -121,11 +121,11 @@ describe("main's history, as the checkout's git records it", () => {
 		if (elsewhere.history === NOT_RECORDED) throw new Error("the vision checkout is a git checkout");
 		expect(elsewhere.history.pullRequests.find(pr => pr.number === 2)?.builds).toEqual([]);
 		expect(elsewhere.historyProblems).toEqual([{ pullRequest: 0, problem: `lanes/carried.toml: title_links_before ${"0".repeat(40)} is not on main's first-parent line, so no title links work` }]);
-		// Without the record, or without the file, no title links work either, and the Vision says why.
+		// Without the record, or without the file, no title links work either, and Home says why.
 		writeFileSync(join(root, "lanes/carried.toml"), "");
 		const unrecorded = await loadCheckout(root);
 		expect(unrecorded.historyProblems).toEqual([{ pullRequest: 0, problem: "lanes/carried.toml records no title_links_before, so no title links work" }]);
-		expect(vision({ ...input(), checkout: unrecorded }).problems).toContainEqual({ pullRequest: 0, problem: "lanes/carried.toml records no title_links_before, so no title links work" });
+		expect(home({ ...input(), checkout: unrecorded }).problems).toContainEqual({ pullRequest: 0, problem: "lanes/carried.toml records no title_links_before, so no title links work" });
 		rmSync(join(root, "lanes/carried.toml"));
 		const missing = await loadCheckout(root);
 		if (missing.history === NOT_RECORDED) throw new Error("the vision checkout is a git checkout");
@@ -164,7 +164,7 @@ describe("main's history, as the checkout's git records it", () => {
 		expect(without.lanes.map(lane => lane.id)).toEqual(checkout.lanes.map(lane => lane.id));
 		expect(without.historyProblems.at(-1)?.problem).toStartWith("main's history can't be read: ");
 		const read: ReadModelInput = { ...input(), checkout: without };
-		expect(vision(read).history).toBe(NOT_RECORDED);
+		expect(home(read).history).toBe(NOT_RECORDED);
 		expect(flow(read).lanes.map(line => line.id)).toContain("lane-v");
 	});
 });
@@ -249,7 +249,7 @@ describe("each lane criterion, by the work linked to it", () => {
 		]);
 		expect(laneV(read)?.progress).toEqual({ notStarted: 1, inProgress: 4, built: 2, notRecorded: 0, laneClosed: 0, met: NOT_RECORDED });
 		// Nothing anywhere in the projection says met.
-		expect(JSON.stringify(vision(read))).not.toMatch(/"(status|met)":"met"/);
+		expect(JSON.stringify([home(read), lane(read, "lane-v")])).not.toMatch(/"(status|met)":"met"/);
 	});
 
 	test("shows its evidence: merged pull requests and how they link, tasks with their verdicts, and each decision's steps", () => {
@@ -303,7 +303,7 @@ describe("each lane criterion, by the work linked to it", () => {
 
 	test("lists merged pull requests linked to no criterion, and reports links that name nothing, without failing", () => {
 		const read = input();
-		const projection = vision(read);
+		const projection = home(read);
 		expect(projection.unlinked).toEqual([
 			{ number: 6, title: "Claim the last step (decision 0004 step 3; lane-0001, criterion 1)", date: "2026-11-26T12:00:00.000Z" },
 			{ number: 1, title: "Open lane-v", date: "2026-11-21T12:00:00.000Z" },
@@ -350,7 +350,7 @@ describe("each lane criterion, by the work linked to it", () => {
 		// A reversed range cites no step of decision 0003, which is built: that builds nothing, and is reported.
 		const reversed = withCriterion7("**Reversed.** Built by [decision 0003](../docs/decisions/0003-three.md) steps 2–1.");
 		expect([criterion(reversed, 7)?.status, criterion(reversed, 7)?.decisions[0]]).toEqual(["not started", { decision: "0003", title: "The third decision", cited: [], steps: [], built: false }]);
-		expect(vision(reversed).problems).toContainEqual({ pullRequest: 0, problem: "lane-v criterion 7: decision 0003 steps 2–1: a reversed range cites no step" });
+		expect(home(reversed).problems).toContainEqual({ pullRequest: 0, problem: "lane-v criterion 7: decision 0003 steps 2–1: a reversed range cites no step" });
 	});
 
 	test("is lane closed, with no status derived, when its lane's charter is closed", () => {
@@ -372,12 +372,11 @@ describe("each lane criterion, by the work linked to it", () => {
 	test("without main's history, is not recorded unless a task serves it, and never built", () => {
 		const read: ReadModelInput = { ...input(), checkout: { ...checkout, history: NOT_RECORDED } };
 		expect(laneV(read)?.criteria.map(entry => entry.status)).toEqual([NOT_RECORDED, "in progress", NOT_RECORDED, NOT_RECORDED, "in progress", NOT_RECORDED, NOT_RECORDED]);
-		expect(vision(read)).toMatchObject({ history: NOT_RECORDED, unlinked: [], problems: checkout.historyProblems });
+		expect(home(read)).toMatchObject({ history: NOT_RECORDED, unlinked: [], problems: checkout.historyProblems });
 	});
 
-	test("is the same on the Lane page and the Flow as on the Vision", () => {
+	test("is the same on the Lane page as on the Flow", () => {
 		const read = input();
-		expect(lane(read, "lane-v").lane).toEqual(laneV(read) as LaneLine);
 		expect(flow(read).lanes.find(line => line.id === "lane-v")).toEqual(laneV(read) as LaneLine);
 	});
 });
@@ -385,7 +384,7 @@ describe("each lane criterion, by the work linked to it", () => {
 describe("a verifier's session and runs", () => {
 	test("are the task's verification, not tasks of their own", () => {
 		const read = input();
-		const ids = vision(read).lanes.flatMap(line => line.tasks.map(tag => tag.id));
+		const ids = flow(read).lanes.flatMap(line => line.tasks.map(tag => tag.id));
 		expect(ids).toEqual(["t-v1", "t-v2", "t-v3", "t-v4"]);
 		expect(() => task(read, "t-v1--v1")).toThrow(new ProjectionError("no event names task t-v1--v1: t-v1--v1 is a verifier session or run, whose events are its task's"));
 		const traveler = task(read, "t-v1");
