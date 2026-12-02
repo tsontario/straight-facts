@@ -34,12 +34,17 @@ Today the factory's state is spread over pull requests and a terminal. Finding i
    - A required CI test shows that every other request leaves the log unchanged.
 5. **The console stays on the machine it runs on.** It listens on loopback only, refuses a request whose `Host` or `Origin` is not its own, makes no request to any other host, and holds no credential. Built by [decision 0005](../docs/decisions/0005-console.md) step 2.
    - Required CI tests show each refusal, that its pages name no other host, and that a sandbox can't reach it.
+6. **The console says, in plain words, what needs the approver.** Someone new to the factory can tell from the home page, in plain words, what needs them, what is moving and what just happened. Built by [decision 0008](../docs/decisions/0008-console-briefing.md) steps 1 and 2.
+   - Every station, lamp, event type and refusal code either surface shows has a plain-words name and a one-line definition, and the raw facts behind each sentence stay one click away.
+   - A required CI test reads `docs/events.md` and shows that every event type, and every code and reason value it documents, has a sentence.
+   - A required CI test shows that a verified task awaiting merge, an open approval request and a halt in force each appear under "Needs you", and that a task still in progress does not.
+   - A required CI test shows that Moving now lists only tasks working, at their checks or being verified, and that Recently lists only notable events, newest first, at most ten.
 
 ## Scope
 
 **In scope:**
 - the read model, and the read-only way of opening the event log that it needs;
-- `factctl`: the vision, the flow, a lane, a task, the desk, the ledger, the rulebook and the halt;
+- `factctl`: the home briefing, the flow, a lane, a task, the ledger, the rulebook and the halt;
 - the local console, with the same rooms;
 - the recorded logs its tests replay.
 
